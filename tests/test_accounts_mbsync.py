@@ -129,6 +129,28 @@ def test_mbsync_config_for_gmail(accounts: Accounts) -> None:
     assert '"INBOX"' not in text
 
 
+def test_gmail_first_download_mirrors_inbox_first(accounts: Accounts) -> None:
+    from metomail.gmail import begin_first_download
+
+    acct = accounts.save(
+        make(
+            topology="allmail",
+            roles={"inbox": "INBOX", "sent": "[Gmail]/Sent Mail", "all": "[Gmail]/All Mail"},
+        ),
+        imap_password="pw",
+    )
+    mail_dir = accounts.mail_dir(acct.id)
+    all_mail = mail_dir / "[Gmail]" / "All Mail"
+    all_mail.mkdir(parents=True)
+    (all_mail / ".mbsyncstate").write_text("FarUidValidity 1\n")
+    begin_first_download(acct, mail_dir)  # All Mail synced before: no mirror
+    assert '"INBOX"' not in mbsync.render(acct, accounts)
+    (all_mail / ".mbsyncstate").unlink()
+    begin_first_download(acct, mail_dir)  # never synced: INBOX goes first
+    priority = mbsync.render(acct, accounts).split("Channel alice-example-priority")[1]
+    assert priority.split("\n")[3] == 'Patterns "INBOX" "[Gmail]/Sent Mail"'
+
+
 def test_plaintext_servers_name_the_mechanism(accounts: Accounts) -> None:
     acct = accounts.save(make(imap=Server("localhost", 143, "none", "u")), imap_password="pw")
     assert "AuthMechs LOGIN" in mbsync.render(acct, accounts)

@@ -63,7 +63,11 @@ Probing the server once, when an account is added, decides between:
   labels. metomail syncs All Mail, Sent, Drafts, Spam and Trash. The Inbox
   is a label too, so `inbox` follows Gmail's `\Inbox` label (incrementally,
   and compared in full once a day) instead of a second copy of every inbox
-  message. Archiving removes the Inbox label; moving to Trash or Spam
+  message. The exception is an account's first download: All Mail arrives
+  oldest first, so INBOX is mirrored as well until All Mail holds every
+  message in it, and the mirror is then retired (its channel and sync state
+  go before its files, so mbsync never sends the removal to Gmail).
+  Archiving removes the Inbox label; moving to Trash or Spam
   copies out of All Mail, restoring moves out of Trash or Spam, and label
   changes are `X-GM-LABELS` stores — Gmail's documented semantics, through
   the same `WriteClient`. Labels are imported with `X-GM-LABELS`,

@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 
 from metomail.accounts import Account, Accounts
-from metomail.mbsync import local_folder
+from metomail.mbsync import first_download, local_folder
 from metomail.notmuch import Notmuch, folder_query
 
 log = logging.getLogger("metomail.maildir")
@@ -109,7 +109,12 @@ def reconcile(nm: Notmuch, account: Account, full: bool = True) -> None:
     ops: list[tuple[list[str], list[str], str]] = []
     for role, tag in ROLE_TAGS.items():
         if role == "inbox" and account.topology == "allmail":
-            continue  # Gmail's Inbox is a label; gmail.LabelSync owns this tag
+            # Gmail's Inbox is a label; gmail.LabelSync owns this tag. During a
+            # first download INBOX is mirrored too: tag from it, never untag.
+            if first_download(nm.mail_dir):
+                scope = " and tag:new" if not full else ""
+                ops.append((["inbox"], [], f"{folder_query('INBOX')} and not tag:inbox{scope}"))
+            continue
         folder = role_folder(account, role)
         if not folder:
             continue

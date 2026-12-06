@@ -141,10 +141,17 @@ def test_duplicate_message_ids_are_not_moved(conn: FakeConn) -> None:
 
 
 class FakeNM:
-    def __init__(self, mail_dir: Path, local: set[str], inbox: set[str] = frozenset()):
+    def __init__(
+        self,
+        mail_dir: Path,
+        local: set[str],
+        inbox: set[str] = frozenset(),
+        mirrored: set[str] = frozenset(),
+    ):
         self.mail_dir = mail_dir
         self.local = set(local)
         self.inbox = set(inbox)
+        self.mirrored = set(mirrored)  # files in the local INBOX folder
         self.batches: list = []
 
     def tag_batch(self, ops):
@@ -155,6 +162,8 @@ class FakeNM:
             return sorted(self.local)
         if query == "tag:inbox":
             return sorted(self.inbox)
+        if query == 'folder:"INBOX"':
+            return sorted(self.mirrored)
         return [m for m in self.local if f'"{m}"' in query]
 
 
@@ -369,6 +378,18 @@ def test_cursor_waits_a_day_at_most(conn: FakeConn, tmp_path: Path) -> None:
     gmail.LabelSync(ACCOUNT, nm, "pw").run()  # type: ignore[arg-type]
     state = json.loads((tmp_path / gmail.STATE_FILE).read_text())
     assert state["last_uid"] == 3 and "held" not in state
+
+
+def test_inbox_check_spares_the_first_download_mirror(conn: FakeConn, tmp_path: Path) -> None:
+    # During a first download a message can be in the INBOX mirror before
+    # All Mail (and so the check's answer) reaches it: it stays in the inbox.
+    _pulled(tmp_path, 3)
+    conn.responses = {"UIDVALIDITY": [b"7"], "UIDNEXT": [b"9"], "HIGHESTMODSEQ": [b"5"]}
+    (tmp_path / gmail.STATE_FILE).write_text('{"uidvalidity": 7, "last_uid": 3, "modseq": 5}')
+    nm = FakeNM(tmp_path, {"new@x", "old@x"}, inbox={"new@x", "old@x"}, mirrored={"new@x"})
+    (tmp_path / gmail.FIRST_DOWNLOAD).touch()
+    gmail.LabelSync(ACCOUNT, nm, "pw").run()  # type: ignore[arg-type]
+    assert _ops(nm) == {'id:"old@x"': ([], ["inbox"])}
 
 
 # Measured against notmuch 0.39 (2026-12-07): the id it stores for each header.

@@ -25,6 +25,7 @@ import contextlib
 import imaplib
 import json
 import logging
+import os
 import re
 import time
 from pathlib import Path
@@ -32,8 +33,8 @@ from typing import Any
 
 from metomail.accounts import Account
 from metomail.imap import _quote_mailbox, connect, decode_mutf7
-from metomail.mbsync import local_folder
-from metomail.notmuch import Notmuch, id_query, validate_message_id, validate_tag
+from metomail.mbsync import FIRST_DOWNLOAD, first_download, local_folder
+from metomail.notmuch import Notmuch, folder_query, id_query, validate_message_id, validate_tag
 
 log = logging.getLogger("metomail.gmail")
 
@@ -389,6 +390,12 @@ class LabelSync:
         """Make local ``inbox`` tags equal Gmail's Inbox label."""
         local = self._all_ids()
         tagged = set(self.nm.search_messages("tag:inbox", 0, 10**8, include_excluded=True))
+        if first_download(self.nm.mail_dir):
+            # In the INBOX mirror means in Gmail's Inbox, even where All Mail
+            # (and so this check's answer) has not reached the message yet.
+            tagged -= set(
+                self.nm.search_messages(folder_query(INBOX), 0, 10**8, include_excluded=True)
+            )
         fuzzy = [m for m in wanted if _FUZZY in m]
         matched = {m for ids in self._match_fuzzy(fuzzy, local).values() for m in ids}
         wanted = (wanted & local) | matched
@@ -416,6 +423,90 @@ def _message_id(header: bytes) -> str | None:
         return validate_message_id(mid) if mid else None
     except ValueError:
         return None
+
+
+# --- the Inbox during a first download ---------------------------------------------
+
+INBOX = "INBOX"
+_SYNC_STATE = (
+    ".mbsyncstate",
+    ".mbsyncstate.journal",
+    ".mbsyncstate.new",
+    ".mbsyncstate.lock",
+    ".uidvalidity",
+    ".isyncuidmap.db",
+)
+
+
+def begin_first_download(account: Account, mail_dir: Path) -> None:
+    """Mirror INBOX while a Gmail account's All Mail has never been synced.
+
+    All Mail downloads oldest first; without this a large account would
+    show an empty inbox for hours. Accounts that synced before (or were
+    imported with their mail) never qualify.
+    """
+    all_mail = account.roles.get("all")
+    if not all_mail or (mail_dir / INBOX).exists():
+        return
+    if not (mail_dir / local_folder(account, all_mail) / ".mbsyncstate").exists():
+        mail_dir.mkdir(parents=True, exist_ok=True)
+        (mail_dir / FIRST_DOWNLOAD).touch()
+
+
+def retire_inbox_mirror(account: Account, nm: Notmuch, settled: bool) -> bool:
+    """Drop the INBOX mirror once All Mail holds every message in it.
+
+    Runs after a sync whose mbsync passes ended with nothing left to pull
+    (``settled``). Until All Mail has a copy of every mirrored message, the
+    mirror stays and keeps syncing. Returns True if files were removed, so
+    the index needs a ``notmuch new``.
+    """
+    all_mail = account.roles.get("all")
+    inbox_dir = nm.mail_dir / INBOX
+    if not all_mail or not inbox_dir.is_dir():
+        return False
+    marker = nm.mail_dir / FIRST_DOWNLOAD
+    mirroring = marker.exists()
+    if mirroring and not settled:
+        return False
+    in_inbox = folder_query(INBOX)
+    covered = f"{in_inbox} and {folder_query(local_folder(account, all_mail))}"
+    total, both = (
+        nm.count(in_inbox, include_excluded=True),
+        nm.count(covered, include_excluded=True),
+    )
+    if mirroring and both < total:
+        log.info("%s: %d inbox messages not in All Mail yet", account.id, total - both)
+        return False
+    # Order matters. The INBOX channel goes first (no marker, no channel),
+    # then mbsync's state for it, and only then the files: with a channel or
+    # state left, mbsync would read the missing files as deletions and send
+    # them to Gmail.
+    marker.unlink(missing_ok=True)
+    for name in _SYNC_STATE:
+        (inbox_dir / name).unlink(missing_ok=True)
+    prefix = str(inbox_dir) + os.sep
+    removed = 0
+    for path in nm.search_files(covered):
+        if path.startswith(prefix):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+                removed += 1
+    left = [f for _, _, files in os.walk(inbox_dir) for f in files]
+    if left:
+        log.warning(
+            "%s: %d files in the old INBOX mirror have no All Mail copy; kept",
+            account.id,
+            len(left),
+        )
+    else:
+        for sub in ("cur", "new", "tmp"):
+            with contextlib.suppress(OSError):
+                (inbox_dir / sub).rmdir()
+        with contextlib.suppress(OSError):
+            inbox_dir.rmdir()
+    log.info("%s: INBOX mirror retired, %d duplicate files removed", account.id, removed)
+    return removed > 0
 
 
 def _skeleton(message_id: str) -> str:

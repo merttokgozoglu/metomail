@@ -29,6 +29,15 @@ _SAFE_PATH = re.compile(r'^[^"\\\n\r]+$')
 PRIORITY_ROLES = ("inbox", "sent", "drafts")
 ALLMAIL_ROLES = ("sent", "drafts", "trash", "spam", "all")
 
+# Present in a Gmail account's mail dir while its first download runs: All
+# Mail arrives oldest first, so INBOX is mirrored as well until it has caught
+# up (see gmail.retire_inbox_mirror).
+FIRST_DOWNLOAD = ".metomail-first-download"
+
+
+def first_download(mail_dir: Path) -> bool:
+    return (mail_dir / FIRST_DOWNLOAD).exists()
+
 
 @functools.lru_cache(maxsize=1)
 def version() -> tuple[int, int]:
@@ -74,14 +83,16 @@ def server_folder(account: Account, local: str) -> str:
     return local.replace("/", sep) if sep != "/" else local
 
 
-def channels(account: Account) -> list[tuple[str, list[str]]]:
+def channels(account: Account, first_download: bool = False) -> list[tuple[str, list[str]]]:
     """(channel name, mbsync patterns) in sync order, already quoted."""
     roles = account.roles
     if account.topology == "allmail":
         # Gmail's Inbox is a label: every inbox message is already in All Mail,
         # and mirroring INBOX as a folder would download it twice. Inbox state
-        # comes from X-GM-LABELS instead (metomail/gmail.py).
-        first = [roles[r] for r in ("sent", "drafts") if roles.get(r)]
+        # comes from X-GM-LABELS instead (metomail/gmail.py), except during a
+        # first download, when INBOX goes first so the inbox shows up at once.
+        first = ["INBOX"] if first_download else []
+        first += [roles[r] for r in ("sent", "drafts") if roles.get(r)]
         rest = [roles[r] for r in ALLMAIL_ROLES if roles.get(r) and roles[r] not in first]
         return [
             (f"{account.id}-priority", [_pattern(f) for f in first]),
@@ -129,7 +140,7 @@ def render(account: Account, accounts: Accounts, pipeline_depth: int = 10) -> st
         "",
     ]
     group = []
-    for channel, patterns in channels(account):
+    for channel, patterns in channels(account, first_download(mail_dir)):
         if not patterns:
             continue
         lines += [

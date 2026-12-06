@@ -33,7 +33,8 @@ browser and work with any IMAP server.
 - Gmail labels imported incrementally (CONDSTORE), so label changes made in
   Gmail appear here, and labels added here are written back. The Inbox is
   read from its label rather than downloaded twice, and checked against
-  Gmail in full once a day.
+  Gmail in full once a day; during a new account's first download it is
+  mirrored as well, so the inbox shows up before All Mail has finished.
 - Multi-select with bulk actions, undo, a label picker and Gmail keyboard
   shortcuts (`?` lists them).
 - Search in Gmail syntax with a tokenizing translator; spam and trash are left

@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 
 from metomail import mbsync
 from metomail.actions import run_pending
+from metomail.gmail import begin_first_download, retire_inbox_mirror
 from metomail.maildir import ensure_database, reconcile, write_notmuch_config
 from metomail.notmuch import NotmuchError
 
@@ -197,10 +198,15 @@ class AccountWorker:
                 # Server changes first (moves, deletions, Sent copies), then
                 # mbsync mirrors the result. Changes queued while mbsync runs
                 # wake the worker again and go out on the next pass.
+                gmail = account.topology == "allmail"
+                if gmail:
+                    begin_first_download(account, self.svc.nm.mail_dir)
                 self._apply_pending()
-                self._mbsync_passes()
+                settled = self._mbsync_passes()
                 st.phase = "indexing"
                 self.svc.nm.new()
+                if gmail and retire_inbox_mirror(account, self.svc.nm, settled):
+                    self.svc.nm.new()
                 pending_left = self.svc.store.count_pending_ops(account.id)
                 reconcile(self.svc.nm, account, full=pending_left == 0)
                 if account.topology == "allmail" and account.gmail_labels:
@@ -235,7 +241,8 @@ class AccountWorker:
             )
         self.status.pending = self.svc.store.count_pending_ops(self.svc.account.id)
 
-    def _mbsync_passes(self) -> None:
+    def _mbsync_passes(self) -> bool:
+        """Run mbsync until a pass pulls nothing. True if it got there."""
         account = self.svc.account
         st = self.status
         deadline = time.time() + self.MAX_RUN_SECONDS
@@ -295,10 +302,11 @@ class AccountWorker:
             if st.pulled == pulled_before:
                 idle_passes += 1
                 if idle_passes >= 1:
-                    return
+                    return code == 0
             else:
                 idle_passes = 0
                 self._index_incrementally()
+        return False  # out of time, or stopping
 
     def _track(self, proc: subprocess.Popen[str]) -> None:
         self._proc = proc
