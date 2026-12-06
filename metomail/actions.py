@@ -294,7 +294,10 @@ class Actions:
         if source is None or source in self._protected() or source in role_folders:
             source = inbox
         if self.account.topology == "allmail":
-            group = [m for m, c in self._copies(ids).items() if inbox in c]
+            # The Inbox is a label in Gmail; archiving removes it.
+            group = self.nm.search_messages(
+                f"({_ids_query(ids)}) and tag:inbox", 0, len(ids) + 10, include_excluded=True
+            )
             if group:
                 self.nm.tag(_ids_query(group), remove=["inbox"])
                 self._queue("gmail_archive", group)
@@ -324,10 +327,11 @@ class Actions:
         self.nm.tag(_ids_query(ids), add=["inbox"], remove=["archive", "deleted", "spam"])
         roles = self.account.roles
         if self.account.topology == "allmail":
+            # Out of Trash or Spam if it is there, else just the Inbox label.
             if source and source in {self._folder("trash"), self._folder("spam")}:
                 sources = [self._server(source)]
             else:
-                sources = [roles.get("all", ""), roles.get("trash", ""), roles.get("spam", "")]
+                sources = [roles.get("trash", ""), roles.get("spam", "")]
             self._queue("gmail_restore", ids, sources=[s for s in sources if s])
         else:
             if source is not None and source != self._inbox():
@@ -436,7 +440,7 @@ def _apply(client: WriteClient, svc: AccountService, op: dict[str, Any]) -> None
     if kind in ("move", "gmail_move"):
         outcomes = [client.move(p["sources"], mid, p["dest"]) for mid in p["ids"]]
     elif kind == "gmail_restore":
-        outcomes = [client.move(p["sources"], mid, "INBOX") for mid in p["ids"]]
+        outcomes = [client.gmail_restore(p["sources"], mid) for mid in p["ids"]]
     elif kind == "gmail_archive":
         outcomes = [client.gmail_labels(mid, [], ["\\Inbox"]) for mid in p["ids"]]
     elif kind == "gmail_labels":

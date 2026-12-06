@@ -27,7 +27,7 @@ _SAFE_PATH = re.compile(r'^[^"\\\n\r]+$')
 # Roles synced first. Under the allmail topology only these and All Mail are
 # synced at all: every other Gmail folder is a label, imported separately.
 PRIORITY_ROLES = ("inbox", "sent", "drafts")
-ALLMAIL_ROLES = ("inbox", "sent", "drafts", "trash", "spam", "all")
+ALLMAIL_ROLES = ("sent", "drafts", "trash", "spam", "all")
 
 
 @functools.lru_cache(maxsize=1)
@@ -77,13 +77,17 @@ def server_folder(account: Account, local: str) -> str:
 def channels(account: Account) -> list[tuple[str, list[str]]]:
     """(channel name, mbsync patterns) in sync order, already quoted."""
     roles = account.roles
-    first = [roles[r] for r in PRIORITY_ROLES if roles.get(r)]
     if account.topology == "allmail":
+        # Gmail's Inbox is a label: every inbox message is already in All Mail,
+        # and mirroring INBOX as a folder would download it twice. Inbox state
+        # comes from X-GM-LABELS instead (metomail/gmail.py).
+        first = [roles[r] for r in ("sent", "drafts") if roles.get(r)]
         rest = [roles[r] for r in ALLMAIL_ROLES if roles.get(r) and roles[r] not in first]
         return [
             (f"{account.id}-priority", [_pattern(f) for f in first]),
             (f"{account.id}-rest", [_pattern(f) for f in rest]),
         ]
+    first = [roles[r] for r in PRIORITY_ROLES if roles.get(r)]
     # Virtual views (\All, \Flagged, \Important) duplicate real folders.
     virtual = [roles[r] for r in ("all", "flagged", "important") if roles.get(r)]
     return [

@@ -556,6 +556,20 @@ class WriteClient:
         if typ != "OK":
             raise ImapError(f"The server refused to store the message: {data}", "protocol")
 
+    def gmail_restore(self, trash_or_spam: list[str], message_id: str) -> str:
+        """Back to the Inbox: moved out of Trash or Spam when it is in either
+        (a COPY would leave it there to be purged), else given the Inbox label."""
+        found = self._locate(trash_or_spam, message_id)
+        if found == Outcome.AMBIGUOUS:
+            return found
+        if not isinstance(found, str):
+            _, uid_b = found
+            typ, _ = self.conn.uid("MOVE", uid_b.decode(), _quote_mailbox("INBOX"))
+            if typ != "OK":
+                raise ImapError("Gmail refused to restore the message", "protocol")
+            return Outcome.DONE
+        return self.gmail_labels(message_id, ["\\Inbox"], [])
+
     def gmail_labels(self, message_id: str, add: list[str], remove: list[str]) -> str:
         if not self.all_mail:
             return Outcome.ABSENT

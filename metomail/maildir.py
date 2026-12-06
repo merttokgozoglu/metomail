@@ -108,6 +108,8 @@ def reconcile(nm: Notmuch, account: Account, full: bool = True) -> None:
     """
     ops: list[tuple[list[str], list[str], str]] = []
     for role, tag in ROLE_TAGS.items():
+        if role == "inbox" and account.topology == "allmail":
+            continue  # Gmail's Inbox is a label; gmail.LabelSync owns this tag
         folder = role_folder(account, role)
         if not folder:
             continue

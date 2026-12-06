@@ -125,6 +125,8 @@ def test_mbsync_config_for_gmail(accounts: Accounts) -> None:
     text = mbsync.render(acct, accounts)
     assert '"[Gmail]/All Mail"' in text
     assert "Patterns *" not in text  # never mirror every label folder
+    # The Inbox is a label in Gmail; mirroring INBOX would download it twice.
+    assert '"INBOX"' not in text
 
 
 def test_plaintext_servers_name_the_mechanism(accounts: Accounts) -> None:
