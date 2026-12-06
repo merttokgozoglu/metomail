@@ -1,0 +1,195 @@
+from __future__ import annotations
+
+import stat
+from pathlib import Path
+
+import pytest
+
+from metomail import mbsync, providers
+from metomail.accounts import Account, AccountError, Accounts, Server, slugify
+from metomail.maildir import write_notmuch_config
+from metomail.settings import Settings
+from metomail.store import Store
+
+
+@pytest.fixture
+def accounts(tmp_path: Path) -> Accounts:
+    settings = Settings(data_dir=tmp_path / "data")
+    settings.ensure_dirs()
+    return Accounts(Store(settings.db_path), settings)
+
+
+def make(id_: str = "alice-example", **kw) -> Account:
+    base = dict(
+        id=id_,
+        email="alice@example.com",
+        imap=Server("imap.example.com", 993, "ssl", "alice@example.com"),
+        smtp=Server("smtp.example.com", 465, "ssl", "alice@example.com"),
+        roles={
+            "inbox": "INBOX",
+            "sent": "Sent",
+            "drafts": "Drafts",
+            "trash": "Trash",
+            "spam": "Junk",
+            "archive": "Archive",
+        },
+    )
+    base.update(kw)
+    return Account(**base)
+
+
+def test_slugify() -> None:
+    assert slugify("Alice.Smith+tag@Example.com") == "alice-smith-tag-example"
+    assert slugify("@") == "account"
+
+
+def test_save_writes_private_password_files(accounts: Accounts) -> None:
+    acct = accounts.save(make(), imap_password="pw1", smtp_password="pw2")
+    pw = accounts.password_file(acct.id)
+    assert pw.read_text() == "pw1"
+    assert stat.S_IMODE(pw.stat().st_mode) == 0o600
+    assert accounts.password(acct.id, "smtp") == "pw2"
+    assert accounts.get(acct.id) == acct
+    assert "pw1" not in str(acct.public())
+
+
+def test_smtp_password_defaults_to_imap(accounts: Accounts) -> None:
+    accounts.save(make(), imap_password="same")
+    assert accounts.password("alice-example", "smtp") == "same"
+
+
+def test_new_account_needs_a_password(accounts: Accounts) -> None:
+    with pytest.raises(AccountError):
+        accounts.save(make())
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"email": "not-an-email"},
+        {"id": "Bad Id"},
+        {"name": "two\nlines"},
+        {"imap": Server("bad host", 993, "ssl", "u")},
+        {"imap": Server("h.example", 0, "ssl", "u")},
+        {"roles": {"inbox": 'IN"BOX'}},
+    ],
+)
+def test_validation(accounts: Accounts, patch: dict) -> None:
+    with pytest.raises(AccountError):
+        accounts.save(make(**patch), imap_password="pw")
+
+
+def test_ids_are_unique(accounts: Accounts) -> None:
+    accounts.save(make(id_=accounts.new_id("alice@example.com")), imap_password="pw")
+    assert accounts.new_id("alice@example.com") == "alice-example-2"
+
+
+def test_delete_can_keep_mail(accounts: Accounts) -> None:
+    accounts.save(make(), imap_password="pw")
+    mail = accounts.mail_dir("alice-example")
+    (mail / "INBOX").mkdir(parents=True)
+    accounts.delete("alice-example")
+    assert mail.exists()
+    assert not accounts.dir("alice-example").exists()
+    assert accounts.all() == []
+
+
+def test_mbsync_config_for_folders_topology(accounts: Accounts) -> None:
+    acct = accounts.save(make(), imap_password="pw")
+    text = mbsync.render(acct, accounts, pipeline_depth=7)
+    assert "PassCmd" in text and "pw" not in text.replace("PassCmd", "").replace("password", "")
+    assert f"{mbsync.tls_keyword()} IMAPS" in text
+    assert "PipelineDepth 7" in text
+    assert 'Patterns "INBOX" "Sent" "Drafts"' in text
+    assert 'Patterns * !"INBOX" !"Sent" !"Drafts"' in text
+    assert text.index("Channel alice-example-priority") < text.index("Channel alice-example-rest")
+    path = mbsync.write_config(acct, accounts)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_mbsync_config_for_gmail(accounts: Accounts) -> None:
+    acct = accounts.save(
+        make(
+            topology="allmail",
+            roles={
+                "inbox": "INBOX",
+                "sent": "[Gmail]/Sent Mail",
+                "drafts": "[Gmail]/Drafts",
+                "trash": "[Gmail]/Trash",
+                "spam": "[Gmail]/Spam",
+                "all": "[Gmail]/All Mail",
+            },
+        ),
+        imap_password="pw",
+    )
+    text = mbsync.render(acct, accounts)
+    assert '"[Gmail]/All Mail"' in text
+    assert "Patterns *" not in text  # never mirror every label folder
+
+
+def test_plaintext_servers_name_the_mechanism(accounts: Accounts) -> None:
+    acct = accounts.save(make(imap=Server("localhost", 143, "none", "u")), imap_password="pw")
+    assert "AuthMechs LOGIN" in mbsync.render(acct, accounts)
+
+
+def test_mbsync_output_parsing() -> None:
+    assert mbsync.parse_line("Channel alice-rest").kind == "channel"
+    assert mbsync.parse_line("Opening far side box Archive...").value == "Archive"
+    assert mbsync.parse_line("far side: 120 messages, 3 recent").count == 120
+    assert (
+        mbsync.parse_line("IMAP command 'LOGIN' returned an error: NO [AUTHENTICATIONFAILED]").kind
+        == "auth_error"
+    )
+    assert (
+        mbsync.parse_line("NO [OVERQUOTA] Account exceeded command or bandwidth limits").kind
+        == "rate_limit"
+    )
+
+
+def test_local_folder_maps_separators() -> None:
+    acct = make(separator=".")
+    assert mbsync.local_folder(acct, "INBOX.Sent") == "INBOX/Sent"
+    assert mbsync.local_folder(acct, "inbox") == "INBOX"
+
+
+def test_notmuch_config(accounts: Accounts) -> None:
+    acct = accounts.save(make(name="Alice"), imap_password="pw")
+    text = write_notmuch_config(acct, accounts).read_text()
+    assert f"path={accounts.mail_dir(acct.id)}" in text
+    assert "primary_email=alice@example.com" in text
+    assert "exclude_tags=deleted;spam;" in text
+    assert "synchronize_flags=true" in text
+
+
+def test_provider_presets() -> None:
+    gmail = providers.suggest("someone@gmail.com")
+    assert gmail["provider"] == "gmail" and gmail["known"]
+    assert gmail["imap"]["host"] == "imap.gmail.com"
+    outlook = providers.suggest("x@outlook.com")
+    assert outlook["supported"] is False
+    other = providers.suggest("me@my-domain.org")
+    assert other["known"] is False and other["imap"]["host"] == "imap.my-domain.org"
+    assert providers.candidates("me@my-domain.org")[0].host == "imap.my-domain.org"
+
+
+def test_virtual_folders_are_not_mirrored(accounts: Accounts) -> None:
+    acct = accounts.save(
+        make(
+            roles={
+                "inbox": "INBOX",
+                "sent": "Sent",
+                "all": "Virtual/All",
+                "flagged": "Virtual/Flagged",
+            }
+        ),
+        imap_password="pw",
+    )
+    text = mbsync.render(acct, accounts)
+    assert '!"Virtual/All"' in text and '!"Virtual/Flagged"' in text
+
+
+def test_tls_keyword_follows_the_installed_isync(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mbsync, "version", lambda: (1, 4))
+    assert mbsync.tls_keyword() == "SSLType"
+    monkeypatch.setattr(mbsync, "version", lambda: (1, 5))
+    assert mbsync.tls_keyword() == "TLSType"

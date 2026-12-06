@@ -1,0 +1,113 @@
+# Architecture
+
+metomail is one Python process (FastAPI under uvicorn) that also serves the
+React UI, plus two external programs it drives: `mbsync` for IMAP
+synchronisation and `notmuch` for indexing and search.
+
+## Data flow
+
+1. **Sync.** For each account a worker thread wakes every
+   `METOMAIL_SYNC_INTERVAL` seconds, or immediately after you do something.
+   It regenerates the account's `mbsyncrc` and `notmuch-config`, applies
+   queued local changes, runs `mbsync` (pipelining adapts to the server's rate
+   limits), indexes new mail with `notmuch new`, and reconciles tags.
+2. **Read.** API requests run `notmuch search` / `notmuch show` against the
+   account's own database. Gmail syntax is translated by
+   `metomail/query.py`, a tokenizer rather than a pile of regexes, so
+   operators are only recognised where they stand as operators.
+3. **Write.** An action (archive, trash, spam, move, star…) changes tags at
+   once, so the UI is right immediately. Read/starred/replied state travels
+   as Maildir flags that mbsync pushes. Moves, deletions and the Sent copy of
+   mail you send are queued and applied **on the server first** by the sync
+   worker (`UID MOVE`, `UID EXPUNGE`, `APPEND` — `metomail/imap.py:
+   WriteClient`), before mbsync runs; mbsync then mirrors the result. A move
+   is one server operation, so a server that refuses a copy (quota, size
+   limits) can never be left without the original. Network and login
+   failures keep changes queued without using up retries.
+
+## Folders are the source of truth
+
+Tags such as `inbox`, `sent`, `draft`, `spam`, `deleted` and `archive` are
+derived from which folders a message's files are in, and reconciled after
+every sync. This is what makes changes made on other devices show up here,
+and what makes local changes stick: archiving *is* moving the file out of
+INBOX.
+
+Read, starred and replied state travel as Maildir flags, which notmuch keeps
+in step with the `unread`, `flagged` and `replied` tags.
+
+## Which copies an action moves
+
+Several files can share a Message-ID: mail you send to yourself sits in both
+INBOX and Sent, and a sender can reuse the Message-ID of a message you
+already have. notmuch shows them as one message. Every action therefore
+carries the view it was taken in and moves only the copies in that folder:
+archiving from the inbox moves the INBOX copy, trashing a conversation in a
+user folder moves the copies in that folder. Without a view (a search, a
+label), copies in Sent and Drafts are never moved, and "move to Inbox" only
+restores from Archive, Trash and Spam. On the server, a message is found by
+Message-ID inside that one folder; when several messages there share the
+Message-ID, the action is refused rather than applied to all of them. With
+no view (a search), the inbox copy is taken, or the only copy outside Sent
+and Drafts; when several remain, the message is left alone and the UI says
+so.
+
+## Two topologies
+
+Probing the server once, when an account is added, decides between:
+
+- **folders** — every server except Gmail. A message lives in one folder;
+  archive/trash/spam are moves.
+- **allmail** — Gmail. Every message is in *All Mail*; other folders are
+  labels. metomail syncs Inbox, Sent, Drafts, Spam, Trash and All Mail.
+  Archiving removes the Inbox label; moving to Trash or Spam copies out of
+  All Mail, restoring moves out of Trash or Spam, and label changes are
+  `X-GM-LABELS` stores — Gmail's documented semantics, through the same
+  `WriteClient`. Labels are imported with `X-GM-LABELS`, incrementally via
+  CONDSTORE; Gmail labels named like a system tag (e.g. "Spam") become
+  "Spam (label)".
+
+## Accounts and isolation
+
+Each account has its own Maildir and its own notmuch database. A malformed or
+hostile message in one account cannot affect another's index, and an account
+can be removed by deleting two directories.
+
+## Storage
+
+`metomail.db` (SQLite, WAL) holds the login password hash, sessions (as
+hashes of their tokens), account records, label display settings,
+preferences and the queue of pending changes. Mail credentials are kept in
+per-account files with mode 0600, never in the database or in API responses.
+
+## Security boundaries
+
+See [SECURITY.md](../SECURITY.md) for the threat model. In short: a single
+password with scrypt hashing; sessions bound to the password (changing it
+signs everyone out); CSRF tokens on every write plus an Origin check;
+message HTML rendered in a sandboxed frame without scripts and with a
+Content-Security-Policy that blocks remote content until allowed; MIME types
+declared by senders never echoed back; every subprocess call list-argv with
+`--` before queries and tag changes passed on stdin.
+
+## Code map
+
+| Module | Role |
+|---|---|
+| `app.py` | FastAPI app, middleware (auth, CSRF, headers), static UI |
+| `api/` | HTTP routes |
+| `context.py` | shared objects of a running server |
+| `accounts.py` | account records, paths, secrets |
+| `imap.py` | connecting, probing folder roles, server-side moves and deletes |
+| `providers.py` | presets for well-known providers |
+| `mbsync.py` | generated mbsync config, running mbsync |
+| `maildir.py` | notmuch config, folder-derived tags |
+| `sync.py` | per-account workers |
+| `actions.py` | archive, trash, spam, move, flags, labels |
+| `service.py` | reading: thread lists, threads, sidebar, attachments |
+| `notmuch.py` | safe wrapper around the notmuch CLI |
+| `query.py` | Gmail search syntax → notmuch |
+| `mime.py` | message parts, inline images, calendar invitations |
+| `gmail.py` | Gmail label import |
+| `smtp.py` | building and sending mail |
+| `auth.py`, `store.py`, `prefs.py`, `translate.py` | the rest |

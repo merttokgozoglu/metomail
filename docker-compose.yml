@@ -1,0 +1,22 @@
+# metomail — start with:  docker compose up -d
+# then open http://localhost:9700 and enter the setup code from:
+#   docker compose logs metomail
+services:
+  metomail:
+    image: ghcr.io/merttokgozoglu/metomail:latest
+    build: .
+    container_name: metomail
+    ports:
+      # Loopback only. Put a TLS reverse proxy in front to reach it from
+      # elsewhere (see docs/deployment.md), and set METOMAIL_TRUSTED_PROXIES.
+      - "127.0.0.1:9700:9700"
+    volumes:
+      - metomail-data:/data
+    environment:
+      METOMAIL_SYNC_INTERVAL: "300"
+      # METOMAIL_TRUSTED_PROXIES: "172.16.0.0/12"
+      # METOMAIL_TRANSLATE_URL: "https://libretranslate.example.org"
+    restart: unless-stopped
+
+volumes:
+  metomail-data:

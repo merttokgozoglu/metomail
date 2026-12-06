@@ -1,0 +1,712 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import * as api from './api'
+import type { Account, Action, AllowedImages, Message, Preferences, ServerConfig, Sidebar as SidebarData,
+              SidebarLabel, SyncStatus, Thread, ThreadDetail } from './api'
+import { AccountForm } from './AccountForm'
+import { ComposeDialog, type ComposeData } from './ComposeDialog'
+import { LabelPicker } from './LabelPicker'
+import { Settings } from './Settings'
+import { Sidebar } from './Sidebar'
+import { SyncBanner } from './SyncProgress'
+import { ThreadList } from './ThreadList'
+import { ThreadView } from './ThreadView'
+import { useTheme } from './useTheme'
+import { forwardBody, forwardSubject, quoteBody, replySubject } from './util'
+
+const ACCOUNT_KEY = 'metomail-account'
+const DEFAULT_QUERY = 'tag:inbox'
+
+interface Toast { text: string; undo?: () => Promise<unknown> }
+
+/** API selection for list rows: threads in conversation view, messages otherwise. */
+function selectionOf(items: Thread[]): api.Selection {
+  const messageIds = items.filter(t => t.message_id).map(t => t.message_id as string)
+  const threadIds = items.filter(t => !t.message_id).map(t => t.thread_id)
+  return { thread_ids: threadIds, message_ids: messageIds }
+}
+
+// What undoes an action, and how to announce it.
+const UNDO: Partial<Record<Action, [Action, string | null]>> = {
+  archive: ['inbox', 'archive'], trash: ['inbox', 'trash'], spam: ['not_spam', 'spam'],
+  read: ['unread', null], unread: ['read', null], star: ['unstar', null], unstar: ['star', null],
+}
+const SOURCE_VIEWS = new Set(['inbox', 'archive', 'sent', 'drafts', 'spam', 'trash'])
+const DONE: Partial<Record<Action, string>> = {
+  archive: 'Archived', trash: 'Moved to Trash', spam: 'Marked as spam', inbox: 'Moved to Inbox',
+  not_spam: 'Not spam', delete_forever: 'Deleted forever', move: 'Moved',
+}
+
+export default function App({ onSignedOut }: { onSignedOut: () => void }) {
+  const [accounts, setAccounts] = useState<Account[] | null>(null)
+  const [currentId, setCurrentId] = useState<string | null>(() => localStorage.getItem(ACCOUNT_KEY))
+  const [statuses, setStatuses] = useState<Record<string, SyncStatus>>({})
+  const [config, setConfig] = useState<ServerConfig | null>(null)
+  const [prefs, setPrefs] = useState<Preferences | null>(null)
+  const [allowed, setAllowed] = useState<AllowedImages | null>(null)
+  const [adding, setAdding] = useState(false)
+  const [showSettings, setShowSettings] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const { theme, cycleTheme } = useTheme()
+
+  const reloadAccounts = useCallback(async () => {
+    const list = await api.listAccounts()
+    setAccounts(list)
+    setStatuses(Object.fromEntries(list.map(a => [a.id, a.status])))
+    return list
+  }, [])
+
+  useEffect(() => {
+    reloadAccounts().catch(e => setError(e.message))
+    api.serverConfig().then(setConfig).catch(() => {})
+    api.getPreferences().then(setPrefs).catch(() => {})
+    api.allowedImages().then(setAllowed).catch(() => {})
+    return api.subscribeSync(s => setStatuses(prev => ({ ...prev, ...s })))
+  }, [reloadAccounts])
+
+  const current = useMemo(() => {
+    if (!accounts?.length) return null
+    return accounts.find(a => a.id === currentId) ?? accounts[0]
+  }, [accounts, currentId])
+
+  const switchAccount = useCallback((id: string) => {
+    setCurrentId(id)
+    localStorage.setItem(ACCOUNT_KEY, id)
+  }, [])
+
+  if (accounts === null) {
+    return <div className="login-page">{error ? <div className="login-error">{error}</div>
+      : <span className="material-icons-outlined spin" style={{ fontSize: 32 }}>sync</span>}</div>
+  }
+
+  if (!current || adding) {
+    return (
+      <AccountForm
+        first={!current}
+        onCancel={current ? () => setAdding(false) : undefined}
+        onCreated={async account => {
+          await reloadAccounts()
+          switchAccount(account.id)
+          setAdding(false)
+        }}
+      />
+    )
+  }
+
+  return (
+    <>
+      <Mailbox
+        key={current.id}
+        account={current}
+        accounts={accounts}
+        statuses={statuses}
+        config={config}
+        prefs={prefs}
+        allowed={allowed}
+        theme={theme}
+        onCycleTheme={cycleTheme}
+        onSwitchAccount={switchAccount}
+        onAddAccount={() => setAdding(true)}
+        onOpenSettings={() => setShowSettings(true)}
+        onAllowedChanged={() => api.allowedImages().then(setAllowed).catch(() => {})}
+      />
+      {showSettings && (
+        <Settings
+          accounts={accounts}
+          config={config}
+          prefs={prefs}
+          onPrefs={setPrefs}
+          onAccountsChanged={reloadAccounts}
+          onAllowedChanged={() => api.allowedImages().then(setAllowed).catch(() => {})}
+          onAddAccount={() => { setShowSettings(false); setAdding(true) }}
+          onSignOut={async () => { await api.logout(); onSignedOut() }}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
+    </>
+  )
+}
+
+interface MailboxProps {
+  account: Account
+  accounts: Account[]
+  statuses: Record<string, SyncStatus>
+  config: ServerConfig | null
+  prefs: Preferences | null
+  allowed: AllowedImages | null
+  theme: string
+  onCycleTheme: () => void
+  onSwitchAccount: (id: string) => void
+  onAddAccount: () => void
+  onOpenSettings: () => void
+  onAllowedChanged: () => void
+}
+
+function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, onCycleTheme,
+                   onSwitchAccount, onAddAccount, onOpenSettings, onAllowedChanged }: MailboxProps) {
+  const aid = account.id
+  const conversation = prefs?.conversation_view ?? true
+  const pageSize = prefs?.page_size ?? 50
+
+  const [query, setQuery] = useState(DEFAULT_QUERY)
+  // The sidebar entry being viewed; tells the server which copies an action moves.
+  const [view, setView] = useState<string | null>('inbox')
+  const [search, setSearch] = useState('')
+  const [page, setPage] = useState(0)
+  const [list, setList] = useState<api.ThreadPage | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [snippets, setSnippets] = useState<Record<string, string>>({})
+  const [cursor, setCursor] = useState(0)
+  const [checked, setChecked] = useState<Set<string>>(new Set())
+  const [open, setOpen] = useState<{ detail: ThreadDetail; index: number } | null>(null)
+  const [sidebar, setSidebar] = useState<SidebarData | null>(null)
+  const [compose, setCompose] = useState<ComposeData | null>(null)
+  const [toast, setToast] = useState<Toast | null>(null)
+  const [labelMenu, setLabelMenu] = useState<{ label: SidebarLabel; x: number; y: number } | null>(null)
+  const [picker, setPicker] = useState<{ x: number; y: number; ids: string[] } | null>(null)
+  const [help, setHelp] = useState(false)
+  const [drawer, setDrawer] = useState(false)
+  const searchRef = useRef<HTMLInputElement>(null)
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const status = statuses[aid]
+  const canSend = !!account.smtp
+  const threads = useMemo(() => list?.threads ?? [], [list])
+
+  const notify = useCallback((t: Toast) => {
+    setToast(t)
+    if (toastTimer.current) clearTimeout(toastTimer.current)
+    toastTimer.current = setTimeout(() => setToast(null), 7000)
+  }, [])
+  const fail = useCallback((e: unknown) => notify({ text: e instanceof Error ? e.message : String(e) }),
+                           [notify])
+
+  const refreshSidebar = useCallback(() => {
+    api.sidebar(aid).then(setSidebar).catch(() => {})
+  }, [aid])
+
+  const load = useCallback(async (q: string, p: number, keepCursor = false) => {
+    setLoading(true)
+    try {
+      const data = await api.listThreads(aid, q, p, pageSize, conversation)
+      setList(data)
+      setPage(p)
+      if (!keepCursor) setCursor(0)
+      setChecked(new Set())
+      const ids = data.threads.map(t => t.thread_id).filter(id => /^[0-9a-f]{16}$/.test(id))
+      api.snippets(aid, ids).then(setSnippets).catch(() => setSnippets({}))
+    } catch (e) {
+      fail(e)
+    } finally {
+      setLoading(false)
+    }
+  }, [aid, pageSize, conversation, fail])
+
+  const refresh = useCallback(() => {
+    load(query, page, true)
+    refreshSidebar()
+  }, [load, query, page, refreshSidebar])
+
+  useEffect(() => { load(query, 0) }, [query, load])
+  useEffect(() => { refreshSidebar() }, [refreshSidebar])
+
+  // When a sync finishes, show what arrived.
+  const lastState = useRef(status?.state)
+  useEffect(() => {
+    if (lastState.current === 'syncing' && status?.state !== 'syncing' && !open) refresh()
+    lastState.current = status?.state
+  }, [status?.state, open, refresh])
+
+  const openThread = useCallback(async (index: number, source: Thread[] = threads) => {
+    const t = source[index]
+    if (!t) return
+    try {
+      const detail = t.message_id ? await api.getMessage(aid, t.message_id)
+                                  : await api.getThread(aid, t.thread_id)
+      // One history entry per visit to a conversation, so the browser's back
+      // button returns to the list instead of leaving the app.
+      if (history.state?.metomail !== 'thread') history.pushState({ metomail: 'thread' }, '')
+      setOpen({ detail, index })
+      setCursor(index)
+      if (detail.tags.includes('unread')) {
+        api.act(aid, 'read', selectionOf([t])).then(refreshSidebar).catch(() => {})
+      }
+    } catch (e) { fail(e) }
+  }, [aid, threads, fail, refreshSidebar])
+
+  const closeThread = useCallback(() => {
+    if (history.state?.metomail === 'thread') {
+      history.back()  // the popstate handler below closes the conversation
+      return
+    }
+    setOpen(null)
+    load(query, page, true)
+  }, [load, query, page])
+
+  useEffect(() => {
+    const onPop = () => {
+      setOpen(null)
+      load(query, page, true)
+    }
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [load, query, page])
+
+  const targets = useCallback((): Thread[] => {
+    if (open) return [threads[open.index] ?? { thread_id: open.detail.thread_id } as Thread]
+    if (checked.size) return threads.filter(t => checked.has(t.thread_id))
+    return threads[cursor] ? [threads[cursor]] : []
+  }, [open, threads, checked, cursor])
+
+  const perform = useCallback(async (action: Action, items: Thread[] = targets(), folder?: string) => {
+    if (!items.length) return
+    if (action === 'delete_forever' &&
+        !confirm(`Delete ${items.length} conversation(s) forever? This cannot be undone.`)) return
+    const sel = selectionOf(items)
+    const source = view && (SOURCE_VIEWS.has(view) || view.startsWith('folder:')) ? view : null
+    let outcome: { messages: number; skipped: number }
+    try {
+      outcome = await api.act(aid, action, sel, folder, source)
+    } catch (e) { return fail(e) }
+    if (outcome.skipped) {
+      notify({ text: `${outcome.skipped} message${outcome.skipped > 1 ? 's are' : ' is'} in more ` +
+                     'than one folder and was left alone. Open the folder to act on one copy.' })
+      if (!outcome.messages) return
+    }
+    const leaves = ['archive', 'trash', 'spam', 'inbox', 'not_spam', 'delete_forever', 'move']
+                     .includes(action)
+    if (leaves && open) {
+      // Gmail behaviour: after acting on an open conversation, show the next one.
+      const remaining = threads.filter(t => !items.includes(t))
+      setList(l => l ? { ...l, threads: remaining, total: Math.max(0, l.total - items.length) } : l)
+      if (remaining[open.index]) openThread(open.index, remaining)
+      else setOpen(null)
+    } else if (leaves) {
+      setList(l => l ? { ...l, threads: l.threads.filter(t => !items.includes(t)),
+                         total: Math.max(0, l.total - items.length) } : l)
+      setChecked(new Set())
+    } else {
+      load(query, page, true)
+      if (open) api.getThread(aid, open.detail.thread_id).then(d => setOpen(o => o && { ...o, detail: d }))
+        .catch(() => {})
+    }
+    refreshSidebar()
+    const undo = UNDO[action]
+    // Taken in a user folder, undo puts the message back in that folder.
+    const backTo = source?.startsWith('folder:') && ['archive', 'trash', 'spam'].includes(action)
+      ? source.slice('folder:'.length) : null
+    const undoIt = backTo && undo
+      ? () => api.act(aid, 'move', sel, backTo, undo[1])
+      : undo ? () => api.act(aid, undo[0], sel, undefined, undo[1]) : null
+    if (DONE[action]) {
+      notify({ text: `${DONE[action]}: ${outcome.messages} message${outcome.messages === 1 ? '' : 's'}`,
+               undo: undoIt ? async () => { await undoIt(); refresh() } : undefined })
+    }
+  }, [aid, view, targets, open, threads, openThread, load, query, page, refreshSidebar, notify, fail, refresh])
+
+  const toggleStar = (items: Thread[] = targets()) => {
+    const starred = items.every(t => t.tags.includes('flagged'))
+    perform(starred ? 'unstar' : 'star', items)
+  }
+
+  const reply = useCallback((msg: Message, all: boolean) => {
+    const to = (msg.reply_to_list[0] ?? msg.sender).email
+    const own = new Set([account.email.toLowerCase()])
+    const cc = all ? [...msg.to_list, ...msg.cc_list].map(a => a.email)
+      .filter((a, i, list) => !own.has(a) && a !== to && list.indexOf(a) === i) : []
+    // Messages without a usable Message-ID get notmuch's synthetic id, which
+    // is not an RFC 5322 msg-id and cannot go into In-Reply-To.
+    const threading = msg.id.includes('@') && !msg.id.startsWith('notmuch-sha1-')
+    setCompose({
+      mode: all ? 'reply-all' : 'reply',
+      to,
+      cc: cc.join(', '),
+      subject: replySubject(msg.subject),
+      body: quoteBody(msg.from, msg.date, msg.body_text),
+      in_reply_to: threading ? `<${msg.id}>` : undefined,
+      references: threading ? `<${msg.id}>` : undefined,
+    })
+  }, [account.email])
+
+  const forward = useCallback((msg: Message) => {
+    setCompose({
+      mode: 'forward',
+      subject: forwardSubject(msg.subject),
+      body: forwardBody(msg.from, msg.date, msg.subject, msg.to, msg.body_text),
+      forwardFrom: msg.has_attachment ? msg.id : undefined,
+    })
+  }, [])
+
+  const navigate = useCallback(async (delta: number) => {
+    if (!open) return
+    const next = open.index + delta
+    if (next >= 0 && next < threads.length) return openThread(next)
+    const total = list?.total ?? 0
+    const p = page + (delta > 0 ? 1 : -1)
+    if (p < 0 || p * pageSize >= total) return
+    const data = await api.listThreads(aid, query, p, pageSize, conversation)
+    setList(data)
+    setPage(p)
+    openThread(delta > 0 ? 0 : data.threads.length - 1, data.threads)
+  }, [open, threads, openThread, list, page, pageSize, aid, query, conversation])
+
+  const goTo = (key: string | null, q: string) => {
+    setSearch('')
+    setOpen(null)
+    setView(key)
+    setQuery(q)
+  }
+
+  const submitSearch = (e: FormEvent) => {
+    e.preventDefault()
+    if (search.trim()) {
+      setOpen(null)
+      setView(null)
+      setQuery(search.trim())
+    }
+  }
+
+  // Keyboard shortcuts, Gmail style.
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement
+      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) || el.isContentEditable) return
+      if (compose || picker || e.ctrlKey || e.metaKey || e.altKey) return
+      const k = e.key
+      const handled = () => e.preventDefault()
+      if (k === '?') { handled(); setHelp(h => !h); return }
+      if (k === 'Escape' && help) { setHelp(false); return }
+      if (k === '/') { handled(); searchRef.current?.focus(); return }
+      if (k === 'c' && canSend) { handled(); setCompose({ mode: 'compose' }); return }
+      if (k === 'e') { handled(); perform('archive'); return }
+      if (k === '#') { handled(); perform('trash'); return }
+      if (k === '!') { handled(); perform('spam'); return }
+      if (k === 's') { handled(); toggleStar(); return }
+      if (k === 'I') { handled(); perform('read'); return }
+      if (k === 'U') { handled(); perform('unread'); return }
+      if (k === 'l') {
+        handled()
+        const items = targets()
+        if (items.length) setPicker({ x: window.innerWidth / 2 - 140, y: 120,
+                                       ids: items.map(t => t.thread_id) })
+        return
+      }
+      if (open) {
+        const last = open.detail.messages[open.detail.messages.length - 1]
+        if (k === 'u' || k === 'Escape') { handled(); closeThread() }
+        else if (k === 'j' || k === 'ArrowRight') { handled(); navigate(1) }
+        else if (k === 'k' || k === 'ArrowLeft') { handled(); navigate(-1) }
+        else if (k === 'r' && canSend && last) { handled(); reply(last, false) }
+        else if (k === 'a' && canSend && last) { handled(); reply(last, true) }
+        else if (k === 'f' && canSend && last) { handled(); forward(last) }
+        return
+      }
+      if (k === 'j' || k === 'ArrowDown') { handled(); setCursor(i => Math.min(i + 1, threads.length - 1)) }
+      else if (k === 'k' || k === 'ArrowUp') { handled(); setCursor(i => Math.max(i - 1, 0)) }
+      else if (k === 'o' || k === 'Enter') { handled(); openThread(cursor) }
+      else if (k === 'x' && threads[cursor]) {
+        handled()
+        const id = threads[cursor].thread_id
+        setChecked(s => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n })
+      }
+    }
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+  })
+
+  const total = list?.total ?? 0
+  const from = page * pageSize + 1
+  const to = Math.min((page + 1) * pageSize, total)
+  const allChecked = threads.length > 0 && threads.every(t => checked.has(t.thread_id))
+  const inTrash = query === 'tag:deleted'
+  const inSpam = query === 'tag:spam'
+  const hiddenLabels = new Set((sidebar?.labels ?? []).filter(l => l.message_visibility === 'hide')
+                                                       .map(l => l.name))
+  const labelNames = (sidebar?.labels ?? []).map(l => l.name)
+  const folderNames = account.topology === 'folders'
+    ? [...Object.values(account.roles), ...(sidebar?.folders ?? []).map(f => f.name)]
+    : []
+
+  return (
+    <div className="app">
+      <header className="header">
+        <button className="btn-icon menu-btn" onClick={() => setDrawer(d => !d)}
+                aria-label="Mailboxes" aria-expanded={drawer}>
+          <span className="material-icons-outlined">menu</span>
+        </button>
+        <div className="logo">
+          <span className="logo-icon material-icons-outlined">mail</span>
+          metomail
+        </div>
+        <form className="search-box" onSubmit={submitSearch} role="search">
+          <span className="search-icon material-icons-outlined">search</span>
+          <input ref={searchRef} type="search" value={search} onChange={e => setSearch(e.target.value)}
+                 placeholder="Search mail — from: to: subject: is:unread has:attachment larger:5M newer_than:7d"
+                 aria-label="Search mail" />
+          <span className="search-shortcut">/</span>
+        </form>
+        <div className="header-actions">
+          <button className="btn-icon" onClick={() => setHelp(true)} title="Keyboard shortcuts (?)">
+            <span className="material-icons-outlined">keyboard</span>
+          </button>
+          <button className="btn-icon" onClick={onCycleTheme} title={`Theme: ${theme}`}>
+            <span className="material-icons-outlined">
+              {theme === 'dark' ? 'dark_mode' : theme === 'light' ? 'light_mode' : 'brightness_auto'}
+            </span>
+          </button>
+          <button className="btn-icon" onClick={onOpenSettings} title="Settings">
+            <span className="material-icons-outlined">settings</span>
+          </button>
+          <button className={`btn ${status?.state === 'syncing' ? 'syncing' : ''}`}
+                  onClick={() => api.syncAccount(aid).catch(fail)} title="Sync now">
+            <span className={`material-icons-outlined ${status?.state === 'syncing' ? 'spin' : ''}`}
+                  style={{ fontSize: 18 }}>sync</span>
+            {status?.state === 'syncing' ? 'Syncing…' : 'Sync'}
+          </button>
+        </div>
+      </header>
+
+      <SyncBanner status={status} account={account} hasMail={total > 0 || query !== DEFAULT_QUERY}
+                  onFix={onOpenSettings} />
+
+      <div className={`main ${drawer ? 'drawer-open' : ''}`}>
+        {drawer && <div className="drawer-backdrop" onClick={() => setDrawer(false)} />}
+        <Sidebar
+          accounts={accounts} current={account} statuses={statuses} data={sidebar}
+          activeQuery={query} canCompose={canSend}
+          onCompose={() => { setDrawer(false); setCompose({ mode: 'compose' }) }}
+          onSwitchAccount={onSwitchAccount} onAddAccount={onAddAccount}
+          onOpen={(key, q) => { setDrawer(false); goTo(key, q) }}
+          onLabelMenu={(label, x, y) => setLabelMenu({ label, x, y })}
+        />
+
+        <main className="thread-list-container">
+          {open ? (
+            <ThreadView
+              key={open.detail.thread_id}
+              account={account}
+              thread={open.detail}
+              allowed={allowed}
+              translation={config?.translation.enabled ? prefs : null}
+              position={page * pageSize + open.index + 1}
+              total={total}
+              onBack={closeThread}
+              onPrev={() => navigate(-1)}
+              onNext={() => navigate(1)}
+              onAction={a => perform(a)}
+              onStar={() => toggleStar()}
+              onLabels={(x, y) => setPicker({ x, y, ids: [open.detail.thread_id] })}
+              onMove={folderNames.length ? f => perform('move', targets(), f) : undefined}
+              folders={folderNames}
+              onReply={canSend ? m => reply(m, false) : undefined}
+              onReplyAll={canSend ? m => reply(m, true) : undefined}
+              onForward={canSend ? forward : undefined}
+              onAllowedChanged={onAllowedChanged}
+              hiddenLabels={hiddenLabels}
+            />
+          ) : (
+            <>
+              <div className="thread-list-toolbar">
+                <div className="toolbar-actions">
+                  <input type="checkbox" className="select-all" checked={allChecked}
+                         aria-label="Select all"
+                         onChange={() => setChecked(allChecked ? new Set()
+                                                               : new Set(threads.map(t => t.thread_id)))} />
+                  {checked.size === 0 ? (
+                    <button className="btn-icon" title="Refresh" onClick={refresh}>
+                      <span className="material-icons-outlined">refresh</span>
+                    </button>
+                  ) : (
+                    <>
+                      {!inTrash && !inSpam && <ToolButton icon="archive" title="Archive (e)" onClick={() => perform('archive')} />}
+                      {inSpam && <ToolButton icon="report_off" title="Not spam" onClick={() => perform('not_spam')} />}
+                      {!inSpam && <ToolButton icon="report" title="Spam (!)" onClick={() => perform('spam')} />}
+                      {inTrash
+                        ? <ToolButton icon="delete_forever" title="Delete forever" onClick={() => perform('delete_forever')} />
+                        : <ToolButton icon="delete" title="Delete (#)" onClick={() => perform('trash')} />}
+                      <ToolButton icon="drafts" title="Mark as read" onClick={() => perform('read')} />
+                      <ToolButton icon="mark_email_unread" title="Mark as unread" onClick={() => perform('unread')} />
+                      <ToolButton icon="label" title="Labels (l)"
+                                  onClick={e => setPicker({ x: e.clientX, y: e.clientY + 12, ids: [...checked] })} />
+                      <span className="selection-count">{checked.size} selected</span>
+                    </>
+                  )}
+                </div>
+                <div className="toolbar-spacer" />
+                {total > 0 && (
+                  <div className="toolbar-pagination">
+                    <span className="page-info">
+                      {from.toLocaleString()}–{to.toLocaleString()} of {list?.total_is_exact ? '' : 'about '}
+                      {total.toLocaleString()}{list?.truncated ? '+' : ''}
+                    </span>
+                    <button className="btn-icon" disabled={page === 0} onClick={() => load(query, page - 1)} title="Newer">
+                      <span className="material-icons-outlined">chevron_left</span>
+                    </button>
+                    <button className="btn-icon" disabled={to >= total} onClick={() => load(query, page + 1)} title="Older">
+                      <span className="material-icons-outlined">chevron_right</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+              {list?.ignored.length ? (
+                <div className="search-note">
+                  Ignored operators metomail cannot search locally: {list.ignored.join(', ')}
+                </div>
+              ) : null}
+              {loading && !list ? (
+                <div className="loading">Loading…</div>
+              ) : threads.length === 0 ? (
+                <EmptyState query={query} syncing={status?.state === 'syncing'} />
+              ) : (
+                <ThreadList
+                  threads={threads} cursor={cursor} checked={checked} snippets={snippets}
+                  hiddenLabels={hiddenLabels}
+                  onOpen={i => openThread(i)}
+                  onCursor={setCursor}
+                  onCheck={(id, on) => setChecked(s => { const n = new Set(s); if (on) n.add(id); else n.delete(id); return n })}
+                  onStar={t => toggleStar([t])}
+                />
+              )}
+            </>
+          )}
+        </main>
+      </div>
+
+      {toast && (
+        <div className="undo-toast" role="status">
+          <span>{toast.text}</span>
+          {toast.undo && (
+            <button className="undo-btn" onClick={async () => { setToast(null); await toast.undo?.().catch(fail) }}>
+              Undo
+            </button>
+          )}
+          <button className="undo-close" onClick={() => setToast(null)} aria-label="Dismiss">
+            <span className="material-icons-outlined" style={{ fontSize: 16 }}>close</span>
+          </button>
+        </div>
+      )}
+
+      {labelMenu && (
+        <LabelMenu account={aid} menu={labelMenu} onClose={() => setLabelMenu(null)}
+                   onChanged={() => { setLabelMenu(null); refreshSidebar(); refresh() }} onError={fail} />
+      )}
+
+      {picker && (
+        <LabelPicker
+          x={picker.x} y={picker.y} labels={labelNames}
+          applied={new Set(threads.filter(t => picker.ids.includes(t.thread_id))
+                                  .flatMap(t => t.tags))}
+          onApply={async (add, remove) => {
+            setPicker(null)
+            try {
+              await api.applyLabels(aid, { thread_ids: picker.ids }, add, remove)
+              refresh()
+              if (open) api.getThread(aid, open.detail.thread_id).then(d => setOpen(o => o && { ...o, detail: d }))
+            } catch (e) { fail(e) }
+          }}
+          onClose={() => setPicker(null)}
+        />
+      )}
+
+      {help && <ShortcutHelp onClose={() => setHelp(false)} />}
+
+      {compose && (
+        <ComposeDialog
+          account={account} data={compose}
+          onClose={() => setCompose(null)}
+          onSent={() => { setCompose(null); notify({ text: 'Message sent' }); refresh() }}
+        />
+      )}
+    </div>
+  )
+}
+
+function ToolButton({ icon, title, onClick }: {
+  icon: string; title: string; onClick: (e: React.MouseEvent) => void
+}) {
+  return (
+    <button className="btn-icon" title={title} aria-label={title} onClick={onClick}>
+      <span className="material-icons-outlined">{icon}</span>
+    </button>
+  )
+}
+
+function EmptyState({ query, syncing }: { query: string; syncing: boolean }) {
+  const inbox = query === DEFAULT_QUERY
+  return (
+    <div className="empty-state">
+      <span className="material-icons-outlined icon">{syncing ? 'cloud_sync' : inbox ? 'inbox' : 'search_off'}</span>
+      <div>{syncing ? 'Your mail is on its way. Messages appear here as they arrive.'
+                    : inbox ? 'Inbox zero. Nicely done.' : 'Nothing matches.'}</div>
+    </div>
+  )
+}
+
+function LabelMenu({ account, menu, onClose, onChanged, onError }: {
+  account: string; menu: { label: SidebarLabel; x: number; y: number }
+  onClose: () => void; onChanged: () => void; onError: (e: unknown) => void
+}) {
+  const { label } = menu
+  const set = (key: string, value: string) =>
+    api.setLabelSetting(account, label.name, key, value).then(onChanged).catch(onError)
+  const top = Math.min(menu.y, window.innerHeight - 330)
+  const left = Math.min(menu.x, window.innerWidth - 230)
+  return (
+    <>
+      <div className="label-context-backdrop" onClick={onClose} />
+      <div className="label-context-menu" style={{ top, left }} role="menu">
+        <div className="label-context-title">{label.name}</div>
+        <div className="label-context-section">In label list</div>
+        {(['show', 'unread', 'hide'] as const).map(v => (
+          <button key={v} className={`label-context-item ${label.visibility === v ? 'active' : ''}`}
+                  onClick={() => set('list_visibility', v)}>
+            {v === 'show' ? 'Show' : v === 'unread' ? 'Show if unread' : 'Hide'}
+          </button>
+        ))}
+        <div className="label-context-divider" />
+        <div className="label-context-section">In message list</div>
+        {(['show', 'hide'] as const).map(v => (
+          <button key={v} className={`label-context-item ${label.message_visibility === v ? 'active' : ''}`}
+                  onClick={() => set('message_visibility', v)}>
+            {v === 'show' ? 'Show' : 'Hide'}
+          </button>
+        ))}
+        <div className="label-context-divider" />
+        <button className="label-context-item" onClick={() => {
+          const name = prompt('Rename label', label.name)?.trim()
+          if (name && name !== label.name) api.renameLabel(account, label.name, name).then(onChanged).catch(onError)
+        }}>Rename…</button>
+        <button className="label-context-item danger" onClick={() => {
+          if (confirm(`Remove the label "${label.name}" from every message? Messages stay where they are.`)) {
+            api.deleteLabel(account, label.name).then(onChanged).catch(onError)
+          }
+        }}>Remove label</button>
+      </div>
+    </>
+  )
+}
+
+const SHORTCUTS: [string, string][] = [
+  ['j / k', 'Next / previous conversation'], ['o or Enter', 'Open'], ['u or Esc', 'Back to list'],
+  ['x', 'Select conversation'], ['e', 'Archive'], ['#', 'Delete'], ['!', 'Report spam'],
+  ['s', 'Star'], ['Shift+I / Shift+U', 'Mark read / unread'], ['l', 'Labels'],
+  ['c', 'Compose'], ['r / a / f', 'Reply / reply all / forward'], ['/', 'Search'], ['?', 'This help'],
+]
+
+function ShortcutHelp({ onClose }: { onClose: () => void }) {
+  return (
+    <div className="settings-overlay" onClick={onClose}>
+      <div className="shortcut-help" role="dialog" aria-label="Keyboard shortcuts" onClick={e => e.stopPropagation()}>
+        <div className="settings-header">
+          <h2>Keyboard shortcuts</h2>
+          <button className="btn-icon" onClick={onClose} aria-label="Close">
+            <span className="material-icons-outlined">close</span>
+          </button>
+        </div>
+        <table>
+          <tbody>
+            {SHORTCUTS.map(([k, d]) => <tr key={k}><td><kbd>{k}</kbd></td><td>{d}</td></tr>)}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
+}

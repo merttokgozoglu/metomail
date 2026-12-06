@@ -1,0 +1,162 @@
+<div align="center">
+
+# metomail
+
+**Your email, on your own disk.**<br>
+A self-hosted, Gmail-style webmail that keeps a complete local copy of every
+IMAP account and searches all of it in milliseconds.
+
+[![CI](https://github.com/merttokgozoglu/metomail/actions/workflows/ci.yml/badge.svg)](https://github.com/merttokgozoglu/metomail/actions/workflows/ci.yml)
+[![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)
+[![Container](https://img.shields.io/badge/ghcr.io-metomail-2496ED?logo=docker&logoColor=white)](https://github.com/merttokgozoglu/metomail/pkgs/container/metomail)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/inbox-dark.png">
+  <img src="docs/images/inbox-light.png" alt="The metomail inbox" width="900">
+</picture>
+
+</div>
+
+---
+
+Your mail provider holds the only searchable copy of years of your life, and
+reads it on its terms. metomail mirrors your mailboxes to a machine you
+control, indexes them with [notmuch](https://notmuchmail.org), and gives you
+a fast, keyboard-driven web interface on top — while staying in two-way sync,
+so archiving here archives on your phone too.
+
+- **Any IMAP account.** Gmail, Fastmail, iCloud, Yahoo, mailbox.org, Posteo,
+  your own Dovecot — several at once, each isolated in its own index.
+- **Local and fast.** Every message lives on your disk as plain Maildir
+  files, indexed by Xapian. Searches over a mailbox of several hundred
+  thousand messages come back in tens of milliseconds, in Gmail's syntax.
+- **Two-way sync.** Read, star, archive, delete, move and label here; the
+  changes reach the server (and from there every other client) within
+  seconds. Changes made elsewhere come back the same way.
+- **Private by default.** Remote images and tracking pixels are blocked until
+  you allow a sender. Message HTML is rendered in a script-less sandbox. No
+  analytics, no external calls, no account with us — there is no us.
+- **Yours to keep.** If a provider closes your account or deletes old mail,
+  your archive is still a folder of standard files you can back up, grep, or
+  open with any Maildir client.
+- **One container.** `docker compose up -d`, open the browser, paste a setup
+  code, add an account. No config files to edit.
+
+## Quick start
+
+You need Docker with Compose.
+
+```bash
+curl -O https://raw.githubusercontent.com/merttokgozoglu/metomail/main/docker-compose.yml
+docker compose up -d
+docker compose logs metomail | grep -A2 "setup code"
+```
+
+Open <http://localhost:9700>, enter the setup code, choose a password, and add
+your first account. The first sync of a large mailbox can take a while; mail
+shows up as it arrives, inbox first.
+
+> **Gmail, iCloud, Yahoo, Fastmail** and most large providers require an
+> **app password** for IMAP. See [docs/providers.md](docs/providers.md).
+
+To reach metomail from other devices, put it behind a TLS reverse proxy —
+[docs/deployment.md](docs/deployment.md) has a five-line Caddy example.
+
+## Features
+
+| | |
+|---|---|
+| **Search** | Gmail syntax: `from:` `to:` `subject:` `is:unread` `has:attachment` `label:` `in:` `larger:5M` `newer_than:7d` `after:2024/01/31` `-term` `"exact phrase"` `{a b}` `OR`, and more ([full list](docs/search.md)) |
+| **Reading** | Conversation and message views, inline images, calendar invitations, attachments, "download original" |
+| **Organizing** | Archive, delete, spam, star, read/unread, labels, move between folders, multi-select, undo |
+| **Writing** | Compose, reply, reply all, forward with attachments, per-account signatures, local draft autosave |
+| **Accounts** | Many accounts with a switcher; provider presets; connection test with readable errors |
+| **Keyboard** | `j` `k` `o` `u` `e` `#` `!` `s` `x` `l` `c` `r` `a` `f` `/` — press `?` in the app |
+| **Privacy** | Remote content blocked by a Content-Security-Policy inside the message frame; per-sender and per-domain allow lists |
+| **Translation** | Optional, through your own [LibreTranslate](https://libretranslate.com) server; off unless configured |
+| **Look** | Light, dark and automatic themes |
+
+<p align="center">
+  <img src="docs/images/thread-dark.png" alt="A conversation with a calendar invitation, in dark mode" width="900">
+</p>
+
+## How it works
+
+```
+             ┌──────────── one container ─────────────┐
+ IMAP ◀────▶ │ mbsync ─▶ Maildir ─▶ notmuch (Xapian) │ ◀──▶ browser
+ server      │     ▲                       │          │
+             │     └── metomail (FastAPI) ─┘          │
+ SMTP ◀───── │          sends, queues changes          │
+             └─────────────────────────────────────────┘
+```
+
+- **[mbsync](https://isync.sourceforge.io)** mirrors each IMAP folder to a
+  local Maildir folder and back; a flag set locally becomes an IMAP flag.
+- **Moves and deletions happen on the server first**, as single IMAP
+  operations (`UID MOVE`), and mbsync then mirrors the result. The server
+  never drops an original before its copy exists.
+- **[notmuch](https://notmuchmail.org)** indexes the Maildir with Xapian and
+  answers every query. One database per account keeps accounts isolated.
+- **metomail** translates Gmail search syntax, keeps tags such as `inbox` and
+  `spam` in step with folders, queues your actions for the sync worker, and
+  serves the React UI. Gmail's label model is handled natively: labels are
+  imported through Gmail's IMAP extensions rather than downloaded once per
+  label.
+
+More in [docs/architecture.md](docs/architecture.md).
+
+## Documentation
+
+- [Deployment](docs/deployment.md) — reverse proxy, TLS, backups, upgrades
+- [Configuration](docs/configuration.md) — every environment variable
+- [Providers](docs/providers.md) — app passwords and provider notes
+- [Search syntax](docs/search.md)
+- [Architecture](docs/architecture.md)
+- [Development](docs/development.md) — run it locally, tests, the dev stack
+- [Security model](SECURITY.md)
+
+## FAQ
+
+**How is this different from Roundcube or SnappyMail?**
+Those are IMAP clients: every search and every folder view is a request to
+your mail server. metomail keeps the mail itself and searches locally, which
+is what makes full-history search instant, works when the provider is slow,
+and leaves you with a copy you own.
+
+**Can I use it with Thunderbird or my phone at the same time?**
+Yes. The server stays the source of truth for everyone; metomail syncs both
+ways like any other client.
+
+**Is it multi-user?**
+No. One metomail instance serves one person, with as many mail accounts as
+they like. Run one instance per person.
+
+**What about Outlook / Microsoft 365?**
+Microsoft only allows OAuth2 for IMAP, which metomail does not support yet.
+It is the top item on the roadmap.
+
+**Does it send my mail anywhere?**
+No. metomail talks to your IMAP and SMTP servers and, only if you configure
+it, to a translation server of your choice. Nothing else.
+
+## Roadmap
+
+- OAuth2 sign-in (Microsoft 365 / Outlook.com, Google)
+- Unified inbox across accounts
+- Server-side drafts and scheduled send
+- Push (IMAP IDLE) instead of interval polling
+- Installable PWA and a mobile layout
+
+## Contributing
+
+Bug reports, provider reports ("works with X") and pull requests are welcome.
+Start with [CONTRIBUTING.md](CONTRIBUTING.md); security issues go to
+[SECURITY.md](SECURITY.md).
+
+## License
+
+[GNU Affero General Public License v3.0 or later](LICENSE). You may run,
+study, change and share metomail; if you offer a modified version to others
+over a network, you must offer them its source too.

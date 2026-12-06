@@ -1,0 +1,27 @@
+name: Bug report
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what happened instead.
+    validations: { required: true }
+  - type: input
+    id: version
+    attributes:
+      label: metomail version
+      description: Settings → Security shows it.
+    validations: { required: true }
+  - type: input
+    id: provider
+    attributes:
+      label: Mail provider
+      placeholder: Gmail, Fastmail, own Dovecot…
+  - type: textarea
+    id: logs
+    attributes:
+      label: Server log
+      description: "`docker compose logs --tail 200 metomail`. Remove addresses and subjects you do not want public."
+      render: text

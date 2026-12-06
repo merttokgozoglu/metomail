@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Populate the dev Dovecot with a synthetic corpus.
+
+Synthetic on purpose: code-level tests do not need real mail, and the owner's
+rule is that real-scale verification happens against the real mailbox, not
+against a fixture pretending to be one.
+
+The shapes here are chosen to break things that have already broken once:
+
+  * a folder whose name contains a space  ("Cloud Providers")
+  * a Message-ID containing a double quote (204 real ones do)
+  * a message that is not valid UTF-8      (11.8% of the real corpus)
+  * a message larger than 1 MB             (size search returned nothing)
+  * unread, flagged and answered messages, to exercise flag round-tripping
+"""
+
+import email.utils
+import imaplib
+import random
+import sys
+import time
+
+HOST, PORT = "127.0.0.1", 11143
+USER, PASSWORD = "dev@metomail.test", "devpassword"
+
+FOLDERS = {
+    "INBOX": 40,
+    "Sent": 12,
+    "Drafts": 3,
+    "Trash": 5,
+    "Junk": 4,
+    "Archive": 15,
+    "Cloud Providers": 8,
+}
+
+
+def message(i: int, folder: str, *, weird_id=False, latin1=False, big=False) -> bytes:
+    msgid = f'seed{i}."quoted"@dev.invalid' if weird_id else f"seed{i}@dev.invalid"
+    subject = f"{folder} synthetic {i}"
+    date = email.utils.formatdate(time.time() - i * 3600, localtime=True)
+    body = f"Synthetic message {i} in {folder}.\n"
+    if latin1:
+        # cp1254 bytes that are not valid UTF-8 -- the shape that crashed the
+        # raw-email path on ~50,000 real messages.
+        raw_body = body.encode("ascii") + "Türkçe: ödeme yapıldı\n".encode("cp1254")
+    else:
+        raw_body = body.encode("utf-8")
+    if big:
+        raw_body += b"X" * (1_200_000)  # over 1 MB, for size search
+
+    head = (
+        f"From: sender{i}@dev.invalid\r\n"
+        f"To: {USER}\r\n"
+        f"Subject: {subject}\r\n"
+        f"Message-ID: <{msgid}>\r\n"
+        f"Date: {date}\r\n"
+        f"MIME-Version: 1.0\r\n"
+        f"Content-Type: text/plain; charset={'iso-8859-9' if latin1 else 'utf-8'}\r\n"
+        f"\r\n"
+    ).encode("ascii")
+    return head + raw_body.replace(b"\n", b"\r\n")
+
+
+def main() -> int:
+    try:
+        imap = imaplib.IMAP4(HOST, PORT)
+        imap.login(USER, PASSWORD)
+    except Exception as e:
+        print(f"cannot reach dev Dovecot at {HOST}:{PORT}: {e}", file=sys.stderr)
+        print(
+            "start it with: docker compose -f docker-compose.dev.yml -p metomail-dev up -d dovecot",
+            file=sys.stderr,
+        )
+        return 1
+
+    random.seed(20260726)
+    n = 0
+    special = {"weird_id": 0, "latin1": 0, "big": 0}
+    for folder, count in FOLDERS.items():
+        target = f'"{folder}"' if " " in folder else folder
+        for i in range(count):
+            n += 1
+            weird = n % 17 == 0
+            latin = n % 7 == 0
+            big = n % 31 == 0
+            special["weird_id"] += weird
+            special["latin1"] += latin
+            special["big"] += big
+            msg = message(n, folder, weird_id=weird, latin1=latin, big=big)
+
+            flags = []
+            if n % 3 == 0:
+                flags.append("\\Seen")
+            if n % 11 == 0:
+                flags.append("\\Flagged")
+            if n % 13 == 0:
+                flags.append("\\Answered")
+            flag_str = "(" + " ".join(flags) + ")" if flags else None
+
+            typ, resp = imap.append(target, flag_str, None, msg)
+            if typ != "OK":
+                print(f"append to {folder} failed: {resp}", file=sys.stderr)
+                return 1
+
+    print(f"  seeded {n} messages across {len(FOLDERS)} folders")
+    print(f"    quoted Message-ID : {special['weird_id']}")
+    print(f"    non-UTF-8 body    : {special['latin1']}")
+    print(f"    larger than 1 MB  : {special['big']}")
+    for folder in FOLDERS:
+        target = f'"{folder}"' if " " in folder else folder
+        typ, data = imap.select(target, readonly=True)
+        print(f"    {folder:18} {int(data[0]) if typ == 'OK' else '?':>4} messages")
+        imap.close()
+    imap.logout()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,55 @@
+# Security
+
+metomail holds complete copies of people's mailboxes and the credentials to
+reach them. Security reports are taken seriously and answered promptly.
+
+## Reporting a vulnerability
+
+Please **do not open a public issue**. Use GitHub's private vulnerability
+reporting: *Security → Report a vulnerability* on the repository. Include the
+version, how to reproduce it, and what an attacker gains. You will get an
+acknowledgement within a few days, and credit in the release notes if you
+want it.
+
+Supported versions: the latest release.
+
+## Threat model
+
+metomail is a single-user server meant to run on a machine its owner
+controls, behind TLS when reachable from other devices.
+
+**What it defends against**
+
+- *Hostile mail.* Anyone can send you a message. Message HTML is shown in a
+  sandboxed frame with no scripts; remote content (images, fonts, CSS) is
+  blocked by a Content-Security-Policy until you allow the sender; sender-
+  declared MIME types are never used as a response type or put into markup,
+  and file names are sanitised before they reach a download header; Message-IDs, tags and folder names are quoted or validated before
+  they reach a notmuch query, and tag changes travel on stdin, never argv.
+- *Other websites in your browser.* Every state-changing request needs a
+  CSRF token bound to the session and a same-origin `Origin`; the session
+  cookie is `HttpOnly` and `SameSite=Strict`, and `Secure` behind HTTPS.
+  With authentication disabled, only loopback host names are served, which
+  defeats DNS rebinding.
+- *Password guessing.* scrypt-hashed password, per-client lockout after
+  repeated failures.
+- *A server that is reachable before it is set up.* The first password can
+  only be chosen with a one-time code printed to the server log.
+- *Stolen sessions.* Sessions are stored as hashes; changing the password
+  ends all of them.
+
+**What it does not defend against**
+
+- Someone with access to the data directory or the container. Mail account
+  passwords are stored there in files readable by the metomail process,
+  because IMAP and SMTP need them in clear text. Protect the disk.
+- Running without TLS on an untrusted network.
+- A compromised mail provider.
+
+## Hardening checklist
+
+- Bind the port to loopback or an internal network; reach it through a TLS
+  reverse proxy, and set `METOMAIL_TRUSTED_PROXIES` to that proxy only.
+- Use app passwords for mail accounts, so they can be revoked on their own.
+- Keep the container updated (`docker compose pull`).
+- Back up the data volume, and encrypt the backups.

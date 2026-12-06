@@ -1,0 +1,361 @@
+"""Keeping each account's Maildir in step with its server.
+
+One worker thread per account. A worker sleeps until its interval elapses or
+something wakes it (a user action, the Sync button, a new account), then runs
+one sync:
+
+1. regenerate the mbsync and notmuch configs from the account record;
+2. apply queued changes on the server (moves, deletions, Gmail labels, Sent
+   copies), through IMAP, before mbsync sees anything;
+3. run mbsync, repeating while it makes progress, adapting its pipeline
+   depth to the server's rate limits (AIMD), indexing new mail as it lands so
+   a long first sync is usable before it finishes;
+4. index, and bring folder-derived tags in line with the files (skipped
+   while changes are still queued, so it cannot undo them);
+5. for Gmail, import label changes.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from metomail import mbsync
+from metomail.actions import run_pending
+from metomail.maildir import ensure_database, reconcile, write_notmuch_config
+from metomail.notmuch import NotmuchError
+
+if TYPE_CHECKING:
+    from metomail.service import AccountService
+
+log = logging.getLogger("metomail.sync")
+
+
+class AdaptiveRate:
+    """Additive-increase / multiplicative-decrease control of mbsync's
+    PipelineDepth, remembered across restarts."""
+
+    MIN_DEPTH, MAX_DEPTH, INITIAL_DEPTH, STEP = 1, 50, 10, 2
+    INITIAL_BACKOFF, MAX_BACKOFF = 30, 300
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.depth = self.INITIAL_DEPTH
+        self.backoff = self.INITIAL_BACKOFF
+        self.rate_limits = 0
+        try:
+            data = json.loads(path.read_text())
+            self.depth = int(data.get("depth", self.depth))
+            self.rate_limits = int(data.get("rate_limits", 0))
+        except (OSError, ValueError):
+            pass
+        self.depth = max(self.MIN_DEPTH, min(self.MAX_DEPTH, self.depth))
+
+    def _save(self) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps({"depth": self.depth, "rate_limits": self.rate_limits}))
+        except OSError as exc:
+            log.warning("Cannot save rate state: %s", exc)
+
+    def success(self) -> None:
+        self.depth = min(self.MAX_DEPTH, self.depth + self.STEP)
+        self.backoff = self.INITIAL_BACKOFF
+        self._save()
+
+    def limited(self) -> None:
+        self.depth = max(self.MIN_DEPTH, self.depth // 2)
+        self.backoff = min(self.MAX_BACKOFF, self.backoff * 2)
+        self.rate_limits += 1
+        self._save()
+
+
+@dataclass
+class SyncStatus:
+    state: str = "idle"  # idle | syncing | error
+    phase: str = ""  # pending | mbsync | indexing | labels | rate-limited
+    folder: str = ""
+    pulled: int = 0
+    remote_total: int = 0
+    started_at: float = 0.0
+    finished_at: float = 0.0
+    last_success: float = 0.0
+    error: str = ""
+    error_kind: str = ""
+    rate_limited: bool = False
+    pending: int = 0
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        elapsed = (self.finished_at or time.time()) - self.started_at if self.started_at else 0
+        return {
+            "state": self.state,
+            "phase": self.phase,
+            "folder": self.folder,
+            "pulled": self.pulled,
+            "remote_total": self.remote_total,
+            "elapsed_seconds": round(elapsed, 1),
+            "last_success": self.last_success,
+            "error": self.error,
+            "error_kind": self.error_kind,
+            "rate_limited": self.rate_limited,
+            "pending": self.pending,
+        }
+
+
+class AuthFailed(Exception):
+    pass
+
+
+class SyncFailed(Exception):
+    pass
+
+
+class AccountWorker:
+    MAX_RUN_SECONDS = 6 * 3600
+    INDEX_EVERY = 30
+
+    def __init__(self, svc: AccountService, interval: int):
+        self.svc = svc
+        self.interval = interval
+        self.status = SyncStatus()
+        self.lock = threading.Lock()  # held for the whole sync: owns the Maildir
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._proc: subprocess.Popen[str] | None = None
+        self.rate = AdaptiveRate(svc.accounts.dir(svc.account.id) / "rate.json")
+
+    # --- lifecycle ---------------------------------------------------------------
+
+    def start(self, run_now: bool = True) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._thread = threading.Thread(
+            target=self._loop, name=f"sync-{self.svc.account.id}", daemon=True
+        )
+        self._thread.start()
+        if run_now:
+            self.kick()
+
+    def stop(self, timeout: float = 30) -> bool:
+        """Stop the worker, killing a running mbsync. True once it has exited.
+
+        mbsync must not outlive its account: if the Maildir disappears under a
+        running mbsync while its sync state survives, the missing files look
+        like deletions and are expunged on the server.
+        """
+        self._stop.set()
+        self._wake.set()
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if self._thread:
+            self._thread.join(timeout=timeout)
+            return not self._thread.is_alive()
+        return True
+
+    def kick(self) -> None:
+        self._wake.set()
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            timeout = self.interval if self.interval > 0 else None
+            self._wake.wait(timeout=timeout)
+            if self._stop.is_set():
+                return
+            self._wake.clear()
+            if not self.svc.account.sync_enabled:
+                continue
+            try:
+                self.sync()
+            except Exception:  # keep the worker alive whatever happens
+                log.exception("Sync of %s crashed", self.svc.account.id)
+
+    # --- one sync ---------------------------------------------------------------
+
+    def sync(self) -> None:
+        with self.lock:
+            st = self.status
+            st.state, st.phase, st.error, st.error_kind = "syncing", "pending", "", ""
+            st.started_at, st.finished_at, st.pulled = time.time(), 0.0, 0
+            st.rate_limited = False
+            account, accounts = self.svc.account, self.svc.accounts
+            try:
+                write_notmuch_config(account, accounts)
+                ensure_database(self.svc.nm)
+                # Server changes first (moves, deletions, Sent copies), then
+                # mbsync mirrors the result. Changes queued while mbsync runs
+                # wake the worker again and go out on the next pass.
+                self._apply_pending()
+                self._mbsync_passes()
+                st.phase = "indexing"
+                self.svc.nm.new()
+                pending_left = self.svc.store.count_pending_ops(account.id)
+                reconcile(self.svc.nm, account, full=pending_left == 0)
+                if account.topology == "allmail" and account.gmail_labels:
+                    st.phase = "labels"
+                    self._gmail_labels()
+                st.state, st.last_success = "idle", time.time()
+                if st.error_kind != "partial":
+                    st.error = ""
+            except AuthFailed as exc:
+                st.state, st.error, st.error_kind = "error", str(exc), "auth"
+            except SyncFailed as exc:
+                st.state, st.error, st.error_kind = "error", str(exc), "server"
+                log.warning("Sync of %s stopped: %s", account.id, exc)
+            except (NotmuchError, OSError) as exc:
+                st.state, st.error, st.error_kind = "error", str(exc), "local"
+                log.error("Sync of %s failed: %s", account.id, exc)
+            except Exception as exc:  # never leave the status stuck on "syncing"
+                st.state, st.error, st.error_kind = "error", f"Unexpected error: {exc}", "bug"
+                log.exception("Sync of %s crashed", account.id)
+            finally:
+                st.phase, st.folder = "", ""
+                st.finished_at = time.time()
+                st.pending = self.svc.store.count_pending_ops(account.id)
+                self.svc.invalidate_counts()
+
+    def _apply_pending(self) -> None:
+        self.status.phase = "pending"
+        applied, failed = run_pending(self.svc)
+        if applied or failed:
+            log.info(
+                "%s: applied %d queued changes, %d failed", self.svc.account.id, applied, failed
+            )
+        self.status.pending = self.svc.store.count_pending_ops(self.svc.account.id)
+
+    def _mbsync_passes(self) -> None:
+        account = self.svc.account
+        st = self.status
+        deadline = time.time() + self.MAX_RUN_SECONDS
+        idle_passes = 0
+        while time.time() < deadline and not self._stop.is_set():
+            config = mbsync.write_config(account, self.svc.accounts, self.rate.depth)
+            st.phase = "mbsync"
+            pulled_before = st.pulled
+            limited = False
+            auth_error = ""
+            remote = 0
+            last_index = time.monotonic()
+
+            def on_event(ev: mbsync.Event, pulled_before: int = pulled_before) -> None:
+                nonlocal limited, auth_error, remote, last_index
+                if ev.kind == "rate_limit":
+                    limited = True
+                elif ev.kind == "auth_error":
+                    auth_error = ev.value
+                elif ev.kind == "folder":
+                    st.folder = ev.value
+                elif ev.kind == "far_count":
+                    remote += ev.count
+                    st.remote_total = max(st.remote_total, remote)
+                elif ev.kind == "pulled":
+                    st.pulled += ev.count
+                if time.monotonic() - last_index > self.INDEX_EVERY and st.pulled > pulled_before:
+                    last_index = time.monotonic()
+                    self._index_incrementally()
+
+            code = mbsync.run(config, account.id, on_event, on_start=self._track)
+            if auth_error:
+                raise AuthFailed(
+                    "The server rejected the password. Update it in Settings → "
+                    "Accounts; Gmail, iCloud, Yahoo and Fastmail need an app "
+                    "password."
+                )
+            if limited:
+                st.rate_limited = True
+                self.rate.limited()
+                st.phase = "rate-limited"
+                log.info(
+                    "%s: rate limited; depth %d, waiting %ds",
+                    account.id,
+                    self.rate.depth,
+                    self.rate.backoff,
+                )
+                self._stop.wait(self.rate.backoff)
+                continue
+            if code not in (0, 1):
+                raise SyncFailed(f"mbsync exited with status {code}")
+            if code == 1:
+                # Some folder or message failed; the rest synced. Say so, retry later.
+                st.error = "Some messages could not be synced; will retry."
+                st.error_kind = "partial"
+            self.rate.success()
+            if st.pulled == pulled_before:
+                idle_passes += 1
+                if idle_passes >= 1:
+                    return
+            else:
+                idle_passes = 0
+                self._index_incrementally()
+
+    def _track(self, proc: subprocess.Popen[str]) -> None:
+        self._proc = proc
+
+    def _index_incrementally(self) -> None:
+        """Index what has arrived so far, tagging only the new messages."""
+        try:
+            self.svc.nm.new()
+            reconcile(self.svc.nm, self.svc.account, full=False)
+            self.svc.invalidate_counts()
+        except NotmuchError as exc:
+            log.warning("Incremental index of %s failed: %s", self.svc.account.id, exc)
+
+    def _gmail_labels(self) -> None:
+        from metomail.gmail import LabelSync
+        from metomail.imap import ImapError
+
+        try:
+            LabelSync(self.svc.account, self.svc.nm, self.svc.password()).run()
+        except (ImapError, OSError, RuntimeError) as exc:
+            log.warning("Gmail label import for %s failed: %s", self.svc.account.id, exc)
+
+
+class SyncEngine:
+    """Owns one worker per account."""
+
+    def __init__(self, interval: int):
+        self.interval = interval
+        self.workers: dict[str, AccountWorker] = {}
+        self._lock = threading.Lock()
+
+    def ensure(self, svc: AccountService, start: bool = True) -> AccountWorker:
+        with self._lock:
+            worker = self.workers.get(svc.account.id)
+            if worker is None:
+                worker = AccountWorker(svc, self.interval)
+                self.workers[svc.account.id] = worker
+            else:
+                worker.svc = svc
+            if start:
+                worker.start()
+            return worker
+
+    def remove(self, account_id: str) -> AccountWorker | None:
+        """Stop and forget an account's worker; the caller holds its lock next."""
+        with self._lock:
+            worker = self.workers.pop(account_id, None)
+        if worker and not worker.stop():
+            log.error("Sync worker for %s did not stop in time", account_id)
+        return worker
+
+    def get(self, account_id: str) -> AccountWorker | None:
+        return self.workers.get(account_id)
+
+    def stop(self) -> None:
+        with self._lock:
+            workers = list(self.workers.values())
+            self.workers.clear()
+        for w in workers:
+            w.stop()

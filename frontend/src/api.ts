@@ -1,0 +1,458 @@
+// Typed client for the metomail HTTP API.
+
+export type Security = 'ssl' | 'starttls' | 'none'
+
+export interface Server {
+  host: string
+  port: number
+  security: Security
+  username: string
+}
+
+export interface SyncStatus {
+  state: 'idle' | 'syncing' | 'error'
+  phase: string
+  folder: string
+  pulled: number
+  remote_total: number
+  elapsed_seconds: number
+  last_success: number
+  error: string
+  error_kind: string
+  rate_limited: boolean
+  pending: number
+}
+
+export interface Account {
+  id: string
+  email: string
+  name: string
+  imap: Server
+  smtp: Server | null
+  provider: string
+  topology: 'folders' | 'allmail'
+  roles: Record<string, string>
+  separator: string
+  gmail_labels: boolean
+  signature: string
+  sync_enabled: boolean
+  save_sent: boolean
+  created: number
+  status: SyncStatus
+}
+
+export interface Thread {
+  thread_id: string
+  message_id?: string
+  subject: string
+  authors: string
+  date_relative: string
+  timestamp: number
+  matched: number
+  total: number
+  tags: string[]
+}
+
+export interface ThreadPage {
+  threads: Thread[]
+  total: number
+  total_is_exact: boolean
+  page: number
+  page_size: number
+  truncated?: boolean
+  ignored: string[]
+}
+
+export interface CalendarEvent {
+  summary: string
+  start?: string
+  end?: string
+  all_day?: boolean
+  location?: string
+  description?: string
+  status?: string
+  timezone?: string
+  organizer?: string
+}
+
+export interface Address {
+  name: string
+  email: string
+}
+
+export interface Message {
+  id: string
+  sender: Address
+  to_list: Address[]
+  cc_list: Address[]
+  reply_to_list: Address[]
+  from: string
+  to: string
+  cc: string
+  reply_to: string
+  date: string
+  timestamp: number
+  subject: string
+  tags: string[]
+  body_html: string
+  body_text: string
+  has_attachment: boolean
+  calendar_events?: CalendarEvent[]
+}
+
+export interface ThreadDetail {
+  thread_id: string
+  subject: string
+  tags: string[]
+  messages: Message[]
+}
+
+export interface SidebarView {
+  key: string
+  label: string
+  icon: string
+  query: string
+  count: number
+  more: boolean
+}
+
+export interface SidebarFolder {
+  name: string
+  display: string
+  query: string
+  unread: number
+}
+
+export interface SidebarLabel {
+  name: string
+  query: string
+  unread: number
+  visibility: 'show' | 'hide' | 'unread'
+  message_visibility: 'show' | 'hide'
+}
+
+export interface Sidebar {
+  views: SidebarView[]
+  folders: SidebarFolder[]
+  labels: SidebarLabel[]
+}
+
+export interface Attachment {
+  index: number
+  filename: string
+  content_type: string
+  size: number
+  inline: boolean
+  content_id: string | null
+}
+
+export interface AuthStatus {
+  auth_required: boolean
+  authenticated: boolean
+  setup_required: boolean
+  csrf_token: string | null
+}
+
+export interface ServerConfig {
+  version: string
+  auth_enabled: boolean
+  translation: { enabled: boolean; host: string | null }
+  sync_interval: number
+}
+
+export interface TranslateRule {
+  from: string
+  to: string
+}
+
+export interface Preferences {
+  conversation_view: boolean
+  theme: 'auto' | 'light' | 'dark'
+  page_size: number
+  translation_enabled: boolean
+  translation_target: string
+  auto_translate: TranslateRule[]
+}
+
+export interface ImagePolicy {
+  groups: Record<string, boolean>
+  group_info: Record<string, { label: string; domains: string[] }>
+  domains: string[]
+  senders: string[]
+}
+
+export interface AllowedImages {
+  domains: string[]
+  senders: string[]
+}
+
+export interface Suggestion {
+  provider: string
+  provider_name: string
+  note: string
+  supported: boolean
+  known: boolean
+  imap: Server
+  smtp: Server
+}
+
+export interface ProbeResult {
+  provider: string
+  topology: 'folders' | 'allmail'
+  separator: string
+  roles: Record<string, string>
+  gmail_labels: boolean
+  folders: { name: string; display: string; role: string | null }[]
+  unresolved: string[]
+  smtp_ok?: boolean
+}
+
+export type Action =
+  | 'archive' | 'inbox' | 'trash' | 'spam' | 'not_spam' | 'delete_forever'
+  | 'read' | 'unread' | 'star' | 'unstar' | 'move'
+
+export interface Selection {
+  thread_ids?: string[]
+  message_ids?: string[]
+  query?: string
+}
+
+export class ApiError extends Error {
+  status: number
+  kind: string
+  constructor(message: string, status: number, kind = '') {
+    super(message)
+    this.status = status
+    this.kind = kind
+  }
+}
+
+const TIMEOUT = 60_000
+let csrfToken: string | null = null
+let onUnauthorized: (() => void) | null = null
+
+export function setCsrfToken(token: string | null) {
+  csrfToken = token
+}
+
+export function setUnauthorizedHandler(handler: () => void) {
+  onUnauthorized = handler
+}
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), TIMEOUT)
+  const headers: Record<string, string> = {}
+  let payload: BodyInit | undefined
+  if (body instanceof FormData) {
+    payload = body
+  } else if (body !== undefined) {
+    headers['Content-Type'] = 'application/json'
+    payload = JSON.stringify(body)
+  }
+  if (method !== 'GET' && csrfToken) headers['X-CSRF-Token'] = csrfToken
+  let res: Response
+  try {
+    res = await fetch(`/api${path}`, { method, headers, body: payload, signal: controller.signal,
+                                      credentials: 'same-origin' })
+  } catch {
+    throw new ApiError(controller.signal.aborted ? 'The server took too long to answer'
+                                                 : 'Cannot reach the metomail server', 0, 'network')
+  } finally {
+    clearTimeout(timer)
+  }
+  if (res.status === 401 && !path.startsWith('/auth/')) {
+    onUnauthorized?.()
+  }
+  if (!res.ok) {
+    let message = res.statusText
+    let kind = ''
+    try {
+      const data = await res.json()
+      const detail = data.detail
+      if (typeof detail === 'string') message = detail
+      else if (detail && typeof detail === 'object') {
+        message = detail.message ?? message
+        kind = detail.kind ?? ''
+      }
+    } catch { /* not JSON */ }
+    throw new ApiError(message, res.status, kind)
+  }
+  const type = res.headers.get('content-type') || ''
+  return (type.includes('application/json') ? res.json() : res.text()) as Promise<T>
+}
+
+const get = <T>(path: string) => request<T>('GET', path)
+const post = <T>(path: string, body?: unknown) => request<T>('POST', path, body ?? {})
+const acct = (id: string) => `/accounts/${encodeURIComponent(id)}`
+
+// --- auth -----------------------------------------------------------------
+
+export async function authStatus(): Promise<AuthStatus> {
+  const s = await get<AuthStatus>('/auth/status')
+  if (s.csrf_token) setCsrfToken(s.csrf_token)
+  return s
+}
+
+export async function setup(token: string, password: string): Promise<void> {
+  const r = await post<{ csrf_token: string }>('/auth/setup', { token, password })
+  setCsrfToken(r.csrf_token)
+}
+
+export async function login(password: string): Promise<void> {
+  const r = await post<{ csrf_token: string }>('/auth/login', { password })
+  setCsrfToken(r.csrf_token)
+}
+
+export async function logout(): Promise<void> {
+  await post('/auth/logout')
+  setCsrfToken(null)
+}
+
+export async function changePassword(current: string, next: string): Promise<void> {
+  const r = await post<{ csrf_token: string }>('/auth/password', { current, new: next })
+  setCsrfToken(r.csrf_token)
+}
+
+export const serverConfig = () => get<ServerConfig>('/config')
+
+// --- accounts ---------------------------------------------------------------
+
+export const listAccounts = () => get<{ accounts: Account[] }>('/accounts').then(r => r.accounts)
+export const detectAccount = (email: string) => post<Suggestion>('/accounts/detect', { email })
+
+export interface AccountInput {
+  email: string
+  name?: string
+  imap: Server
+  smtp?: Server | null
+  password: string
+  smtp_password?: string | null
+}
+
+export const testAccount = (input: AccountInput) => post<ProbeResult>('/accounts/test', input)
+export const createAccount = (input: AccountInput) => post<Account>('/accounts', input)
+
+export interface AccountUpdate {
+  name?: string
+  signature?: string
+  sync_enabled?: boolean
+  save_sent?: boolean
+  imap?: Server
+  smtp?: Server
+  password?: string
+  smtp_password?: string
+}
+
+export const updateAccount = (id: string, update: AccountUpdate) =>
+  request<Account>('PATCH', acct(id), update)
+export const deleteAccount = (id: string, deleteMail: boolean) =>
+  request<{ ok: boolean }>('DELETE', `${acct(id)}?delete_mail=${deleteMail}`)
+export const syncAccount = (id: string) => post(`${acct(id)}/sync`)
+
+export function subscribeSync(onStatus: (s: Record<string, SyncStatus>) => void): () => void {
+  let source: EventSource | null = null
+  let closed = false
+  let retry: ReturnType<typeof setTimeout> | null = null
+  const open = () => {
+    source = new EventSource('/api/sync/stream')
+    source.addEventListener('sync', e => onStatus(JSON.parse((e as MessageEvent).data)))
+    source.onerror = () => {
+      source?.close()
+      if (!closed) retry = setTimeout(open, 5000)
+    }
+  }
+  open()
+  return () => {
+    closed = true
+    if (retry) clearTimeout(retry)
+    source?.close()
+  }
+}
+
+// --- mail --------------------------------------------------------------------
+
+export function listThreads(account: string, q: string, page: number, pageSize: number,
+                            conversation: boolean): Promise<ThreadPage> {
+  const params = new URLSearchParams({ q, page: String(page), page_size: String(pageSize),
+                                       conversation: String(conversation) })
+  return get(`${acct(account)}/threads?${params}`)
+}
+
+export const snippets = (account: string, ids: string[]) =>
+  ids.length ? get<Record<string, string>>(`${acct(account)}/snippets?ids=${ids.join(',')}`)
+             : Promise.resolve({})
+
+export const getThread = (account: string, threadId: string) =>
+  get<ThreadDetail>(`${acct(account)}/threads/${threadId}`)
+
+export const getMessage = (account: string, messageId: string) =>
+  get<ThreadDetail>(`${acct(account)}/message?id=${encodeURIComponent(messageId)}`)
+
+export const sidebar = (account: string) => get<Sidebar>(`${acct(account)}/sidebar`)
+
+export const attachments = (account: string, messageId: string) =>
+  get<Attachment[]>(`${acct(account)}/message/attachments?id=${encodeURIComponent(messageId)}`)
+
+export const attachmentUrl = (account: string, messageId: string, index: number) =>
+  `/api${acct(account)}/message/part?id=${encodeURIComponent(messageId)}&index=${index}`
+
+export const rawMessageUrl = (account: string, messageId: string) =>
+  `/api${acct(account)}/message/raw?id=${encodeURIComponent(messageId)}`
+
+/** `source` is the view the action was taken in ("inbox", "archive", "sent",
+ * "drafts", "spam", "trash" or "folder:<name>"); only copies there move. */
+export const act = (account: string, action: Action, selection: Selection, folder?: string,
+                    source?: string | null) =>
+  post<{ ok: boolean; messages: number; skipped: number }>(`${acct(account)}/actions`,
+                                          { action, folder, source: source ?? null, ...selection })
+
+export const applyLabels = (account: string, selection: Selection, add: string[], remove: string[]) =>
+  post(`${acct(account)}/labels/apply`, { ...selection, add, remove })
+
+export const setLabelSetting = (account: string, name: string, key: string, value: string) =>
+  post(`${acct(account)}/labels/settings`, { name, key, value })
+
+export const renameLabel = (account: string, name: string, newName: string) =>
+  post(`${acct(account)}/labels/rename`, { name, new_name: newName })
+
+export const deleteLabel = (account: string, name: string) =>
+  post(`${acct(account)}/labels/delete`, { name })
+
+export interface Outgoing {
+  to: string[]
+  cc?: string[]
+  bcc?: string[]
+  subject: string
+  body: string
+  in_reply_to?: string
+  references?: string
+}
+
+export function send(account: string, data: Outgoing, files: File[]): Promise<{ message_id: string }> {
+  const form = new FormData()
+  form.append('data', JSON.stringify(data))
+  for (const f of files) form.append('attachments', f)
+  return post(`${acct(account)}/send`, form)
+}
+
+export const translate = (body: { html?: string; text?: string; target: string }) =>
+  post<{ translated: string; detected_language: string; target: string }>('/translate', body)
+
+// --- settings ----------------------------------------------------------------
+
+export const getPreferences = () => get<Preferences>('/preferences')
+export const setPreferences = (p: Partial<Preferences>) => post<Preferences>('/preferences', p)
+export const getImagePolicy = () => get<ImagePolicy>('/image-policy')
+export const allowedImages = () => get<AllowedImages>('/image-policy/allowed')
+
+export interface ImagePolicyChange {
+  groups?: Record<string, boolean>
+  add_domains?: string[]
+  remove_domains?: string[]
+  add_senders?: string[]
+  remove_senders?: string[]
+}
+
+export const updateImagePolicy = (change: ImagePolicyChange) =>
+  post<ImagePolicy>('/image-policy', change)

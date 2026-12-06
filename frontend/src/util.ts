@@ -1,0 +1,142 @@
+// Small, dependency-free helpers shared by the UI.
+
+export function emailOf(header: string): string {
+  const m = header.match(/<([^>]+)>/)
+  return (m ? m[1] : header).trim().toLowerCase()
+}
+
+export function nameOf(header: string): string {
+  const m = header.match(/^\s*"?([^"<]+?)"?\s*</)
+  if (m && m[1].trim()) return m[1].trim()
+  return emailOf(header).split('@')[0]
+}
+
+export function domainOf(header: string): string {
+  return emailOf(header).split('@')[1] || ''
+}
+
+/** Split an address list header, respecting quoted display names. */
+export function splitAddresses(header: string): string[] {
+  const out: string[] = []
+  let current = ''
+  let quoted = false
+  let angle = false
+  for (const ch of header) {
+    if (ch === '"') quoted = !quoted
+    else if (ch === '<') angle = true
+    else if (ch === '>') angle = false
+    if (ch === ',' && !quoted && !angle) {
+      if (current.trim()) out.push(current.trim())
+      current = ''
+    } else {
+      current += ch
+    }
+  }
+  if (current.trim()) out.push(current.trim())
+  return out
+}
+
+export function addressList(header: string): string[] {
+  return splitAddresses(header).map(emailOf).filter(Boolean)
+}
+
+export function shortRecipients(header: string): string {
+  const names = splitAddresses(header).map(nameOf)
+  if (names.length <= 2) return names.join(', ')
+  return `${names[0]}, ${names[1]} +${names.length - 2}`
+}
+
+const REPLY_PREFIX = /^\s*((re|aw|sv|antw|ynt|odp|rif|vs)\s*:\s*)+/i
+const FORWARD_PREFIX = /^\s*((fwd?|wg|tr|rv|i̇lt|enc|doorst)\s*:\s*)+/i
+
+export function replySubject(subject: string): string {
+  return REPLY_PREFIX.test(subject) ? subject : `Re: ${subject}`
+}
+
+export function forwardSubject(subject: string): string {
+  return FORWARD_PREFIX.test(subject) ? subject : `Fwd: ${subject}`
+}
+
+export function quoteBody(from: string, date: string, body: string): string {
+  const quoted = body.split('\n').map(l => `> ${l}`).join('\n')
+  return `\n\nOn ${date}, ${from} wrote:\n${quoted}`
+}
+
+export function forwardBody(from: string, date: string, subject: string, to: string, body: string) {
+  return `\n\n---------- Forwarded message ---------\nFrom: ${from}\nDate: ${date}\n` +
+    `Subject: ${subject}\nTo: ${to}\n\n${body}`
+}
+
+export function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+}
+
+export function formatDuration(seconds: number): string {
+  if (seconds < 60) return `${Math.round(seconds)}s`
+  const m = Math.floor(seconds / 60)
+  if (m < 60) return `${m}m ${Math.round(seconds % 60)}s`
+  return `${Math.floor(m / 60)}h ${m % 60}m`
+}
+
+export function formatMessageDate(dateStr: string, timestamp?: number) {
+  const d = timestamp ? new Date(timestamp * 1000) : new Date(dateStr)
+  if (isNaN(d.getTime())) return { short: dateStr, full: dateStr, relative: '' }
+  const now = new Date()
+  const minutes = Math.floor((now.getTime() - d.getTime()) / 60000)
+  let relative = ''
+  if (minutes < 1) relative = 'just now'
+  else if (minutes < 60) relative = `${minutes} min ago`
+  else if (minutes < 1440) relative = `${Math.floor(minutes / 60)} h ago`
+  else if (minutes < 43200) relative = `${Math.floor(minutes / 1440)} d ago`
+  const time = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+  const sameDay = d.toDateString() === now.toDateString()
+  const sameYear = d.getFullYear() === now.getFullYear()
+  const short = sameDay ? time
+    : d.toLocaleDateString(undefined, sameYear ? { month: 'short', day: 'numeric' }
+                                               : { month: 'short', day: 'numeric', year: 'numeric' })
+  const full = d.toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric',
+                                             year: 'numeric', hour: 'numeric', minute: '2-digit' })
+  return { short, full, relative }
+}
+
+const AVATAR_COLORS = ['#e57373', '#f06292', '#ba68c8', '#9575cd', '#7986cb', '#64b5f6',
+                       '#4fc3f7', '#4dd0e1', '#4db6ac', '#81c784', '#aed581', '#ffb74d',
+                       '#ff8a65', '#a1887f']
+
+export function avatarColor(seed: string): string {
+  let hash = 0
+  for (let i = 0; i < seed.length; i++) hash = seed.charCodeAt(i) + ((hash << 5) - hash)
+  return AVATAR_COLORS[Math.abs(hash) % AVATAR_COLORS.length]
+}
+
+export function initialOf(header: string): string {
+  return (nameOf(header).charAt(0) || '?').toUpperCase()
+}
+
+const LANGUAGES: Record<string, string> = {
+  ar: 'Arabic', bg: 'Bulgarian', ca: 'Catalan', cs: 'Czech', da: 'Danish', de: 'German',
+  el: 'Greek', en: 'English', es: 'Spanish', et: 'Estonian', fa: 'Persian', fi: 'Finnish',
+  fr: 'French', he: 'Hebrew', hi: 'Hindi', hu: 'Hungarian', id: 'Indonesian', it: 'Italian',
+  ja: 'Japanese', ko: 'Korean', lt: 'Lithuanian', lv: 'Latvian', nb: 'Norwegian', nl: 'Dutch',
+  pl: 'Polish', pt: 'Portuguese', ro: 'Romanian', ru: 'Russian', sk: 'Slovak', sl: 'Slovenian',
+  sv: 'Swedish', th: 'Thai', tr: 'Turkish', uk: 'Ukrainian', vi: 'Vietnamese', zh: 'Chinese',
+}
+
+export function languageName(code: string): string {
+  return LANGUAGES[code] || code.toUpperCase()
+}
+
+export const LANGUAGE_CODES = Object.keys(LANGUAGES)
+
+/** Display name for a parsed address; never derived from the raw header. */
+export function displayName(a: { name: string; email: string }): string {
+  return a.name || a.email.split('@')[0] || a.email
+}
+
+export function shortList(list: { name: string; email: string }[]): string {
+  const names = list.map(displayName)
+  if (names.length <= 2) return names.join(', ')
+  return `${names[0]}, ${names[1]} +${names.length - 2}`
+}

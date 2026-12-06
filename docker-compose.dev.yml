@@ -1,0 +1,35 @@
+# Development stack: metomail against a real, non-Gmail IMAP server.
+#
+#   docker compose -f docker-compose.dev.yml up -d --build
+#   scripts/dev-seed            # fill the test mailbox
+#   open http://localhost:19700 (auth is off; loopback only)
+#
+# Dovecot here accepts any user name with the password "devpassword" and
+# speaks plaintext IMAP on loopback: a throwaway, not a template.
+services:
+  dovecot:
+    build: ./dev/dovecot
+    container_name: metomail-dev-dovecot
+    ports:
+      - "127.0.0.1:11143:143"
+    volumes:
+      - dev-mail:/srv/mail
+    restart: unless-stopped
+
+  metomail:
+    build: .
+    container_name: metomail-dev
+    depends_on: [dovecot]
+    ports:
+      - "127.0.0.1:19700:9700"
+    volumes:
+      - dev-data:/data
+    environment:
+      METOMAIL_AUTH: "false"
+      METOMAIL_SYNC_INTERVAL: "60"
+      METOMAIL_LOG_LEVEL: "debug"
+    restart: unless-stopped
+
+volumes:
+  dev-mail:
+  dev-data:

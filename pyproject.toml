@@ -1,0 +1,76 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "metomail"
+version = "1.0.0.dev0"
+description = "Self-hosted, local-first webmail: your IMAP mail on your disk, searched in milliseconds."
+readme = "README.md"
+license = "AGPL-3.0-or-later"
+requires-python = ">=3.11"
+authors = [{ name = "Mert Tokgözoğlu" }]
+keywords = ["email", "imap", "notmuch", "self-hosted", "webmail", "local-first"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Web Environment",
+    "Framework :: FastAPI",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Communications :: Email :: Email Clients (MUA)",
+]
+dependencies = [
+    "fastapi>=0.115,<1",
+    "uvicorn[standard]>=0.34,<1",
+    "python-multipart>=0.0.18",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "httpx>=0.27",
+    "ruff>=0.8",
+    "mypy>=1.13",
+]
+
+[project.scripts]
+metomail = "metomail.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/merttokgozoglu/metomail"
+Issues = "https://github.com/merttokgozoglu/metomail/issues"
+
+[tool.setuptools.packages.find]
+include = ["metomail*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    "integration: needs notmuch, mbsync and a running IMAP server (see docs/DEVELOPMENT.md)",
+]
+filterwarnings = ["ignore::DeprecationWarning:starlette.*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "RUF"]
+ignore = [
+    "S603",   # subprocess without shell: every call here is list-argv by design
+    "S607",   # partial executable path: notmuch and mbsync are resolved from PATH
+    "S310",   # urllib with a fixed https URL
+    "RUF001", "RUF002", "RUF003",  # non-ASCII letters in strings and comments (localised folder names)
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S108", "B011", "E501"]
+
+[tool.mypy]
+python_version = "3.11"
+packages = ["metomail"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+check_untyped_defs = true

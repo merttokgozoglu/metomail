@@ -1,0 +1,21 @@
+name: Provider report
+description: Tell us whether metomail works with your mail provider
+labels: [provider]
+body:
+  - type: input
+    id: provider
+    attributes:
+      label: Provider
+      placeholder: e.g. Posteo, a company Exchange server, Stalwart 0.12
+    validations: { required: true }
+  - type: dropdown
+    id: result
+    attributes:
+      label: Does it work?
+      options: ["Yes, everything", "Partly", "No"]
+    validations: { required: true }
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings that worked (or what failed)
+      description: IMAP/SMTP host, port, security, and anything you had to change on the provider's side. No passwords.

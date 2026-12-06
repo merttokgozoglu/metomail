@@ -1,0 +1,11 @@
+# Image for running the full test suite (unit + end-to-end) in a container.
+FROM python:3.12-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends notmuch isync ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY requirements.lock ./
+RUN pip install --no-cache-dir --require-hashes -r requirements.lock \
+ && pip install --no-cache-dir pytest pytest-cov httpx ruff mypy
+ENV PYTHONDONTWRITEBYTECODE=1
+CMD ["python", "-m", "pytest", "-p", "no:cacheprovider"]

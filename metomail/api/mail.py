@@ -1,0 +1,313 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from typing import Any
+from urllib.parse import quote
+
+from fastapi import APIRouter, HTTPException, Query, Request, Response, UploadFile
+from pydantic import BaseModel, Field
+
+from metomail import smtp
+from metomail.actions import ACTIONS, ActionError, Actions
+from metomail.api import ctx_of, service_of
+from metomail.mime import INLINE_IMAGE_TYPES
+from metomail.notmuch import id_query
+from metomail.query import MAX_QUERY_LENGTH
+from metomail.translate import TranslateError
+
+router = APIRouter(tags=["mail"])
+log = logging.getLogger("metomail.api")
+
+MAX_SELECTION = 10_000
+
+
+class Selection(BaseModel):
+    thread_ids: list[str] = Field(default_factory=list, max_length=1000)
+    message_ids: list[str] = Field(default_factory=list, max_length=1000)
+    query: str | None = Field(default=None, max_length=MAX_QUERY_LENGTH)
+
+
+class ActionBody(Selection):
+    action: str
+    folder: str | None = None
+    # The view the action was taken in; limits which copies move.
+    source: str | None = Field(default=None, max_length=300)
+
+
+class LabelBody(Selection):
+    add: list[str] = Field(default_factory=list, max_length=50)
+    remove: list[str] = Field(default_factory=list, max_length=50)
+
+
+class LabelSettingBody(BaseModel):
+    name: str
+    key: str
+    value: str
+
+
+class LabelRenameBody(BaseModel):
+    name: str
+    new_name: str
+
+
+class LabelNameBody(BaseModel):
+    name: str
+
+
+class TranslateBody(BaseModel):
+    html: str | None = None
+    text: str | None = None
+    target: str = Field(default="en", max_length=12)
+
+
+# Messages an action needs, given a thread or search selection. Archiving a
+# thread only touches its inbox messages; read/star apply to all of them.
+_WITHIN = {
+    "archive": "tag:inbox",
+    "read": "tag:unread",
+    "unread": None,
+    "delete_forever": "tag:deleted",
+    "not_spam": "tag:spam",
+}
+
+
+@router.get("/accounts/{account_id}/threads")
+def threads(
+    account_id: str,
+    request: Request,
+    q: str = Query(default="tag:inbox", max_length=MAX_QUERY_LENGTH),
+    page: int = Query(default=0, ge=0, le=100_000),
+    page_size: int = Query(default=50, ge=1, le=200),
+    conversation: bool = True,
+) -> dict[str, Any]:
+    return service_of(request, account_id).list_threads(q, page, page_size, conversation)
+
+
+@router.get("/accounts/{account_id}/snippets")
+def snippets(
+    account_id: str, request: Request, ids: str = Query(default="", max_length=20_000)
+) -> dict[str, str]:
+    thread_ids = [t for t in ids.split(",") if t][:200]
+    return service_of(request, account_id).snippets(thread_ids)
+
+
+@router.get("/accounts/{account_id}/threads/{thread_id}")
+def thread(account_id: str, thread_id: str, request: Request) -> dict[str, Any]:
+    result = service_of(request, account_id).get_thread(thread_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Thread not found")
+    return result
+
+
+@router.get("/accounts/{account_id}/message")
+def message(account_id: str, request: Request, id: str = Query(max_length=512)) -> dict[str, Any]:
+    result = service_of(request, account_id).get_message(id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Message not found")
+    return result
+
+
+@router.get("/accounts/{account_id}/message/raw")
+def message_raw(account_id: str, request: Request, id: str = Query(max_length=512)) -> Response:
+    data = service_of(request, account_id).raw_bytes(id)
+    if not data:
+        raise HTTPException(status_code=404, detail="Message not found")
+    return Response(
+        data,
+        media_type="message/rfc822",
+        headers={"Content-Disposition": 'attachment; filename="message.eml"'},
+    )
+
+
+@router.get("/accounts/{account_id}/message/attachments")
+def attachments(
+    account_id: str, request: Request, id: str = Query(max_length=512)
+) -> list[dict[str, Any]]:
+    return service_of(request, account_id).attachments(id)
+
+
+@router.get("/accounts/{account_id}/message/part")
+def attachment(
+    account_id: str,
+    request: Request,
+    id: str = Query(max_length=512),
+    index: int = Query(ge=0, le=10_000),
+) -> Response:
+    found = service_of(request, account_id).attachment(id, index)
+    if found is None:
+        raise HTTPException(status_code=404, detail="Attachment not found")
+    data, filename = found
+    name = os.path.basename(filename) or "attachment"
+    # A constant type: a sender-declared one could make the browser treat the
+    # download as a script or a page when loaded as a subresource.
+    return Response(
+        data,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(name, safe='')}",
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+        },
+    )
+
+
+@router.get("/accounts/{account_id}/inline")
+def inline(
+    account_id: str,
+    request: Request,
+    id: str = Query(max_length=512),
+    cid: str = Query(max_length=512),
+) -> Response:
+    found = service_of(request, account_id).inline_image(id, cid)
+    if found is None:
+        raise HTTPException(status_code=404, detail="Image not found")
+    data, ctype = found
+    if ctype not in INLINE_IMAGE_TYPES:
+        raise HTTPException(status_code=415, detail="Not an image")
+    return Response(
+        data,
+        media_type=ctype,
+        headers={
+            "Cache-Control": "private, max-age=86400",
+            "Content-Disposition": 'inline; filename="image"',
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+        },
+    )
+
+
+@router.get("/accounts/{account_id}/sidebar")
+def sidebar(account_id: str, request: Request) -> dict[str, Any]:
+    return service_of(request, account_id).sidebar()
+
+
+@router.post("/accounts/{account_id}/actions")
+def action(account_id: str, body: ActionBody, request: Request) -> dict[str, Any]:
+    if body.action not in ACTIONS:
+        raise HTTPException(status_code=400, detail="Unknown action")
+    svc = service_of(request, account_id)
+    ids = svc.message_ids(
+        body.thread_ids,
+        body.message_ids,
+        body.query,
+        within=_WITHIN.get(body.action),
+        limit=MAX_SELECTION,
+    )
+    try:
+        result = Actions(svc).apply(body.action, ids, folder=body.folder, source=body.source)
+    except ActionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    svc.invalidate_counts()
+    return {"ok": True, "messages": result.done, "skipped": result.skipped}
+
+
+@router.post("/accounts/{account_id}/labels/apply")
+def apply_labels(account_id: str, body: LabelBody, request: Request) -> dict[str, Any]:
+    svc = service_of(request, account_id)
+    ids = svc.message_ids(body.thread_ids, body.message_ids, body.query, limit=MAX_SELECTION)
+    try:
+        Actions(svc).labels(ids, body.add, body.remove)
+    except ActionError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    svc.invalidate_counts()
+    return {"ok": True, "messages": len(ids)}
+
+
+@router.post("/accounts/{account_id}/labels/settings")
+def label_setting(account_id: str, body: LabelSettingBody, request: Request) -> dict[str, Any]:
+    service_of(request, account_id).set_label_setting(body.name, body.key, body.value)
+    return {"ok": True}
+
+
+@router.post("/accounts/{account_id}/labels/rename")
+def rename_label(account_id: str, body: LabelRenameBody, request: Request) -> dict[str, Any]:
+    service_of(request, account_id).rename_label(body.name, body.new_name.strip())
+    return {"ok": True}
+
+
+@router.post("/accounts/{account_id}/labels/delete")
+def delete_label(account_id: str, body: LabelNameBody, request: Request) -> dict[str, Any]:
+    service_of(request, account_id).delete_label(body.name)
+    return {"ok": True}
+
+
+@router.post("/accounts/{account_id}/send")
+async def send(account_id: str, request: Request) -> dict[str, Any]:
+    svc = service_of(request, account_id)
+    form = await request.form()
+    raw = form.get("data")
+    if not isinstance(raw, str):
+        raise HTTPException(status_code=400, detail="Missing message data")
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail="Invalid message data") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid message data")
+    files: list[tuple[str, bytes, str]] = []
+    total = 0
+    for key, value in form.multi_items():
+        if key == "attachments" and isinstance(value, UploadFile):
+            data = await value.read()
+            total += len(data)
+            if total > smtp.MAX_ATTACHMENTS:
+                raise HTTPException(status_code=413, detail="Attachments exceed 25 MB")
+            files.append(
+                (
+                    value.filename or "attachment",
+                    data,
+                    value.content_type or "application/octet-stream",
+                )
+            )
+    out = smtp.Outgoing(
+        to=smtp.parse_addresses(payload.get("to", [])),
+        cc=smtp.parse_addresses(payload.get("cc", [])),
+        bcc=smtp.parse_addresses(payload.get("bcc", [])),
+        subject=str(payload.get("subject", "")),
+        body=str(payload.get("body", "")),
+        in_reply_to=payload.get("in_reply_to") or None,
+        references=payload.get("references") or None,
+        attachments=files,
+    )
+    try:
+        msg = await asyncio.to_thread(smtp.send, svc.account, svc.accounts, out)
+    except smtp.SendError as exc:
+        status = 400 if exc.kind == "input" else 502
+        raise HTTPException(
+            status_code=status, detail={"message": str(exc), "kind": exc.kind}
+        ) from exc
+    if svc.account.save_sent:
+        # The message has left; filing it must not turn into an error either.
+        try:
+            if out.bcc:
+                msg["Bcc"] = ", ".join(out.bcc)  # kept only in your own copy
+            Actions(svc).queue_append("sent", msg.as_bytes())
+        except Exception as exc:
+            log.warning("Sent, but could not queue the Sent copy: %s", exc)
+    if out.in_reply_to:
+        # The message has left. Nothing after this point may turn the request
+        # into an error, or the user would retry and send it twice.
+        try:
+            svc.nm.tag(id_query(out.in_reply_to.strip("<>")), add=["replied"])
+        except Exception as exc:
+            log.warning("Sent, but could not mark the original as replied: %s", exc)
+    svc.kick()
+    return {"ok": True, "message_id": msg["Message-ID"]}
+
+
+@router.post("/translate")
+async def translate(body: TranslateBody, request: Request) -> dict[str, Any]:
+    translator = ctx_of(request).translator
+    if translator is None:
+        raise HTTPException(status_code=404, detail="Translation is not configured")
+    text = body.html if body.html is not None else body.text
+    if not text:
+        raise HTTPException(status_code=400, detail="Nothing to translate")
+    try:
+        translated, detected = await asyncio.to_thread(
+            translator.translate, text, body.target, body.html is not None
+        )
+    except TranslateError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"translated": translated, "detected_language": detected, "target": body.target}

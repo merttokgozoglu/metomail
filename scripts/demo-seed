@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""Fill an IMAP mailbox with a believable, entirely fictional demo inbox.
+
+Used for screenshots and for trying metomail without real mail:
+
+    docker compose -f docker-compose.dev.yml up -d --build
+    scripts/demo-seed                      # demo@metomail.test on 127.0.0.1:11143
+
+Every person, company and address below is invented.
+"""
+
+from __future__ import annotations
+
+import argparse
+import email.utils
+import imaplib
+import sys
+import time
+from email.message import EmailMessage
+
+NOW = time.time()
+H = 3600
+D = 24 * H
+
+
+def msg(
+    sender: str,
+    subject: str,
+    body: str,
+    *,
+    to: str,
+    age: float,
+    html: str | None = None,
+    msgid: str,
+    reply_to_id: str | None = None,
+    attach: tuple[str, bytes, str] | None = None,
+    invite: str | None = None,
+) -> bytes:
+    m = EmailMessage()
+    m["From"] = sender
+    m["To"] = to
+    m["Subject"] = subject
+    m["Date"] = email.utils.formatdate(NOW - age, localtime=True)
+    m["Message-ID"] = f"<{msgid}@demo.invalid>"
+    if reply_to_id:
+        m["In-Reply-To"] = f"<{reply_to_id}@demo.invalid>"
+        m["References"] = f"<{reply_to_id}@demo.invalid>"
+    m.set_content(body)
+    if html:
+        m.add_alternative(html, subtype="html")
+    if attach:
+        name, data, ctype = attach
+        maintype, subtype = ctype.split("/")
+        m.add_attachment(data, maintype=maintype, subtype=subtype, filename=name)
+    if invite:
+        m.add_attachment(invite, subtype="calendar", filename="invite.ics")
+    return m.as_bytes()
+
+
+def newsletter(title: str, items: list[tuple[str, str]]) -> str:
+    rows = "".join(
+        f'<tr><td style="padding:14px 0;border-bottom:1px solid #eee">'
+        f'<div style="font:600 16px Georgia,serif;color:#1d3557">{h}</div>'
+        f'<div style="font:14px/1.5 Arial;color:#444;margin-top:4px">{t}</div></td></tr>'
+        for h, t in items
+    )
+    return (
+        f'<table width="100%" style="max-width:600px;margin:auto;font-family:Arial">'
+        f'<tr><td style="background:#1d3557;color:#fff;padding:20px;font:700 22px Georgia,serif">'
+        f'{title}</td></tr>{rows}<tr><td style="padding:16px 0;color:#999;font-size:12px">'
+        f"You subscribed to this newsletter. Unsubscribe anytime.</td></tr></table>"
+    )
+
+
+def corpus(me: str) -> list[tuple[str, bytes, str]]:
+    """(folder, raw message, flags)"""
+    invite = (
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Launch review\r\n"
+        f"DTSTART:{time.strftime('%Y%m%dT150000Z', time.gmtime(NOW + 2 * D))}\r\n"
+        f"DTEND:{time.strftime('%Y%m%dT160000Z', time.gmtime(NOW + 2 * D))}\r\n"
+        "LOCATION:Studio B / video call\r\nORGANIZER;CN=Maya Chen:mailto:maya@lumenlabs.invalid\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n"
+    )
+    day = time.strftime("%A", time.localtime(NOW + 2 * D))
+    maya = "Maya Chen <maya@lumenlabs.invalid>"
+    jonas = "Jonas Berg <jonas@lumenlabs.invalid>"
+    priya = "Priya Natarajan <priya@lumenlabs.invalid>"
+    out = [
+        (
+            "INBOX",
+            msg(
+                maya,
+                f"Launch review on {day}",
+                "Hi! I've put the launch review on "
+                f"{day}. The checklist is in the doc; please add anything I missed.\n\nMaya",
+                to=me,
+                age=0.4 * H,
+                msgid="launch-1",
+                invite=invite,
+            ),
+            "",
+        ),
+        (
+            "INBOX",
+            msg(
+                jonas,
+                f"Re: Launch review on {day}",
+                "Works for me. I'll bring the latency numbers from the load test.\n\nJonas",
+                to=me,
+                age=0.2 * H,
+                msgid="launch-2",
+                reply_to_id="launch-1",
+            ),
+            "",
+        ),
+        (
+            "INBOX",
+            msg(
+                priya,
+                "Design tokens are in",
+                "The new color tokens landed in main. Dark "
+                "mode contrast is now AA everywhere except the chart legend, which I'm on.",
+                to=me,
+                age=2 * H,
+                msgid="tokens",
+            ),
+            "\\Flagged",
+        ),
+        (
+            "INBOX",
+            msg(
+                "Orbit CI <builds@orbit-ci.invalid>",
+                "✅ main passed · 214 tests in 3m 12s",
+                "All checks passed on main (a41c9e2).",
+                to=me,
+                age=3 * H,
+                msgid="ci-1",
+            ),
+            "\\Seen",
+        ),
+        (
+            "INBOX",
+            msg(
+                "Paperboat Weekly <hello@paperboat.invalid>",
+                "Issue #112: Local-first is having a moment",
+                "Local-first software, sync engines, and a tour of CRDTs in production.",
+                to=me,
+                age=6 * H,
+                msgid="paperboat-112",
+                html=newsletter(
+                    "Paperboat Weekly · #112",
+                    [
+                        (
+                            "Local-first is having a moment",
+                            "Why more teams keep a full copy of "
+                            "their data on the device, and what sync engines learned the hard way.",
+                        ),
+                        (
+                            "Search that never leaves your machine",
+                            "Full-text indexes are tiny "
+                            "compared to the data they cover. A look at Xapian and friends.",
+                        ),
+                        (
+                            "Reader mail",
+                            "Three of you asked about backups. Short answer: copy "
+                            "the folder. Long answer inside.",
+                        ),
+                    ],
+                ),
+            ),
+            "",
+        ),
+        (
+            "INBOX",
+            msg(
+                "Northwind Travel <trips@northwind.invalid>",
+                "Your trip to Lisbon is confirmed",
+                "Booking NW-48213 · 2 nights · check-in Friday 15:00.\n\n"
+                "Bring this email or the PDF.",
+                to=me,
+                age=1 * D,
+                msgid="trip",
+                attach=("itinerary.pdf", b"%PDF-1.4 demo itinerary", "application/pdf"),
+            ),
+            "\\Seen",
+        ),
+        (
+            "INBOX",
+            msg(
+                "Sofia Alvarez <sofia.alvarez@mailbox.invalid>",
+                "Dinner on Saturday?",
+                "We're trying the new place by the river. 8pm? Bring Lucas if he's around!",
+                to=me,
+                age=1.2 * D,
+                msgid="dinner",
+            ),
+            "",
+        ),
+        (
+            "INBOX",
+            msg(
+                "Kite Bank <noreply@kitebank.invalid>",
+                "Your December statement is ready",
+                "Your statement for December is available. Balance and transactions are in "
+                "the attached PDF.",
+                to=me,
+                age=2 * D,
+                msgid="bank",
+                attach=("statement-december.pdf", b"%PDF-1.4 demo statement", "application/pdf"),
+            ),
+            "\\Seen",
+        ),
+        (
+            "INBOX",
+            msg(
+                "Lucas Moreau <lucas@moreau.invalid>",
+                "Photos from the hike",
+                "Finally sorted them. The one at the ridge came out great.",
+                to=me,
+                age=2.5 * D,
+                msgid="photos",
+                attach=("ridge.jpg", b"\xff\xd8\xff\xe0 demo jpeg", "image/jpeg"),
+            ),
+            "\\Seen \\Flagged",
+        ),
+        (
+            "INBOX",
+            msg(
+                "Tom Okafor <tom@okafor-studio.invalid>",
+                "Invoice 2026-031",
+                "Hi, attached is the invoice for the illustration work. Thanks again!",
+                to=me,
+                age=3 * D,
+                msgid="invoice",
+                attach=("invoice-2026-031.pdf", b"%PDF-1.4 demo invoice", "application/pdf"),
+            ),
+            "\\Seen",
+        ),
+        (
+            "INBOX",
+            msg(
+                "Orbit CI <builds@orbit-ci.invalid>",
+                "❌ feature/search failed · 2 tests",
+                "test_size_search and test_snippets failed on feature/search.",
+                to=me,
+                age=3.5 * D,
+                msgid="ci-2",
+            ),
+            "\\Seen",
+        ),
+        (
+            "INBOX",
+            msg(
+                jonas,
+                "Load test results",
+                "p50 31 ms, p99 140 ms at 400 rps. The "
+                "slow tail is the cold index; numbers after warm-up are in the sheet.",
+                to=me,
+                age=4 * D,
+                msgid="loadtest",
+            ),
+            "\\Seen",
+        ),
+        (
+            "Archive",
+            msg(
+                maya,
+                "Q1 planning notes",
+                "Notes from today are in the doc. Main "
+                "themes: onboarding, search speed, and the mobile layout.",
+                to=me,
+                age=9 * D,
+                msgid="q1",
+            ),
+            "\\Seen",
+        ),
+        (
+            "Archive",
+            msg(
+                "Paperboat Weekly <hello@paperboat.invalid>",
+                "Issue #111: The quiet web",
+                "Small sites, RSS, and email as the last open protocol.",
+                to=me,
+                age=7 * D,
+                msgid="paperboat-111",
+            ),
+            "\\Seen",
+        ),
+        (
+            "Sent",
+            msg(
+                f"Demo User <{me}>",
+                "Re: Design tokens are in",
+                "Looks great — ship it!",
+                to=priya,
+                age=1.8 * H,
+                msgid="sent-1",
+                reply_to_id="tokens",
+            ),
+            "\\Seen",
+        ),
+        (
+            "Sent",
+            msg(
+                f"Demo User <{me}>",
+                "Re: Dinner on Saturday?",
+                "Count us in! 🍝",
+                to="sofia.alvarez@mailbox.invalid",
+                age=1 * D,
+                msgid="sent-2",
+                reply_to_id="dinner",
+            ),
+            "\\Seen",
+        ),
+        (
+            "Junk",
+            msg(
+                "Prize Desk <winner@lucky.invalid>",
+                "You have WON a cruise!!!",
+                "Click here to claim.",
+                to=me,
+                age=5 * H,
+                msgid="spam-1",
+            ),
+            "",
+        ),
+    ]
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=11143)
+    ap.add_argument("--user", default="demo@metomail.test")
+    ap.add_argument("--password", default="devpassword")
+    a = ap.parse_args()
+    try:
+        conn = imaplib.IMAP4(a.host, a.port)
+        conn.login(a.user, a.password)
+    except (OSError, imaplib.IMAP4.error) as exc:
+        print(f"cannot log in to {a.host}:{a.port}: {exc}", file=sys.stderr)
+        return 1
+    for folder, raw, flags in corpus(a.user):
+        typ, data = conn.append(f'"{folder}"', f"({flags})" if flags else None, None, raw)
+        if typ != "OK":
+            print(f"APPEND to {folder} failed: {data}", file=sys.stderr)
+            return 1
+    conn.logout()
+    print(f"demo mailbox ready for {a.user}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,715 @@
+"""Everything the API does with one account's mail.
+
+``AccountService`` binds an account to its notmuch database and answers the
+questions the UI asks: which threads match, what a thread contains, what goes
+in the sidebar, which attachments a message has.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import threading
+import time
+from collections.abc import Callable
+from email.utils import getaddresses
+from typing import Any
+from urllib.parse import quote
+
+from metomail import mime
+from metomail.accounts import Account, Accounts
+from metomail.maildir import ROLE_TAGS, notmuch_for, role_folder
+from metomail.mbsync import local_folder
+from metomail.notmuch import (
+    Notmuch,
+    NotmuchError,
+    escape_phrase,
+    folder_query,
+    id_query,
+    tag_query,
+    validate_message_id,
+    validate_tag,
+    validate_thread_id,
+)
+from metomail.query import Translation, translate_query
+from metomail.store import Store
+
+log = logging.getLogger("metomail.service")
+
+SYSTEM_TAGS = {
+    "inbox",
+    "unread",
+    "sent",
+    "draft",
+    "flagged",
+    "spam",
+    "deleted",
+    "replied",
+    "passed",
+    "signed",
+    "encrypted",
+    "attachment",
+    "important",
+    "archive",
+    "new",
+}
+
+# Sidebar entries for folder roles, in display order.
+VIEWS: tuple[tuple[str, str, str, str, str | None, bool], ...] = (
+    # key,       label,       icon,             query,          count,          behind "More"
+    ("inbox", "Inbox", "inbox", "tag:inbox", "unread", False),
+    ("starred", "Starred", "star", "tag:flagged", None, False),
+    ("sent", "Sent", "send", "tag:sent", None, False),
+    ("drafts", "Drafts", "drafts", "tag:draft", "total", False),
+    ("archive", "Archive", "archive", "tag:archive", None, True),
+    ("all", "All Mail", "all_inbox", "*", None, True),
+    ("spam", "Spam", "report", "tag:spam", "total", True),
+    ("trash", "Trash", "delete", "tag:deleted", None, True),
+)
+
+SIZE_SCAN_FILES = 50_000
+
+
+class AccountService:
+    def __init__(
+        self,
+        account: Account,
+        accounts: Accounts,
+        store: Store,
+        kick: Callable[[], None] | None = None,
+    ):
+        self.account = account
+        self.accounts = accounts
+        self.store = store
+        self.nm: Notmuch = notmuch_for(account, accounts)
+        self._kick = kick
+        self._counts: dict[str, tuple[float, int]] = {}
+        self._counts_lock = threading.Lock()
+        self._folders: tuple[float, list[str]] | None = None
+
+    # --- plumbing ------------------------------------------------------------
+
+    def kick(self) -> None:
+        if self._kick:
+            self._kick()
+
+    def password(self, kind: str = "imap") -> str:
+        return self.accounts.password(self.account.id, "smtp" if kind == "smtp" else "imap")
+
+    def translate(self, query: str) -> Translation:
+        return translate_query(query, me=self.account.addresses)
+
+    def folder_names(self) -> list[str]:
+        """Local Maildir folders, relative to the account's mail dir."""
+        now = time.monotonic()
+        if self._folders and now - self._folders[0] < 10:
+            return self._folders[1]
+        root = self.nm.mail_dir
+        names: list[str] = []
+        if root.is_dir():
+            for dirpath, dirnames, _ in os.walk(root):
+                dirnames[:] = sorted(
+                    d for d in dirnames if not d.startswith(".") and d not in ("cur", "new", "tmp")
+                )
+                if os.path.isdir(os.path.join(dirpath, "cur")):
+                    rel = os.path.relpath(dirpath, root)
+                    if rel != ".":
+                        names.append(rel.replace(os.sep, "/"))
+        self._folders = (now, names)
+        return names
+
+    # --- counting ------------------------------------------------------------------
+
+    def _count_threads(self, query: str, include_excluded: bool) -> tuple[int, bool]:
+        """Thread counts are slow on large mailboxes (seconds), message counts
+        are not. Answer with the message count at once, marked as an estimate,
+        and compute the real figure in the background for next time."""
+        key = f"{int(include_excluded)}:{query}"
+        now = time.monotonic()
+        with self._counts_lock:
+            cached = self._counts.get(key)
+        if cached and now - cached[0] < 300:
+            return cached[1], True
+
+        estimate = self.nm.count(query, include_excluded=include_excluded)
+        if estimate < 2000:
+            exact = self.nm.count(query, threads=True, include_excluded=include_excluded)
+            with self._counts_lock:
+                self._counts[key] = (now, exact)
+            return exact, True
+
+        def background() -> None:
+            try:
+                exact = self.nm.count(query, threads=True, include_excluded=include_excluded)
+            except NotmuchError:
+                return
+            if exact == 0 and estimate > 0:
+                return  # counted against a database in flux; keep estimating
+            with self._counts_lock:
+                self._counts[key] = (time.monotonic(), exact)
+                if len(self._counts) > 500:
+                    for k in sorted(self._counts, key=lambda k: self._counts[k][0])[:100]:
+                        del self._counts[k]
+
+        threading.Thread(target=background, daemon=True).start()
+        if cached:
+            return cached[1], True
+        return estimate, False
+
+    def invalidate_counts(self) -> None:
+        """Forget cached counts and the folder list; called after every sync."""
+        with self._counts_lock:
+            self._counts.clear()
+        self._folders = None
+
+    # --- listing -------------------------------------------------------------------
+
+    def list_threads(
+        self, query: str, page: int = 0, page_size: int = 50, conversation: bool = True
+    ) -> dict[str, Any]:
+        tr = self.translate(query)
+        if tr.size_filtered:
+            result = self._list_by_size(tr, page, page_size)
+        elif conversation:
+            rows = self.nm.search_threads(
+                tr.query, page * page_size, page_size, tr.include_excluded
+            )
+            total, exact = self._count_threads(tr.query, tr.include_excluded)
+            result = {
+                "threads": [self._thread_row(t) for t in rows],
+                "total": max(total, page * page_size + len(rows)),
+                "total_is_exact": exact,
+            }
+        else:
+            result = self._list_messages(tr, page, page_size)
+        result.update({"page": page, "page_size": page_size, "ignored": tr.ignored})
+        return result
+
+    @staticmethod
+    def _thread_row(t: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "thread_id": t.get("thread", ""),
+            "subject": t.get("subject") or "(no subject)",
+            # notmuch separates authors of matching and non-matching messages
+            # with "| "; to a reader both are just participants.
+            "authors": t.get("authors", "").replace("| ", ", "),
+            "date_relative": t.get("date_relative", ""),
+            "timestamp": t.get("timestamp", 0),
+            "matched": t.get("matched", 0),
+            "total": t.get("total", 0),
+            "tags": sorted(t.get("tags", [])),
+        }
+
+    def _list_messages(self, tr: Translation, page: int, page_size: int) -> dict[str, Any]:
+        ids = self.nm.search_messages(tr.query, page * page_size, page_size, tr.include_excluded)
+        rows: list[dict[str, Any]] = []
+        if ids:
+            by_id = {
+                m["id"]: m
+                for m in self.nm.show(
+                    " or ".join(id_query(i) for i in ids),
+                    entire_thread=False,
+                    body=False,
+                    include_html=False,
+                )
+            }
+            for mid in ids:
+                m = by_id.get(mid)
+                if not m:
+                    continue
+                headers = m.get("headers", {})
+                rows.append(
+                    {
+                        "thread_id": mid,
+                        "message_id": mid,
+                        "subject": headers.get("Subject") or "(no subject)",
+                        "authors": headers.get("From", ""),
+                        "date_relative": m.get("date_relative", ""),
+                        "timestamp": m.get("timestamp", 0),
+                        "matched": 1,
+                        "total": 1,
+                        "tags": sorted(m.get("tags", [])),
+                    }
+                )
+        total = self.nm.count(tr.query, include_excluded=tr.include_excluded)
+        return {"threads": rows, "total": total, "total_is_exact": True}
+
+    def _list_by_size(self, tr: Translation, page: int, page_size: int) -> dict[str, Any]:
+        """notmuch has no size index, so size searches stat message files.
+
+        Bounded to the newest SIZE_SCAN_FILES files; when that bound is hit the
+        result says ``truncated`` rather than pretending to be complete.
+        """
+        lo = tr.min_size or 0
+        hi = tr.max_size if tr.max_size is not None else float("inf")
+        files = self.nm.search_files(
+            tr.query, limit=SIZE_SCAN_FILES, include_excluded=tr.include_excluded
+        )
+        matched_ids: list[str] = []
+        seen: set[str] = set()
+        for path in files:
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                continue
+            if lo <= size <= hi:
+                mid = _message_id_from_file(path)
+                if mid and mid not in seen:
+                    seen.add(mid)
+                    matched_ids.append(mid)
+        page_ids = matched_ids[page * page_size : (page + 1) * page_size]
+        rows: list[dict[str, Any]] = []
+        if page_ids:
+            query = " or ".join(id_query(m) for m in page_ids if _safe_id(m))
+            if query:
+                rows = [
+                    self._thread_row(t)
+                    for t in self.nm.search_threads(query, 0, page_size, include_excluded=True)
+                ]
+        return {
+            "threads": rows,
+            "total": len(matched_ids),
+            "total_is_exact": True,
+            "truncated": len(files) >= SIZE_SCAN_FILES,
+        }
+
+    def snippets(self, thread_ids: list[str], length: int = 160) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for tid in thread_ids:
+            validate_thread_id(tid)
+        if not thread_ids:
+            return out
+        query = " or ".join(f"thread:{tid}" for tid in thread_ids)
+        raw = self.nm.json(
+            "show",
+            "--format=json",
+            "--entire-thread=true",
+            "--body=true",
+            "--include-html",
+            "--exclude=false",
+            "--",
+            query,
+        )
+        threads = raw if isinstance(raw, list) else []
+        # notmuch show returns threads in the same newest-first order as search,
+        # but to be safe each thread is matched back by its message ids.
+        id_to_thread = self._message_thread_map(thread_ids)
+        for thread in threads:
+            msgs = _flatten(thread)
+            if not msgs:
+                continue
+            tid = next(
+                (id_to_thread[str(m["id"])] for m in msgs if m.get("id") in id_to_thread), ""
+            )
+            if not tid:
+                continue
+            last = max(msgs, key=lambda m: m.get("timestamp", 0))
+            text = _snippet_text(last.get("body", []))
+            if text:
+                out[tid] = text[:length]
+        return out
+
+    def _message_thread_map(self, thread_ids: list[str]) -> dict[str, str]:
+        mapping: dict[str, str] = {}
+        rows = self.nm.json(
+            "search",
+            "--format=json",
+            "--output=summary",
+            "--exclude=false",
+            "--",
+            " or ".join(f"thread:{t}" for t in thread_ids),
+        )
+        for row in rows if isinstance(rows, list) else []:
+            q = (row.get("query") or [None])[0] or ""
+            for m in re.finditer(r'id:("(?:[^"]|"")*"|\S+)', q):
+                mid = m.group(1)
+                if mid.startswith('"'):
+                    mid = mid[1:-1].replace('""', '"')
+                mapping[mid] = row.get("thread", "")
+        return mapping
+
+    # --- reading -------------------------------------------------------------------
+
+    def get_thread(self, thread_id: str) -> dict[str, Any] | None:
+        validate_thread_id(thread_id)
+        messages = self.nm.show(f"thread:{thread_id}")
+        if not messages:
+            return None
+        messages.sort(key=lambda m: m.get("timestamp", 0))
+        tags: set[str] = set()
+        for m in messages:
+            tags.update(m.get("tags", []))
+        return {
+            "thread_id": thread_id,
+            "subject": messages[0].get("headers", {}).get("Subject") or "(no subject)",
+            "tags": sorted(tags),
+            "messages": [self._format(m) for m in messages],
+        }
+
+    def get_message(self, message_id: str) -> dict[str, Any] | None:
+        messages = self.nm.show(id_query(message_id), entire_thread=False)
+        msg = next((m for m in messages if m.get("id") == message_id), None)
+        if msg is None:
+            return None
+        return {
+            "thread_id": message_id,
+            "subject": msg.get("headers", {}).get("Subject") or "(no subject)",
+            "tags": sorted(msg.get("tags", [])),
+            "messages": [self._format(msg)],
+        }
+
+    def _format(self, msg: dict[str, Any]) -> dict[str, Any]:
+        headers = msg.get("headers", {})
+        html_parts: list[str] = []
+        text_parts: list[str] = []
+        calendar_parts: list[str] = []
+        attachments = False
+        needs_raw = False
+
+        def walk(parts: list[Any]) -> None:
+            nonlocal attachments, needs_raw
+            for part in parts:
+                if not isinstance(part, dict):
+                    continue
+                ctype = part.get("content-type", "")
+                if part.get("content-disposition") == "attachment" or part.get("filename"):
+                    attachments = True
+                    if str(part.get("filename", "")).lower().endswith(".ics"):
+                        needs_raw = True
+                if ctype == "text/html" and part.get("content-disposition") != "attachment":
+                    html_parts.append(part.get("content", ""))
+                elif ctype == "text/plain" and part.get("content-disposition") != "attachment":
+                    text_parts.append(part.get("content", ""))
+                elif ctype in ("text/calendar", "application/ics"):
+                    if isinstance(part.get("content"), str):
+                        calendar_parts.append(part["content"])
+                    else:
+                        needs_raw = True
+                elif ctype.startswith("multipart/"):
+                    walk(part.get("content", []))
+
+        walk(msg.get("body", []))
+        message_id = msg.get("id", "")
+        body_html = "\n".join(p for p in html_parts if isinstance(p, str))
+        raw = None
+        if (body_html and "cid:" in body_html.lower()) or needs_raw:
+            try:
+                raw = mime.parse_raw(self.nm.raw(message_id))
+            except (NotmuchError, ValueError):
+                raw = None
+        if body_html:
+            base = f"/api/accounts/{self.account.id}/inline?id={quote(message_id, safe='')}&cid="
+            body_html = mime.inline_cid_images(
+                body_html, raw, lambda cid: base + quote(cid, safe="")
+            )
+            body_html = mime.strip_charset_meta(body_html)
+
+        events: list[dict[str, Any]] = []
+        for content in calendar_parts:
+            events.extend(mime.parse_ics_events(content))
+        if not events and raw is not None and needs_raw:
+            events = mime.calendar_events_from_raw(raw)
+
+        date = headers.get("Date", "")
+        sender = _addresses(headers.get("From", ""))
+        out: dict[str, Any] = {
+            "id": message_id,
+            # Parsed here, not in the browser: a display name such as
+            # "<boss@example.com>" must never be mistaken for the address.
+            "sender": sender[0] if sender else {"name": "", "email": ""},
+            "to_list": _addresses(headers.get("To", "")),
+            "cc_list": _addresses(headers.get("Cc", "")),
+            "reply_to_list": _addresses(headers.get("Reply-To", "")),
+            "from": headers.get("From", ""),
+            "to": headers.get("To", ""),
+            "cc": headers.get("Cc", ""),
+            "reply_to": headers.get("Reply-To", ""),
+            "date": date,
+            "timestamp": mime.timestamp_from_date(date, msg.get("timestamp", 0)),
+            "subject": headers.get("Subject", ""),
+            "tags": sorted(msg.get("tags", [])),
+            "body_html": body_html,
+            "body_text": "\n".join(p for p in text_parts if isinstance(p, str)),
+            "has_attachment": attachments,
+        }
+        if events:
+            out["calendar_events"] = events
+        return out
+
+    # --- parts ---------------------------------------------------------------------
+
+    def _raw_message(self, message_id: str) -> mime.EmailMessage | None:
+        validate_message_id(message_id)
+        data = self.nm.raw(message_id)
+        return mime.parse_raw(data) if data.strip() else None
+
+    def raw_bytes(self, message_id: str) -> bytes:
+        validate_message_id(message_id)
+        return self.nm.raw(message_id)
+
+    def attachments(self, message_id: str) -> list[dict[str, Any]]:
+        raw = self._raw_message(message_id)
+        return mime.list_attachments(raw) if raw else []
+
+    def attachment(self, message_id: str, index: int) -> tuple[bytes, str] | None:
+        raw = self._raw_message(message_id)
+        if raw is None:
+            return None
+        part = mime.get_part(raw, index)
+        if part is None:
+            return None
+        return mime.part_bytes(part), part.get_filename() or "attachment"
+
+    def inline_image(self, message_id: str, content_id: str) -> tuple[bytes, str] | None:
+        raw = self._raw_message(message_id)
+        if raw is None:
+            return None
+        part = mime.find_inline(raw, content_id)
+        if part is None:
+            return None
+        return mime.part_bytes(part), mime.safe_media_type(part.get_content_type())
+
+    # --- sidebar -------------------------------------------------------------------
+
+    def sidebar(self) -> dict[str, Any]:
+        roles = self.account.roles
+        present = []
+        for key, label, icon, query, count_type, more in VIEWS:
+            # Views backed by a folder role only appear when the account has it.
+            if key in ("archive", "spam", "trash", "sent", "drafts") and not roles.get(key):
+                continue
+            if key == "archive" and self.account.topology == "allmail":
+                continue
+            present.append((key, label, icon, query, count_type, more))
+
+        queries: list[str] = []
+        for _, _, _, query, count_type, _ in present:
+            if count_type == "unread":
+                queries.append(f"{query} and tag:unread")
+            elif count_type == "total":
+                queries.append(query)
+
+        role_folders = {role_folder(self.account, r) for r in roles}
+        folders = [
+            f
+            for f in self.folder_names()
+            if f not in role_folders
+            and not (self.account.topology == "allmail" and f.startswith("["))
+        ]
+        for f in folders:
+            queries.append(f"{folder_query(f)} and tag:unread")
+
+        all_tags = self.nm.tags()
+        settings = self.label_settings()
+        labels = [t for t in all_tags if t not in SYSTEM_TAGS]
+        for t in labels:
+            queries.append(f"{tag_query(t)} and tag:unread")
+        counts = iter(self.nm.count_batch(queries, include_excluded=False))
+
+        views = []
+        for key, label, icon, query, count_type, more in present:
+            count = next(counts) if count_type in ("unread", "total") else 0
+            views.append(
+                {
+                    "key": key,
+                    "label": label,
+                    "icon": icon,
+                    "query": query,
+                    "count": count,
+                    "more": more,
+                }
+            )
+        folder_rows = [
+            {
+                "name": f,
+                "display": _display_folder(self.account, f),
+                "query": folder_query(f),
+                "unread": next(counts),
+            }
+            for f in folders
+        ]
+        label_rows = []
+        for t in labels:
+            s = settings.get(t, {})
+            label_rows.append(
+                {
+                    "name": t,
+                    "query": tag_query(t),
+                    "unread": next(counts),
+                    "visibility": s.get("list_visibility", "show"),
+                    "message_visibility": s.get("message_visibility", "show"),
+                }
+            )
+        return {"views": views, "folders": folder_rows, "labels": label_rows}
+
+    # --- labels --------------------------------------------------------------------
+
+    def label_settings(self) -> dict[str, dict[str, str]]:
+        rows = self.store.query(
+            "SELECT tag, list_visibility, message_visibility FROM label_settings WHERE account = ?",
+            (self.account.id,),
+        )
+        return {
+            r["tag"]: {
+                "list_visibility": r["list_visibility"],
+                "message_visibility": r["message_visibility"],
+            }
+            for r in rows
+        }
+
+    def set_label_setting(self, tag: str, key: str, value: str) -> None:
+        validate_tag(tag)
+        allowed = {
+            "list_visibility": ("show", "hide", "unread"),
+            "message_visibility": ("show", "hide"),
+        }
+        if key not in allowed or value not in allowed[key]:
+            raise ValueError("Invalid label setting")
+        self.store.execute(
+            "INSERT INTO label_settings (account, tag) VALUES (?, ?) "
+            "ON CONFLICT(account, tag) DO NOTHING",
+            (self.account.id, tag),
+        )
+        self.store.execute(
+            f"UPDATE label_settings SET {key} = ? WHERE account = ? AND tag = ?",  # noqa: S608
+            (value, self.account.id, tag),
+        )
+
+    def rename_label(self, old: str, new: str) -> None:
+        validate_tag(old)
+        validate_tag(new)
+        if old in SYSTEM_TAGS or new in SYSTEM_TAGS:
+            # Renaming "unread" away would mark every message read on the server.
+            raise ValueError("System labels cannot be renamed")
+        self.nm.tag(tag_query(old), add=[new], remove=[old])
+        self.store.execute(
+            "UPDATE OR REPLACE label_settings SET tag = ? WHERE account = ? AND tag = ?",
+            (new, self.account.id, old),
+        )
+
+    def delete_label(self, tag: str) -> None:
+        validate_tag(tag)
+        if tag in SYSTEM_TAGS:
+            raise ValueError("System labels cannot be deleted")
+        self.nm.tag(tag_query(tag), remove=[tag])
+        self.store.execute(
+            "DELETE FROM label_settings WHERE account = ? AND tag = ?", (self.account.id, tag)
+        )
+
+    # --- selection -----------------------------------------------------------------
+
+    def message_ids(
+        self,
+        thread_ids: list[str] | None = None,
+        message_ids: list[str] | None = None,
+        query: str | None = None,
+        within: str | None = None,
+        limit: int = 10_000,
+    ) -> list[str]:
+        """Resolve a selection into message ids.
+
+        ``within`` narrows threads to the messages that matter for an action,
+        e.g. archiving a thread only needs its messages that are in the inbox.
+        """
+        parts: list[str] = []
+        if thread_ids:
+            parts.append(" or ".join(f"thread:{validate_thread_id(t)}" for t in thread_ids))
+        if message_ids:
+            parts.append(" or ".join(id_query(m) for m in message_ids))
+        if query is not None:
+            translated = self.translate(query).query
+            if translated == "*":
+                # "larger:10M" or an all-unsupported query translates to "every
+                # message"; an action must never be aimed at that by accident.
+                raise ValueError("Refusing to act on every message; narrow the search")
+            parts.append(translated)
+        if not parts:
+            return []
+        full = " or ".join(f"({p})" for p in parts)
+        if within:
+            full = f"({full}) and ({within})"
+        return self.nm.search_messages(full, 0, limit, include_excluded=True)
+
+
+# --- helpers -------------------------------------------------------------------------
+
+
+def _addresses(header: str) -> list[dict[str, str]]:
+    out = []
+    for name, addr in getaddresses([header]):
+        if "@" in addr:
+            out.append({"name": name.strip(), "email": addr.strip().lower()})
+    return out
+
+
+def _flatten(node: Any) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if isinstance(node, dict) and "id" in node:
+        out.append(node)
+    elif isinstance(node, list):
+        for item in node:
+            out.extend(_flatten(item))
+    return out
+
+
+def _snippet_text(parts: list[Any]) -> str:
+    texts: list[str] = []
+    htmls: list[str] = []
+
+    def walk(items: list[Any]) -> None:
+        for p in items:
+            if not isinstance(p, dict) or p.get("content-disposition") == "attachment":
+                continue
+            ctype = p.get("content-type", "")
+            if ctype == "text/plain" and isinstance(p.get("content"), str):
+                texts.append(p["content"])
+            elif ctype == "text/html" and isinstance(p.get("content"), str):
+                htmls.append(p["content"])
+            elif ctype.startswith("multipart/"):
+                walk(p.get("content", []))
+
+    walk(parts)
+    text = " ".join(texts)
+    if not text.strip() and htmls:
+        text = re.sub(r"<(style|script)[^>]*>.*?</\1>", " ", " ".join(htmls), flags=re.S | re.I)
+        text = re.sub(r"<[^>]+>", " ", text)
+        import html as _html
+
+        text = _html.unescape(text)
+    # Drop quoted replies so the snippet shows what is new.
+    lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith(">")]
+    return re.sub(r"\s+", " ", " ".join(lines)).strip()
+
+
+def _message_id_from_file(path: str) -> str | None:
+    try:
+        with open(path, "rb") as f:
+            for _ in range(300):
+                line = f.readline()
+                if not line or line in (b"\r\n", b"\n"):
+                    break
+                if line[:11].lower() == b"message-id:":
+                    m = re.search(rb"<([^>\r\n]+)>", line)
+                    if m:
+                        return m.group(1).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    return None
+
+
+def _safe_id(mid: str) -> bool:
+    try:
+        validate_message_id(mid)
+        return True
+    except ValueError:
+        return False
+
+
+def _display_folder(account: Account, folder: str) -> str:
+    from metomail.imap import decode_mutf7
+
+    return decode_mutf7(folder)
+
+
+__all__ = ["ROLE_TAGS", "AccountService", "escape_phrase", "local_folder"]

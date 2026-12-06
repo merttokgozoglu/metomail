@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
+
+# Local runtime data (the real data dir lives elsewhere; see docs)
+data/
+.env
+docker-compose.override.yml
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
