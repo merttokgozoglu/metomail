@@ -17,7 +17,8 @@ Read `docs/architecture.md` first, then `docs/development.md`.
 - Mail credentials live only in `accounts/<id>/*-password` (0600). Never put
   them in the database, logs or API responses.
 - Folders are the source of truth for `inbox`/`sent`/`draft`/`spam`/
-  `deleted`/`archive`; tags follow folders (`maildir.reconcile`).
+  `deleted`/`archive`; tags follow folders (`maildir.reconcile`). Gmail's
+  Inbox is the exception: `inbox` follows the `\Inbox` label (`gmail.py`).
 - Moves and deletions are server-first (`imap.WriteClient` via the queue in
   `actions.py`). Never move or delete message files locally and leave it to
   mbsync: a refused upload would then cost the original.

@@ -55,7 +55,8 @@ docker compose logs metomail | grep -A2 "setup code"
 
 Open <http://localhost:9700>, enter the setup code, choose a password, and add
 your first account. The first sync of a large mailbox can take a while; mail
-shows up as it arrives, inbox first.
+shows up as it arrives, inbox first (on Gmail, where the Inbox is a label,
+the first download goes through All Mail oldest first).
 
 > **Gmail, iCloud, Yahoo, Fastmail** and most large providers require an
 > **app password** for IMAP. See [docs/providers.md](docs/providers.md).

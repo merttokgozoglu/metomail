@@ -9,8 +9,14 @@ The first run walks All Mail by UID range. Later runs ask only for messages
 whose labels changed since the last run (CONDSTORE ``CHANGEDSINCE``), so a
 label added or removed in Gmail's own UI shows up here as well.
 
-System labels (``\\Inbox``, ``\\Sent`` …) are skipped: folder membership
-already provides those tags.
+The Inbox is a label too: ``\\Inbox`` becomes the ``inbox`` tag, and once a
+day the whole Inbox is compared with the local tags to repair any drift.
+Other system labels (``\\Sent``, ``\\Trash`` …) are skipped: those folders
+are synced and provide their tags.
+
+Messages are matched on Message-ID. A message whose labels were read but
+that mbsync has not stored holds the cursor so it is read again, for a day
+at most.
 """
 
 from __future__ import annotations
@@ -37,12 +43,17 @@ INBOX_CACHE = ".metomail-gmail-inbox.json"
 INBOX_LABEL = "\\Inbox"
 INBOX_CHECK_EVERY = 24 * 3600
 ID_BATCH = 1000
+# UIDs per Inbox SEARCH. One answer for a large Inbox (180k messages, measured)
+# outgrows imaplib's 1 MB line limit, so the UID space is searched in spans.
+INBOX_SEARCH_SPAN = 50_000
 
 _SKIP_PREFIXES = ("\\", "[Gmail]", "[Google Mail]", "CATEGORY_")
 _LABELS_RE = re.compile(rb"X-GM-LABELS \(((?:[^()\"]|\"(?:[^\"\\]|\\.)*\")*)\)")
 _UID_RE = re.compile(rb"UID (\d+)")
 _MODSEQ_RE = re.compile(rb"MODSEQ \((\d+)\)")
-_MSGID_RE = re.compile(rb"Message-ID:\s*<([^>\r\n]+)>", re.IGNORECASE)
+_MSGID_RE = re.compile(rb"^Message-ID:[ \t]*(.*(?:\r?\n[ \t].*)*)", re.IGNORECASE | re.MULTILINE)
+_SYNTHETIC_ID = "notmuch-sha1-"
+_FUZZY = "\ufffd"
 
 
 def parse_labels(fetch_line: bytes) -> list[str] | None:
@@ -180,8 +191,7 @@ class LabelSync:
         started = time.time()
         state = self._read(self.state_path)
         pulled = self.max_pulled_uid()
-        inbox_uids: list[int] | None = None
-        cache: dict[str, str] = {}
+        inbox: dict[str, str] | None = None
         conn = connect(self.account.imap, self.password)
         try:
             caps = {str(c).upper() for c in conn.capabilities}
@@ -209,25 +219,45 @@ class LabelSync:
                 self._fetch(conn, f"1:{start - 1}", modseq, changed)
 
             if time.time() - float(state.get("inbox_checked", 0)) > INBOX_CHECK_EVERY:
-                inbox_uids, cache = self._inbox_ids(conn, upper)
+                inbox = self._inbox_ids(conn, upper)
         finally:
             with contextlib.suppress(Exception):
                 conn.logout()
 
+        # Gmail's ids -> the ids notmuch stores for them. Messages whose labels
+        # changed are old and stored; new ones are checked.
+        local_of = {m: [m] for m in self._present([m for m in new if _FUZZY not in m])}
+        local_of.update({m: [m] for m in changed if _FUZZY not in m})
+        fuzzy = [m for m in {**new, **changed} if _FUZZY in m]
+        if fuzzy:
+            local_of.update(self._match_fuzzy(fuzzy, self._all_ids()))
+
         # Labels read for a message mbsync has not stored (a failed download)
-        # cannot be applied; stop the cursor before it so it is read again.
-        present = self._present(list(new))
-        missing = [uid for mid, (uid, _, _) in new.items() if mid not in present]
-        last_uid = (min(missing) - 1) if missing else max(int(state.get("last_uid", 0)), upper)
+        # cannot be applied; stop the cursor before it so it is read again,
+        # but not for more than a day, and never for an id that cannot match.
+        missing = [u for m, (u, _, _) in new.items() if m not in local_of and _FUZZY not in m]
+        last_uid = max(int(state.get("last_uid", 0)), upper)
+        held = state.pop("held", None)
+        if missing:
+            uid = min(missing)
+            since = held["since"] if held and held.get("uid") == uid else time.time()
+            if time.time() - since <= INBOX_CHECK_EVERY:
+                last_uid, state["held"] = uid - 1, {"uid": uid, "since": since}
+            else:
+                log.warning(
+                    "Gmail labels for %s: %d messages never appeared locally; moving on",
+                    self.account.id,
+                    len(missing),
+                )
 
         known: set[str] = set(state.get("labels", []))
-        updates = {m: v for m, v in {**new, **changed}.items() if m in present or m in changed}
+        updates = {m: v for m, v in {**new, **changed}.items() if m in local_of}
         for _, tags, _ in updates.values():
             known |= tags
-        self._apply(updates, known)
-        if inbox_uids is not None:
-            self._reconcile_inbox(set(cache.values()))
-            self._write(self.cache_path, cache)
+        self._apply(updates, known, local_of)
+        if inbox is not None:
+            self._reconcile_inbox(set(inbox.values()))
+            self._write(self.cache_path, inbox)
             state["inbox_checked"] = time.time()
         state.update(
             {
@@ -276,31 +306,50 @@ class LabelSync:
             tags = {t for t in (label_to_tag(lab) for lab in labels) if t}
             out[message_id] = (int(uid.group(1)), tags, INBOX_LABEL in labels)
 
-    def _inbox_ids(self, conn: imaplib.IMAP4, upper: int) -> tuple[list[int], dict[str, str]]:
-        """UIDs carrying the Inbox label, and their Message-IDs (cached)."""
-        typ, data = conn.uid("SEARCH", "X-GM-LABELS", "\\Inbox")
-        uids = [int(u) for u in (data[0] or b"").split()] if typ == "OK" and data else []
-        uids = [u for u in uids if u <= upper]
+    def _inbox_ids(self, conn: imaplib.IMAP4, upper: int) -> dict[str, str] | None:
+        """UID -> Message-ID of every message carrying the Inbox label.
+
+        None when any part of the answer is missing: the reconcile removes
+        ``inbox`` from whatever is not listed, so a partial list must never
+        reach it (an empty list is a valid answer: inbox zero).
+        """
+        if upper <= 0:
+            return None  # mbsync's state is unreadable: nothing to compare against
+        uids: list[int] = []
+        for low in range(1, upper + 1, INBOX_SEARCH_SPAN):
+            span = f"{low}:{min(low + INBOX_SEARCH_SPAN - 1, upper)}"
+            try:
+                # Quoted: Gmail answers BAD to a bare \Inbox here (measured).
+                typ, data = conn.uid("SEARCH", "UID", span, "X-GM-LABELS", '"\\\\Inbox"')
+            except imaplib.IMAP4.error as exc:
+                log.warning("Inbox SEARCH failed: %s", exc)
+                return None
+            if typ != "OK" or not data:
+                log.warning("Inbox SEARCH failed: %s", typ)
+                return None
+            uids += [int(x) for x in (data[0] or b"").split()]
         old = self._read(self.cache_path)
         cache = {str(u): old[str(u)] for u in uids if str(u) in old}
         todo = [u for u in uids if str(u) not in cache]
         for i in range(0, len(todo), ID_BATCH):
-            chunk = todo[i : i + ID_BATCH]
-            uid_set = ",".join(str(u) for u in chunk)
+            uid_set = ",".join(str(u) for u in todo[i : i + ID_BATCH])
             try:
                 typ, data = conn.uid(
                     "FETCH", uid_set, "(UID BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])"
                 )
             except imaplib.IMAP4.error as exc:
                 log.warning("Inbox FETCH failed: %s", exc)
-                continue
-            for item in data if typ == "OK" else []:
+                return None
+            if typ != "OK":
+                log.warning("Inbox FETCH failed: %s", typ)
+                return None
+            for item in data:
                 if isinstance(item, tuple) and len(item) >= 2:
                     uid = _UID_RE.search(item[0])
                     mid = _message_id(item[1])
                     if uid and mid:
                         cache[uid.group(1).decode()] = mid
-        return uids, cache
+        return cache
 
     def _present(self, message_ids: list[str]) -> set[str]:
         found: set[str] = set()
@@ -310,21 +359,43 @@ class LabelSync:
             found.update(self.nm.search_messages(query, 0, len(chunk) + 10, include_excluded=True))
         return found
 
-    def _apply(self, updates: dict[str, tuple[int, set[str], bool]], known: set[str]) -> None:
+    def _all_ids(self) -> set[str]:
+        return set(self.nm.search_messages("*", 0, 10**8, include_excluded=True))
+
+    @staticmethod
+    def _match_fuzzy(gmail_ids: list[str], local: set[str]) -> dict[str, list[str]]:
+        """Match ids Gmail mangled (see ``_skeleton``) against local ones."""
+        by_skeleton: dict[str, list[str]] = {}
+        for m in local:
+            if not m.isascii():
+                by_skeleton.setdefault(_skeleton(m), []).append(m)
+        return {m: sorted(by_skeleton[k]) for m in gmail_ids if (k := _skeleton(m)) in by_skeleton}
+
+    def _apply(
+        self,
+        updates: dict[str, tuple[int, set[str], bool]],
+        known: set[str],
+        local_of: dict[str, list[str]],
+    ) -> None:
         ops: list[tuple[list[str], list[str], str]] = []
         for message_id, (_, tags, inbox) in updates.items():
             add = sorted(tags | ({"inbox"} if inbox else set()))
             remove = sorted((known - tags) | (set() if inbox else {"inbox"}))
-            ops.append((add, remove, id_query(message_id)))
+            ops += [(add, remove, id_query(m)) for m in local_of[message_id]]
         for i in range(0, len(ops), 5000):
             self.nm.tag_batch(ops[i : i + 5000])
 
     def _reconcile_inbox(self, wanted: set[str]) -> None:
         """Make local ``inbox`` tags equal Gmail's Inbox label."""
-        local = set(self.nm.search_messages("*", 0, 10**8, include_excluded=True))
+        local = self._all_ids()
         tagged = set(self.nm.search_messages("tag:inbox", 0, 10**8, include_excluded=True))
-        add = sorted((wanted & local) - tagged)
-        remove = sorted(tagged - wanted)
+        fuzzy = [m for m in wanted if _FUZZY in m]
+        matched = {m for ids in self._match_fuzzy(fuzzy, local).values() for m in ids}
+        wanted = (wanted & local) | matched
+        add = sorted(wanted - tagged)
+        # A message without a Message-ID gets an id notmuch derives from the
+        # file, which Gmail cannot give back: leave those as they are.
+        remove = sorted(m for m in tagged - wanted if not m.startswith(_SYNTHETIC_ID))
         ops: list[tuple[list[str], list[str], str]] = [
             (["inbox"], [], id_query(m)) for m in add
         ] + [([], ["inbox"], id_query(m)) for m in remove]
@@ -334,14 +405,28 @@ class LabelSync:
 
 
 def _message_id(header: bytes) -> str | None:
+    """The Message-ID as notmuch indexes it: inside <>, else the bare value."""
     m = _MSGID_RE.search(header or b"")
     if not m:
         return None
-    mid = m.group(1).decode("utf-8", errors="replace").strip()
+    value = re.sub(r"\s+", " ", m.group(1).decode("utf-8", errors="replace")).strip()
+    inner = re.search(r"<([^>]*)", value)  # an unclosed <id still counts, as in notmuch
+    mid = re.sub(r"\s", "", inner.group(1)) if inner else value  # notmuch drops spaces inside <>
     try:
-        return validate_message_id(mid)
+        return validate_message_id(mid) if mid else None
     except ValueError:
         return None
+
+
+def _skeleton(message_id: str) -> str:
+    """An id with every non-ASCII character blanked out.
+
+    A Message-ID holding raw 8-bit bytes (``Or\\xfdun``) comes back from
+    Gmail with U+FFFD in place of each byte, while notmuch stores each byte
+    decoded as Latin-1 (``Orýun``); measured 2026-12-07. Both keep one
+    character per byte, so the two compare equal on this skeleton.
+    """
+    return re.sub(r"[^\x00-\x7f]", "?", message_id)
 
 
 def _response_int(conn: imaplib.IMAP4, name: str) -> int:

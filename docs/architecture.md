@@ -30,8 +30,9 @@ synchronisation and `notmuch` for indexing and search.
 Tags such as `inbox`, `sent`, `draft`, `spam`, `deleted` and `archive` are
 derived from which folders a message's files are in, and reconciled after
 every sync. This is what makes changes made on other devices show up here,
-and what makes local changes stick: archiving *is* moving the file out of
-INBOX.
+and what makes local changes stick: archiving *is* a move out of INBOX, made
+on the server and mirrored by the next sync. The one exception is Gmail's
+Inbox, which is a label (see below).
 
 Read, starred and replied state travel as Maildir flags, which notmuch keeps
 in step with the `unread`, `flagged` and `replied` tags.
@@ -59,13 +60,15 @@ Probing the server once, when an account is added, decides between:
 - **folders** — every server except Gmail. A message lives in one folder;
   archive/trash/spam are moves.
 - **allmail** — Gmail. Every message is in *All Mail*; other folders are
-  labels. metomail syncs Inbox, Sent, Drafts, Spam, Trash and All Mail.
-  Archiving removes the Inbox label; moving to Trash or Spam copies out of
-  All Mail, restoring moves out of Trash or Spam, and label changes are
-  `X-GM-LABELS` stores — Gmail's documented semantics, through the same
-  `WriteClient`. Labels are imported with `X-GM-LABELS`, incrementally via
-  CONDSTORE; Gmail labels named like a system tag (e.g. "Spam") become
-  "Spam (label)".
+  labels. metomail syncs All Mail, Sent, Drafts, Spam and Trash. The Inbox
+  is a label too, so `inbox` follows Gmail's `\Inbox` label (incrementally,
+  and compared in full once a day) instead of a second copy of every inbox
+  message. Archiving removes the Inbox label; moving to Trash or Spam
+  copies out of All Mail, restoring moves out of Trash or Spam, and label
+  changes are `X-GM-LABELS` stores — Gmail's documented semantics, through
+  the same `WriteClient`. Labels are imported with `X-GM-LABELS`,
+  incrementally via CONDSTORE; Gmail labels named like a system tag (e.g.
+  "Spam") become "Spam (label)".
 
 ## Accounts and isolation
 

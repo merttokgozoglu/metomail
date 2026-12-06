@@ -31,6 +31,8 @@ class FakeConn:
         self.fetch_data: list[Any] = []
         self.inbox_uids: list[int] = []
         self.id_fetch: list[Any] = []
+        self.inbox_search_typ = "OK"
+        self.id_fetch_typ = "OK"
 
     def select(self, mailbox: str, readonly: bool = False):
         name = mailbox.strip('"')
@@ -49,15 +51,17 @@ class FakeConn:
 
     def uid(self, command: str, *args: str):
         self.calls.append((command, *args))
-        if command == "SEARCH" and args[0] == "X-GM-LABELS":
-            return "OK", [b" ".join(str(u).encode() for u in self.inbox_uids)]
+        if command == "SEARCH" and "X-GM-LABELS" in args:
+            low, high = (int(x) for x in args[1].split(":"))
+            found = [u for u in self.inbox_uids if low <= u <= high]
+            return self.inbox_search_typ, [b" ".join(str(u).encode() for u in found)]
         if command == "SEARCH":
             mid = args[1].split("rfc822msgid:")[1].rstrip('"')
             uids = self.folders.get(self.selected or "", {}).get(mid, [])
             return "OK", [b" ".join(uids)]
         if command == "FETCH":
             if "X-GM-LABELS" not in args[1]:
-                return "OK", self.id_fetch
+                return self.id_fetch_typ, self.id_fetch
             return "OK", self.fetch_data
         return "OK", [b""]
 
@@ -255,6 +259,136 @@ def test_daily_inbox_check_repairs_drift_and_caches_ids(conn: FakeConn, tmp_path
     conn.calls.clear()
     gmail.LabelSync(ACCOUNT, nm, "pw").run()  # type: ignore[arg-type]
     assert not [c for c in conn.calls if c[0] == "FETCH" and "X-GM-LABELS" not in c[2]]
+
+
+@pytest.mark.parametrize("failing", ["inbox_search_typ", "id_fetch_typ"])
+def test_failed_inbox_check_removes_nothing(conn: FakeConn, tmp_path: Path, failing: str) -> None:
+    # A partial list of Inbox messages must not read as "everything else was
+    # archived": the check is skipped and tried again on the next sync.
+    _pulled(tmp_path, 3)
+    conn.responses = {"UIDVALIDITY": [b"7"], "UIDNEXT": [b"4"], "HIGHESTMODSEQ": [b"5"]}
+    (tmp_path / gmail.STATE_FILE).write_text('{"uidvalidity": 7, "last_uid": 3, "modseq": 5}')
+    conn.inbox_uids = [1]
+    conn.id_fetch = [
+        (b"1 (UID 1 BODY[HEADER.FIELDS (MESSAGE-ID)] {20}", b"Message-ID: <m1@x>\r\n\r\n"),
+        b")",
+    ]
+    setattr(conn, failing, "NO")
+    nm = FakeNM(tmp_path, {"m1@x", "m2@x"}, inbox={"m1@x", "m2@x"})
+    gmail.LabelSync(ACCOUNT, nm, "pw").run()  # type: ignore[arg-type]
+    assert _ops(nm) == {}
+    assert "inbox_checked" not in json.loads((tmp_path / gmail.STATE_FILE).read_text())
+
+
+def test_inbox_zero_is_a_valid_answer(conn: FakeConn, tmp_path: Path) -> None:
+    _pulled(tmp_path, 3)
+    conn.responses = {"UIDVALIDITY": [b"7"], "UIDNEXT": [b"4"], "HIGHESTMODSEQ": [b"5"]}
+    (tmp_path / gmail.STATE_FILE).write_text('{"uidvalidity": 7, "last_uid": 3, "modseq": 5}')
+    synthetic = "notmuch-sha1-2fc2f717297369efd7f05398e6c39b8f4a5f17c7"
+    nm = FakeNM(tmp_path, {"m1@x", synthetic}, inbox={"m1@x", synthetic})
+    gmail.LabelSync(ACCOUNT, nm, "pw").run()  # type: ignore[arg-type]
+    # A message without a Message-ID cannot be matched, so it is left alone.
+    assert _ops(nm) == {'id:"m1@x"': ([], ["inbox"])}
+
+
+def test_inbox_search_is_quoted_and_split_into_uid_spans(
+    conn: FakeConn, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Gmail answers BAD to a bare \\Inbox, and one answer for a 180k-message
+    # Inbox outgrows imaplib's 1 MB line limit (both measured 2026-12-07).
+    monkeypatch.setattr(gmail, "INBOX_SEARCH_SPAN", 2)
+    _pulled(tmp_path, 5)
+    conn.responses = {"UIDVALIDITY": [b"7"], "UIDNEXT": [b"9"], "HIGHESTMODSEQ": [b"5"]}
+    (tmp_path / gmail.STATE_FILE).write_text('{"uidvalidity": 7, "last_uid": 5, "modseq": 5}')
+    conn.inbox_uids = [4, 7]
+    conn.id_fetch = [
+        (b"4 (UID 4 BODY[HEADER.FIELDS (MESSAGE-ID)] {20}", b"Message-ID: <m4@x>\r\n\r\n"),
+        b")",
+    ]
+    nm = FakeNM(tmp_path, {"m4@x"})
+    gmail.LabelSync(ACCOUNT, nm, "pw").run()  # type: ignore[arg-type]
+    searches = [c[1:] for c in conn.calls if c[0] == "SEARCH"]
+    assert searches == [
+        ("UID", span, "X-GM-LABELS", '"\\\\Inbox"') for span in ("1:2", "3:4", "5:5")
+    ]
+    assert _ops(nm) == {'id:"m4@x"': (["inbox"], [])}
+
+
+def test_no_inbox_check_without_mbsync_state(conn: FakeConn, tmp_path: Path) -> None:
+    # Without the downloaded-UID bound every local message would look unlisted.
+    conn.responses = {"UIDVALIDITY": [b"7"], "UIDNEXT": [b"9"], "HIGHESTMODSEQ": [b"5"]}
+    nm = FakeNM(tmp_path, {"m1@x"}, inbox={"m1@x"})
+    gmail.LabelSync(ACCOUNT, nm, "pw").run()  # type: ignore[arg-type]
+    assert _ops(nm) == {}
+    assert not [c for c in conn.calls if c[0] == "SEARCH"]
+
+
+MANGLED = "x@Or\ufffdun-PC"  # how Gmail returns the id of a raw 0xFD byte
+STORED = "x@Or\u00fdun-PC"  # how notmuch stores the same id (measured)
+
+
+def test_ids_gmail_mangled_match_what_notmuch_stored(conn: FakeConn, tmp_path: Path) -> None:
+    _pulled(tmp_path, 1)
+    conn.responses = {"UIDVALIDITY": [b"7"], "UIDNEXT": [b"2"], "HIGHESTMODSEQ": [b"5"]}
+    conn.fetch_data = _labels(1, MANGLED, "Work")
+    (tmp_path / gmail.STATE_FILE).write_text('{"uidvalidity": 7, "inbox_checked": 9e99}')
+    nm = FakeNM(tmp_path, {STORED, "plain@x"}, inbox={STORED})
+    gmail.LabelSync(ACCOUNT, nm, "pw").run()  # type: ignore[arg-type]
+    assert _ops(nm) == {f'id:"{STORED}"': (["Work"], ["inbox"])}
+    assert json.loads((tmp_path / gmail.STATE_FILE).read_text())["last_uid"] == 1
+
+
+def test_inbox_check_matches_mangled_ids(conn: FakeConn, tmp_path: Path) -> None:
+    _pulled(tmp_path, 3)
+    conn.responses = {"UIDVALIDITY": [b"7"], "UIDNEXT": [b"4"], "HIGHESTMODSEQ": [b"5"]}
+    (tmp_path / gmail.STATE_FILE).write_text('{"uidvalidity": 7, "last_uid": 3, "modseq": 5}')
+    conn.inbox_uids = [1, 2]
+    conn.id_fetch = [
+        (b"1 (UID 1 BODY[HEADER.FIELDS (MESSAGE-ID)] {20}", f"Message-ID: <{MANGLED}>".encode()),
+        b")",
+        (b"2 (UID 2 BODY[HEADER.FIELDS (MESSAGE-ID)] {20}", b"Message-ID: <kept@x>\r\n\r\n"),
+        b")",
+    ]
+    other = "y@K\u00f6k-PC"  # stored like STORED, but Gmail did not list it
+    nm = FakeNM(tmp_path, {STORED, "kept@x", other}, inbox={"kept@x", other})
+    gmail.LabelSync(ACCOUNT, nm, "pw").run()  # type: ignore[arg-type]
+    assert _ops(nm) == {f'id:"{STORED}"': (["inbox"], []), f'id:"{other}"': ([], ["inbox"])}
+
+
+def test_cursor_waits_a_day_at_most(conn: FakeConn, tmp_path: Path) -> None:
+    _pulled(tmp_path, 3)
+    conn.responses = {"UIDVALIDITY": [b"7"], "UIDNEXT": [b"4"], "HIGHESTMODSEQ": [b"5"]}
+    conn.fetch_data = _labels(1, "m1@x", "Work") + _labels(2, "gone@x", "Work")
+    (tmp_path / gmail.STATE_FILE).write_text('{"uidvalidity": 7, "inbox_checked": 9e99}')
+    nm = FakeNM(tmp_path, {"m1@x"})
+    gmail.LabelSync(ACCOUNT, nm, "pw").run()  # type: ignore[arg-type]
+    state = json.loads((tmp_path / gmail.STATE_FILE).read_text())
+    assert state["last_uid"] == 1 and state["held"]["uid"] == 2
+    state["held"]["since"] -= gmail.INBOX_CHECK_EVERY + 1
+    (tmp_path / gmail.STATE_FILE).write_text(json.dumps(state))
+    gmail.LabelSync(ACCOUNT, nm, "pw").run()  # type: ignore[arg-type]
+    state = json.loads((tmp_path / gmail.STATE_FILE).read_text())
+    assert state["last_uid"] == 3 and "held" not in state
+
+
+# Measured against notmuch 0.39 (2026-12-07): the id it stores for each header.
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        (b"Message-ID: <plain@x>", "plain@x"),
+        (b"Message-ID: bare@x", "bare@x"),
+        (b"Message-ID:\r\n <folded@x>", "folded@x"),
+        (b"Message-ID: < sp ace@x >", "space@x"),
+        (b"Message-ID: (comment) <c@x>", "c@x"),
+        (b"Message-Id: <case@x> trailing", "case@x"),
+        (b"Message-ID: bare with space@x", "bare with space@x"),
+        (b"X-Other: 1", None),
+        (b"Message-ID: <a@x> <b@x>", "a@x"),
+        (b"Message-ID: <unterminated@x", "unterminated@x"),
+    ],
+)
+def test_message_ids_match_what_notmuch_stores(header: bytes, expected: str | None) -> None:
+    assert gmail._message_id(header + b"\r\n\r\n") == expected
 
 
 def test_restore_relabels_when_not_in_trash(conn: FakeConn) -> None:

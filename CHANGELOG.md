@@ -31,7 +31,9 @@ browser and work with any IMAP server.
   reusing a Message-ID), actions touch only the copy in the folder you are
   looking at, and say so when the choice is ambiguous.
 - Gmail labels imported incrementally (CONDSTORE), so label changes made in
-  Gmail appear here, and labels added here are written back.
+  Gmail appear here, and labels added here are written back. The Inbox is
+  read from its label rather than downloaded twice, and checked against
+  Gmail in full once a day.
 - Multi-select with bulk actions, undo, a label picker and Gmail keyboard
   shortcuts (`?` lists them).
 - Search in Gmail syntax with a tokenizing translator; spam and trash are left
