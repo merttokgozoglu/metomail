@@ -28,6 +28,7 @@ import logging
 import os
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -143,10 +144,18 @@ class LabelSync:
     day).
     """
 
-    def __init__(self, account: Account, nm: Notmuch, password: str):
+    def __init__(
+        self,
+        account: Account,
+        nm: Notmuch,
+        password: str,
+        busy: Callable[[], bool] | None = None,
+    ):
         self.account = account
         self.nm = nm
         self.password = password
+        # True while local changes wait to reach Gmail (see run()).
+        self.busy = busy or (lambda: False)
         self.state_path: Path = nm.mail_dir / STATE_FILE
         self.cache_path: Path = nm.mail_dir / INBOX_CACHE
 
@@ -224,6 +233,16 @@ class LabelSync:
         finally:
             with contextlib.suppress(Exception):
                 conn.logout()
+
+        if self.busy():
+            # Changes made here are still queued: what Gmail just said predates
+            # them, and applying it would undo them locally (an archived message
+            # back in the inbox) until the next sync. Keep nothing but the id
+            # cache; the next run reads the same ranges again.
+            if inbox is not None:
+                self._write(self.cache_path, inbox)
+            log.info("Gmail labels for %s: local changes pending, skipped", self.account.id)
+            return {"changed": 0}
 
         # Gmail's ids -> the ids notmuch stores for them. Messages whose labels
         # changed are old and stored; new ones are checked.

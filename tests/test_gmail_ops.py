@@ -392,6 +392,24 @@ def test_inbox_check_spares_the_first_download_mirror(conn: FakeConn, tmp_path: 
     assert _ops(nm) == {'id:"old@x"': ([], ["inbox"])}
 
 
+def test_labels_wait_while_local_changes_are_queued(conn: FakeConn, tmp_path: Path) -> None:
+    # Found on a live account: a label pass between queueing an archive and
+    # applying it read the old state back and put the message in the inbox.
+    _pulled(tmp_path, 1)
+    conn.responses = {"UIDVALIDITY": [b"7"], "UIDNEXT": [b"2"], "HIGHESTMODSEQ": [b"9"]}
+    state = '{"uidvalidity": 7, "last_uid": 0, "modseq": 5, "inbox_checked": 9e99}'
+    (tmp_path / gmail.STATE_FILE).write_text(state)
+    conn.fetch_data = _labels(1, "m1@x", '"\\\\Inbox"')
+    nm = FakeNM(tmp_path, {"m1@x"})
+    queued = [True]
+    gmail.LabelSync(ACCOUNT, nm, "pw", busy=lambda: queued[0]).run()  # type: ignore[arg-type]
+    assert _ops(nm) == {}
+    assert (tmp_path / gmail.STATE_FILE).read_text() == state  # read again next time
+    queued[0] = False
+    gmail.LabelSync(ACCOUNT, nm, "pw", busy=lambda: queued[0]).run()  # type: ignore[arg-type]
+    assert _ops(nm) == {'id:"m1@x"': (["inbox"], [])}
+
+
 # Measured against notmuch 0.39 (2026-12-07): the id it stores for each header.
 @pytest.mark.parametrize(
     ("header", "expected"),

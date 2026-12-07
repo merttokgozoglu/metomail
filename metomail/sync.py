@@ -325,7 +325,13 @@ class AccountWorker:
         from metomail.imap import ImapError
 
         try:
-            LabelSync(self.svc.account, self.svc.nm, self.svc.password()).run()
+            account_id = self.svc.account.id
+            LabelSync(
+                self.svc.account,
+                self.svc.nm,
+                self.svc.password(),
+                busy=lambda: self.svc.store.count_pending_ops(account_id) > 0,
+            ).run()
         except (ImapError, OSError, RuntimeError) as exc:
             log.warning("Gmail label import for %s failed: %s", self.svc.account.id, exc)
 
