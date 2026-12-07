@@ -1,6 +1,7 @@
-import { useState, type FormEvent } from 'react'
-import { ApiError, createAccount, detectAccount, type Account, type Security, type Server,
-         type Suggestion } from './api'
+import { useEffect, useState, type FormEvent } from 'react'
+import { ApiError, createAccount, detectAccount, googleConfig, type Account, type OAuthClientConfig,
+         type Security, type Server, type Suggestion } from './api'
+import { GoogleClientSetup, GoogleSignInButton } from './GoogleSignIn'
 
 interface Props {
   onCreated: (account: Account) => void
@@ -8,9 +9,8 @@ interface Props {
   first?: boolean
 }
 
+// The server's own message already says what an auth failure needs.
 const HINTS: Record<string, string> = {
-  auth: 'Check the password. Gmail, iCloud, Yahoo and Fastmail require an app password ' +
-        'instead of your normal one.',
   network: 'Check the server name and port, and that this machine can reach it.',
   tls: 'The secure connection failed. Check the security setting and port.',
 }
@@ -28,6 +28,16 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
   const [advanced, setAdvanced] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<{ message: string; kind: string } | null>(null)
+  const [google, setGoogle] = useState<OAuthClientConfig | null>(null)
+  // 'google' = sign in with Google, 'password' = an (app) password.
+  const [method, setMethod] = useState<'google' | 'password' | null>(null)
+
+  useEffect(() => { googleConfig().then(setGoogle).catch(() => {}) }, [])
+
+  const isGoogle = suggestion?.provider === 'gmail'
+  // With a client configured, Google sign-in comes first for Gmail; without
+  // one, an app password does (KARAR-30 O3).
+  const chosen = method ?? (isGoogle && google?.configured ? 'google' : 'password')
 
   const detect = async (e: FormEvent) => {
     e.preventDefault()
@@ -39,6 +49,7 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
       setImap(s.imap)
       setSmtp(s.smtp)
       setAdvanced(!s.known)
+      setMethod(null)
       setStep('details')
     } catch (err) {
       setError({ message: err instanceof ApiError ? err.message : 'Something went wrong', kind: '' })
@@ -49,7 +60,7 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
 
   const connect = async (e: FormEvent) => {
     e.preventDefault()
-    if (!imap) return
+    if (!imap || chosen === 'google') return
     setError(null)
     setBusy(true)
     try {
@@ -70,7 +81,7 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
     <div className="onboarding">
       <form className="onboarding-card" onSubmit={step === 'email' ? detect : connect}>
         <div className="onboarding-head">
-          <span className="material-icons-outlined">alternate_email</span>
+          <span aria-hidden="true" className="material-icons-outlined">alternate_email</span>
           <div>
             <h2>{first ? 'Add your first account' : 'Add an account'}</h2>
             <p className="muted">
@@ -84,7 +95,7 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
         {error && (
           <div className="form-error" role="alert">
             <strong>{error.message}</strong>
-            {HINTS[error.kind] && <div>{HINTS[error.kind]}</div>}
+            {chosen === 'password' && HINTS[error.kind] && <div>{HINTS[error.kind]}</div>}
           </div>
         )}
 
@@ -97,7 +108,7 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
         {step === 'details' && suggestion && (
           <>
             <div className={`provider-note ${suggestion.supported ? '' : 'warn'}`}>
-              <span className="material-icons-outlined">
+              <span aria-hidden="true" className="material-icons-outlined">
                 {suggestion.supported ? (suggestion.known ? 'verified' : 'dns') : 'block'}
               </span>
               <div>
@@ -115,18 +126,45 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
                      placeholder="Ada Lovelace" />
             </label>
 
-            <label className="field">
-              <span>Password</span>
-              <input type="password" value={password} onChange={e => setPassword(e.target.value)}
-                     autoComplete="current-password" autoFocus required />
-            </label>
+            {chosen === 'google' && (
+              <div className="google-choice">
+                {google?.configured ? (
+                  <GoogleSignInButton email={email.trim()} name={name.trim()}
+                                      onDone={account => onCreated(account)}
+                                      onError={message => setError({ message, kind: '' })} />
+                ) : (
+                  <GoogleClientSetup config={google} onSaved={setGoogle} />
+                )}
+                <button type="button" className="link-btn" onClick={() => setMethod('password')}>
+                  Use an app password instead
+                </button>
+              </div>
+            )}
 
-            <button type="button" className="link-btn" onClick={() => setAdvanced(a => !a)}>
-              <span className="material-icons-outlined">{advanced ? 'expand_less' : 'expand_more'}</span>
-              Server settings
-            </button>
+            {chosen === 'password' && (
+              <>
+                <label className="field">
+                  <span>Password</span>
+                  <input type="password" value={password} onChange={e => setPassword(e.target.value)}
+                         autoComplete="current-password" autoFocus required />
+                </label>
+                {google?.configured && (isGoogle || !suggestion.known) && (
+                  <button type="button" className="link-btn" onClick={() => setMethod('google')}>
+                    {isGoogle ? 'Sign in with Google instead'
+                              : 'A Google Workspace address? Sign in with Google'}
+                  </button>
+                )}
+              </>
+            )}
 
-            {advanced && imap && (
+            {chosen === 'password' && (
+              <button type="button" className="link-btn" onClick={() => setAdvanced(a => !a)}>
+                <span aria-hidden="true" className="material-icons-outlined">{advanced ? 'expand_less' : 'expand_more'}</span>
+                Server settings
+              </button>
+            )}
+
+            {chosen === 'password' && advanced && imap && (
               <div className="server-settings">
                 <ServerFields title="Incoming (IMAP)" value={imap} onChange={setImap}
                               defaults={{ ssl: 993, starttls: 143, none: 143 }} />
@@ -152,22 +190,24 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
 
         <div className="form-actions">
           {onCancel && <button type="button" className="btn-secondary" onClick={onCancel}>Cancel</button>}
-          <button type="submit" className="btn-primary"
-                  disabled={busy || (step === 'details' && suggestion?.supported === false)}>
-            {busy ? (step === 'email' ? 'Looking up…' : 'Connecting…')
-                  : (step === 'email' ? 'Continue' : 'Connect')}
-          </button>
+          {(step === 'email' || chosen === 'password') && (
+            <button type="submit" className="btn-primary"
+                    disabled={busy || (step === 'details' && suggestion?.supported === false)}>
+              {busy ? (step === 'email' ? 'Looking up…' : 'Connecting…')
+                    : (step === 'email' ? 'Continue' : 'Connect')}
+            </button>
+          )}
         </div>
         <p className="muted small">
-          Passwords are stored on this server only, readable by the metomail process, and are
-          used to talk to your mail provider.
+          Passwords and Google sign-ins are stored on this server only, readable by the metomail
+          process, and are used to talk to your mail provider.
         </p>
       </form>
     </div>
   )
 }
 
-function ServerFields({ title, value, onChange, defaults }: {
+export function ServerFields({ title, value, onChange, defaults }: {
   title: string; value: Server; onChange: (s: Server) => void
   defaults: Record<Security, number>
 }) {

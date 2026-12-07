@@ -22,7 +22,7 @@ import os
 import re
 import subprocess
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -279,15 +279,30 @@ class Notmuch:
 
 
 def flatten(tree: Any) -> list[dict[str, Any]]:
-    """Flatten notmuch show's nested thread structure into message order."""
-    out: list[dict[str, Any]] = []
+    """Flatten notmuch show's nested thread structure into message order.
 
-    def walk(node: Any) -> None:
+    Iterative: a sender who keeps replying can nest a thread deeper than
+    Python's recursion limit (a 600-message chain did, robustness audit).
+    """
+    out: list[dict[str, Any]] = []
+    stack = [tree]
+    while stack:
+        node = stack.pop()
         if isinstance(node, dict) and "id" in node:
             out.append(node)
         elif isinstance(node, list):
-            for item in node:
-                walk(item)
-
-    walk(tree)
+            stack.extend(reversed(node))
     return out
+
+
+def parts_in_order(parts: Any) -> Iterator[dict[str, Any]]:
+    """Every MIME part notmuch show lists, depth first, without recursion."""
+    stack = list(reversed(parts)) if isinstance(parts, list) else []
+    while stack:
+        part = stack.pop()
+        if not isinstance(part, dict):
+            continue
+        yield part
+        content = part.get("content")
+        if str(part.get("content-type", "")).startswith("multipart/") and isinstance(content, list):
+            stack.extend(reversed(content))

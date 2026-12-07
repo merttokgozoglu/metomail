@@ -7,7 +7,7 @@ domain>`, port 993) plus the connection test usually gets you there; please
 
 | Provider | IMAP | SMTP | What to do first |
 |---|---|---|---|
-| **Gmail / Google Workspace** | imap.gmail.com:993 | smtp.gmail.com:465 | Turn on 2-step verification, create an [app password](https://myaccount.google.com/apppasswords). |
+| **Gmail / Google Workspace** | imap.gmail.com:993 | smtp.gmail.com:465 | Turn on 2-step verification and create an [app password](https://myaccount.google.com/apppasswords). Experimental: [sign in with Google](oauth.md) with your own OAuth client. |
 | **Fastmail** | imap.fastmail.com:993 | smtp.fastmail.com:465 | Create an app password with IMAP and SMTP access. |
 | **iCloud Mail** | imap.mail.me.com:993 | smtp.mail.me.com:587 (STARTTLS) | Create an [app-specific password](https://account.apple.com). |
 | **Yahoo / AOL** | imap.mail.yahoo.com:993 | smtp.mail.yahoo.com:465 | Generate an app password in account security. |
@@ -17,7 +17,7 @@ domain>`, port 993) plus the connection test usually gets you there; please
 | **Zoho, Yandex, Mail.ru** | presets included | | App password recommended. |
 | **Proton Mail** | 127.0.0.1:1143 (STARTTLS) via [Proton Mail Bridge](https://proton.me/mail/bridge) | 127.0.0.1:1025 | Run Bridge where metomail can reach it; use the Bridge password. |
 | **Your own server** (Dovecot, Cyrus, Stalwart…) | usually your host:993 | your host:465 or 587 | Nothing special. |
-| **Outlook.com / Microsoft 365** | — | — | Not supported yet: Microsoft requires OAuth2. Planned. |
+| **Outlook.com / Microsoft 365** | — | — | Not supported yet: Microsoft requires OAuth2 sign-in, which metomail has for Google only so far. Planned. |
 
 ## How folders are understood
 

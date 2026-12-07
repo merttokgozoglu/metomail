@@ -65,13 +65,14 @@ async def setup(body: SetupBody, request: Request, response: Response) -> dict[s
     client = client_address(request)
     if ctx.auth.has_password:
         raise HTTPException(status_code=409, detail="Already set up")
-    if ctx.auth.is_locked_out(client):
+    if not ctx.auth.begin_attempt(client):
         raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
     if not ctx.auth.check_setup_token(body.token.strip()):
-        ctx.auth.record_failure(client)
         raise HTTPException(
-            status_code=403, detail="Wrong setup code. It is printed in the server log."
+            status_code=403,
+            detail="Wrong setup code. It is in the server log, or run: metomail setup-code",
         )
+    ctx.auth.succeeded(client)
     await asyncio.to_thread(ctx.auth.set_password, body.password)
     return _start_session(request, response)
 
@@ -80,11 +81,11 @@ async def setup(body: SetupBody, request: Request, response: Response) -> dict[s
 async def login(body: LoginBody, request: Request, response: Response) -> dict[str, object]:
     ctx = ctx_of(request)
     client = client_address(request)
-    if ctx.auth.is_locked_out(client):
+    if not ctx.auth.begin_attempt(client):
         raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
     if not await asyncio.to_thread(ctx.auth.check_password, body.password):
-        ctx.auth.record_failure(client)
         raise HTTPException(status_code=401, detail="Wrong password")
+    ctx.auth.succeeded(client)
     return _start_session(request, response)
 
 
@@ -102,7 +103,11 @@ async def change_password(
     body: PasswordBody, request: Request, response: Response
 ) -> dict[str, object]:
     ctx = ctx_of(request)
+    client = client_address(request)
+    if not ctx.auth.begin_attempt(client):
+        raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
     if not await asyncio.to_thread(ctx.auth.check_password, body.current):
         raise HTTPException(status_code=403, detail="The current password is wrong")
+    ctx.auth.succeeded(client)
     await asyncio.to_thread(ctx.auth.set_password, body.new)
     return _start_session(request, response)

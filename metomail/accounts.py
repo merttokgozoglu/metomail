@@ -6,12 +6,15 @@ and its own generated sync configuration::
 
     <data>/accounts/<id>/imap-password   0600, read by mbsync through PassCmd
     <data>/accounts/<id>/smtp-password   0600, only when it differs from IMAP
+    <data>/accounts/<id>/oauth*.json     0600, instead of passwords for accounts
+                                         that sign in with Google (metomail.oauth)
     <data>/accounts/<id>/mbsyncrc        generated
     <data>/accounts/<id>/notmuch-config  generated
     <data>/mail/<id>/                    Maildir + .notmuch database
 
-Account metadata (servers, folder roles) is kept in the store; passwords are
-kept only in those files, never in the database or in any API response.
+Account metadata (servers, folder roles) is kept in the store; passwords and
+tokens are kept only in those files, never in the database or in any API
+response.
 """
 
 from __future__ import annotations
@@ -26,11 +29,14 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from metomail import oauth
+from metomail.credentials import Bearer, Credential, Password, write_private
 from metomail.settings import Settings
 from metomail.store import Store
 
 Security = Literal["ssl", "starttls", "none"]
 Topology = Literal["folders", "allmail"]
+AuthMethod = Literal["password", "oauth"]
 
 ROLES = ("inbox", "sent", "drafts", "trash", "spam", "archive", "all", "flagged", "important")
 
@@ -77,6 +83,8 @@ class Account:
     sync_enabled: bool = True
     # File a copy of sent mail in Sent. Off for providers that do it themselves.
     save_sent: bool = True
+    # How it signs in: a password, or an OAuth grant (Google only, for now).
+    auth: AuthMethod = "password"
     created: float = field(default_factory=time.time)
 
     @property
@@ -118,6 +126,15 @@ class Account:
             self.smtp.validate("SMTP")
         if self.topology not in ("folders", "allmail"):
             raise AccountError("Unknown folder topology")
+        if self.auth not in ("password", "oauth"):
+            raise AccountError("Unknown sign-in method")
+        if self.auth == "oauth":
+            try:
+                oauth.check_server(self.imap, "imap")
+                if self.smtp:
+                    oauth.check_server(self.smtp, "smtp")
+            except oauth.OAuthError as exc:
+                raise AccountError(str(exc)) from exc
         for role, folder in self.roles.items():
             if role not in ROLES or not folder or any(c in folder for c in '\r\n"\\\0'):
                 raise AccountError(f"Invalid folder for role {role!r}")
@@ -127,17 +144,6 @@ def slugify(email: str) -> str:
     local, _, domain = email.lower().partition("@")
     base = re.sub(r"[^a-z0-9]+", "-", f"{local}-{domain.split('.')[0]}").strip("-")
     return (base or "account")[:32].strip("-") or "account"
-
-
-def _write_secret(path: Path, value: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(value)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
 
 
 class Accounts:
@@ -191,18 +197,45 @@ class Accounts:
         return candidate
 
     def save(
-        self, account: Account, imap_password: str | None = None, smtp_password: str | None = None
+        self,
+        account: Account,
+        imap_password: str | None = None,
+        smtp_password: str | None = None,
+        grant: oauth.Grant | None = None,
+        token: oauth.Token | None = None,
     ) -> Account:
+        """Store the account, and the credential it signs in with.
+
+        A password switches the account to password sign-in and a grant to
+        OAuth; the credential it no longer uses is deleted.
+        """
         account.validate()
+        if grant is not None and imap_password is not None:
+            raise AccountError("An account signs in with a password or with OAuth, not both")
+        if grant is not None:
+            account.auth = "oauth"
+        elif imap_password is not None:
+            account.auth = "password"
         with self._lock:
             exists = self.get(account.id) is not None
-            if not exists and imap_password is None:
-                raise AccountError("A password is required for a new account")
-            if imap_password is not None:
-                _write_secret(self.password_file(account.id, "imap"), imap_password)
-            if smtp_password is not None:
+            directory = self.dir(account.id)
+            if account.auth == "oauth":
+                if grant is None and not oauth.has_grant(directory):
+                    raise AccountError("Sign in with Google to use this account")
                 if smtp_password:
-                    _write_secret(self.password_file(account.id, "smtp"), smtp_password)
+                    raise AccountError("This account signs in with Google, not a password")
+            elif not exists and imap_password is None:
+                raise AccountError("A password is required for a new account")
+            if grant is not None:
+                oauth.save_grant(directory, grant, token)
+                for kind in ("imap", "smtp"):
+                    self.password_file(account.id, kind).unlink(missing_ok=True)
+            if imap_password is not None:
+                write_private(self.password_file(account.id, "imap"), imap_password)
+                oauth.delete_grant(directory)
+            if smtp_password is not None and account.auth == "password":
+                if smtp_password:
+                    write_private(self.password_file(account.id, "smtp"), smtp_password)
                 else:
                     self.password_file(account.id, "smtp").unlink(missing_ok=True)
             data = json.dumps(account.to_dict())
@@ -223,6 +256,13 @@ class Accounts:
             path = self.password_file(account_id, "imap")
         return path.read_text()
 
+    def credential(self, account: Account, kind: Literal["imap", "smtp"] = "imap") -> Credential:
+        """What to sign in with. For OAuth, an access token refreshed if it is about
+        to expire; raises ``oauth.OAuthError`` when that is impossible."""
+        if account.auth == "oauth":
+            return Bearer(oauth.access_token(self.dir(account.id)))
+        return Password(self.password(account.id, kind))
+
     def forget(self, account_id: str) -> None:
         """Remove the account's records, leaving its files for delete()."""
         with self._lock:
@@ -239,7 +279,8 @@ class Accounts:
             ):
                 if wanted and path.exists():
                     # Rename first: whatever still holds a path into the old
-                    # tree sees it vanish at once instead of half-deleted.
+                    # tree sees it vanish at once instead of half-deleted (a
+                    # token refresh in flight never recreates it: oauth.py).
                     doomed = path.with_name(f".deleting-{path.name}-{time.time_ns()}")
                     os.rename(path, doomed)
                     shutil.rmtree(doomed, ignore_errors=True)

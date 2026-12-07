@@ -16,10 +16,12 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+import metomail
 from metomail.accounts import Account, Accounts
 
 _SAFE_PATH = re.compile(r'^[^"\\\n\r]+$')
@@ -83,6 +85,32 @@ def server_folder(account: Account, local: str) -> str:
     return local.replace("/", sep) if sep != "/" else local
 
 
+def far_uid(folder_dir: Path, near_uid: int) -> tuple[int, int] | None:
+    """(server UIDVALIDITY, server UID) of the file mbsync stored as ``near_uid``
+    in the local folder ``folder_dir``, from its sync state; None if unknown.
+
+    The state file lists "<far UID> <near UID> <flags>" per message, after a
+    header that names the far side's UIDVALIDITY.
+    """
+    validity = 0
+    try:
+        with open(folder_dir / ".mbsyncstate", errors="replace") as f:
+            for line in f:
+                fields = line.split()
+                if len(fields) >= 2 and fields[0] == "FarUidValidity" and fields[1].isdigit():
+                    validity = int(fields[1])
+                elif (
+                    len(fields) >= 2
+                    and fields[0].isdigit()
+                    and fields[1].isdigit()
+                    and int(fields[1]) == near_uid
+                ):
+                    return (validity, int(fields[0])) if validity else None
+    except OSError:
+        return None
+    return None
+
+
 def channels(account: Account, first_download: bool = False) -> list[tuple[str, list[str]]]:
     """(channel name, mbsync patterns) in sync order, already quoted."""
     roles = account.roles
@@ -107,10 +135,22 @@ def channels(account: Account, first_download: bool = False) -> list[tuple[str, 
     ]
 
 
+def pass_cmd(account: Account, accounts: Accounts) -> str:
+    """The shell command mbsync runs to get the account's password or token."""
+    if account.auth == "oauth":
+        # A fresh access token, refreshed under the same lock the sync worker
+        # uses. PYTHONPATH makes this work from a source checkout as well.
+        root = os.path.dirname(os.path.dirname(os.path.abspath(metomail.__file__)))
+        command = shlex.join(
+            [sys.executable, "-m", "metomail", "oauth-token", str(accounts.dir(account.id))]
+        )
+        return f"PYTHONPATH={shlex.quote(root)} {command}"
+    return "cat " + shlex.quote(str(accounts.password_file(account.id, "imap")))
+
+
 def render(account: Account, accounts: Accounts, pipeline_depth: int = 10) -> str:
     imap = account.imap
     mail_dir = accounts.mail_dir(account.id)
-    password_file = accounts.password_file(account.id, "imap")
     tls = {"ssl": "IMAPS", "starttls": "STARTTLS", "none": "None"}[imap.security]
     name = account.id
     lines = [
@@ -119,12 +159,19 @@ def render(account: Account, accounts: Accounts, pipeline_depth: int = 10) -> st
         f"Host {imap.host}",
         f"Port {imap.port}",
         f"User {_quote(imap.username)}",
-        f"PassCmd {_quote('cat ' + shlex.quote(str(password_file)))}",
+        f"PassCmd {_quote(pass_cmd(account, accounts))}",
         f"{tls_keyword()} {tls}",
     ]
-    if imap.security == "none":
-        # mbsync refuses to send a password over an unencrypted link unless
-        # told which mechanism to use. Only sensible on a local test server.
+    if account.auth == "oauth":
+        # Needs Cyrus SASL's XOAUTH2 plugin (Debian/Ubuntu:
+        # libsasl2-modules-kdexoauth2); mbsync says so if it is missing.
+        lines.append("AuthMechs XOAUTH2")
+    else:
+        # Always name the mechanism. Unnamed, isync picks the best one the
+        # server offers that SASL supports: with the XOAUTH2 plugin installed
+        # that is XOAUTH2 on Gmail, and the app password went out as a token
+        # and was refused (live, 2026-12-07). Over an unencrypted link mbsync
+        # also refuses to send a password without it (local test servers).
         lines.append("AuthMechs LOGIN")
     lines += [
         f"PipelineDepth {max(1, int(pipeline_depth))}",
@@ -176,22 +223,65 @@ def write_config(account: Account, accounts: Accounts, pipeline_depth: int = 10)
 
 @dataclass
 class Event:
-    kind: str  # channel | folder | far_count | pulled | rate_limit | auth_error | line
+    # channel | folder | far_count | pulled | rate_limit | auth_error | credential_error
+    # | sasl_missing | connect_error | error | line
+    kind: str
     value: str = ""
     count: int = 0
 
 
 _RATE_LIMIT = re.compile(r"OVERQUOTA|throttl|Too many|exceeded|bandwidth limit", re.IGNORECASE)
+# isync with the XOAUTH2 plugin reports a refused token as "IMAP wants more
+# steps despite successful SASL authentication" and then aborts (measured with
+# isync 1.5.1 against Dovecot, 2026-12-07). A PassCmd that cannot produce a
+# credential makes it skip the account: `metomail oauth-token` exits 2 when
+# the grant is gone, 1 for anything else (Google unreachable, a missing file).
 _AUTH = re.compile(
-    r"LOGIN failed|AUTHENTICATIONFAILED|authentication failed|Invalid credentials", re.IGNORECASE
+    r"LOGIN failed|AUTHENTICATIONFAILED|authentication failed|Invalid credentials"
+    r"|wants more steps despite successful SASL|PassCmd exited with status 2\b",
+    re.IGNORECASE,
 )
+_CREDENTIAL = re.compile(r"PassCmd exited")
+_SASL_MISSING = re.compile(r"SASL mechanism\(s\) not available")
+
+
+_CONNECT = re.compile(
+    r"^(?:Error: Cannot resolve server|Cannot connect to|No working address found|Socket error)"
+)
+# mbsync's own reports. Everything else it prints carries names (folders, the
+# account, paths) that users and servers choose: "Opening far side box Budget
+# exceeded..." is not a rate limit (robustness audit, 2026-12-07).
+_REPORT = re.compile(
+    r"^(?:IMAP error|Error|Socket error|\*\*\* IMAP ALERT \*\*\*|Cannot connect to"
+    r"|No working address found|Skipping account|(?:\* )?(?:NO|BAD|BYE)\b)"
+)
+# The failing command is quoted in the report and may name a folder; only the
+# server's answer after the last "returned an error:" is classified.
+_COMMAND_ERROR = re.compile(r"^IMAP command .* returned an error:\s*(.*)$")
+
+
+def _report(line: str) -> str | None:
+    """The part of an mbsync error report to classify; None for any other line."""
+    m = _COMMAND_ERROR.match(line)
+    if m:
+        return m.group(1)
+    return line if _REPORT.match(line) else None
 
 
 def parse_line(line: str) -> Event:
-    if _AUTH.search(line):
-        return Event("auth_error", line)
-    if _RATE_LIMIT.search(line):
-        return Event("rate_limit", line)
+    report = _report(line)
+    if report is not None:
+        if _AUTH.search(report):
+            return Event("auth_error", line)
+        if _CREDENTIAL.search(report):
+            return Event("credential_error", line)
+        if _SASL_MISSING.search(report):
+            return Event("sasl_missing", line)
+        if _RATE_LIMIT.search(report):
+            return Event("rate_limit", line)
+        if _CONNECT.match(line):
+            return Event("connect_error", line)
+        return Event("error", line)
     m = re.match(r"^Channel\s+(\S+)", line)
     if m:
         return Event("channel", m.group(1))

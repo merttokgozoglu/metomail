@@ -6,6 +6,11 @@
 #
 # Dovecot here accepts any user name with the password "devpassword" and
 # speaks plaintext IMAP on loopback: a throwaway, not a template.
+#
+# The project name is fixed so the commands in docs/development.md (and the
+# test network metomail-dev_default) work from any checkout directory.
+name: metomail-dev
+
 services:
   dovecot:
     build: ./dev/dovecot

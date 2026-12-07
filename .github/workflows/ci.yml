@@ -14,16 +14,21 @@ concurrency:
 
 jobs:
   python:
-    name: Python (lint, types, tests)
+    name: Python ${{ matrix.python }} (lint, types, tests)
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest version pyproject.toml allows, and the image's.
+        python: ["3.11", "3.15"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
           cache: pip
       - name: Install notmuch and mbsync
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends notmuch isync
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends notmuch isync libsasl2-modules-kdexoauth2
       - name: Install metomail
         run: pip install -r requirements.lock --require-hashes && pip install --no-deps -e . && pip install pytest pytest-cov httpx ruff mypy
       - name: Lint
@@ -79,6 +84,25 @@ jobs:
           for i in $(seq 1 30); do curl -fsS http://127.0.0.1:9700/api/health && break; sleep 1; done
           curl -fsS http://127.0.0.1:9700/ | grep -q '<div id="root">'
           docker logs mm 2>&1 | grep -q 'setup code'
+      # The installers, for real, against this image. The smoke-test container
+      # holds port 9700, so they also have to find a free port.
+      - name: Installer (install.sh)
+        run: |
+          shellcheck --shell=sh install/install.sh
+          sh install/install.sh --image metomail:ci --name mm-sh --volume mm-sh-data --no-browser | tee sh.log
+          grep -q 'Setup code:' sh.log && grep -q '127.0.0.1:9701' sh.log
+          sh install/install.sh --image metomail:ci --name mm-sh --volume mm-sh-data --no-browser | grep -q 'already up to date'
+          sh install/install.sh --uninstall --purge --yes --name mm-sh --volume mm-sh-data
+          ! docker volume inspect mm-sh-data >/dev/null 2>&1
+      - name: Installer (install.ps1)
+        shell: pwsh
+        run: |
+          $out = ./install/install.ps1 -Image metomail:ci -Name mm-ps -Volume mm-ps-data -NoBrowser 6>&1 | Out-String
+          $out
+          if ($out -notmatch 'Setup code:') { throw 'no setup code' }
+          $again = ./install/install.ps1 -Image metomail:ci -Name mm-ps -Volume mm-ps-data -NoBrowser 6>&1 | Out-String
+          if ($again -notmatch 'already up to date') { throw 'not idempotent' }
+          ./install/install.ps1 -Uninstall -Purge -Yes -Name mm-ps -Volume mm-ps-data
       # The release builds arm64 too, under emulation; build it here so a
       # break shows up before a tag does.
       - uses: docker/setup-qemu-action@v4
@@ -89,3 +113,23 @@ jobs:
           platforms: linux/arm64
           tags: metomail:ci-arm64
           cache-from: type=gha
+
+  installer-windows:
+    name: Installer (Windows PowerShell 5.1)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Parse and help
+        shell: powershell
+        run: |
+          $errs = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile("$PWD\install\install.ps1", [ref]$null, [ref]$errs)
+          if ($errs.Count) { $errs; exit 1 }
+          .\install\install.ps1 -Help
+      - name: Lint
+        shell: pwsh
+        run: |
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $r = Invoke-ScriptAnalyzer -Path install/install.ps1 -Severity Warning,Error -ExcludeRule PSAvoidUsingWriteHost
+          $r
+          if ($r) { exit 1 }

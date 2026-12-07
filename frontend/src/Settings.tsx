@@ -1,9 +1,12 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import * as api from './api'
-import type { Account, ImagePolicy, Preferences, ServerConfig } from './api'
+import type { Account, ImagePolicy, OAuthClientConfig, Preferences, ServerConfig } from './api'
+import { ServerFields } from './AccountForm'
+import { GoogleClientSetup, GoogleSignInButton } from './GoogleSignIn'
 import { LANGUAGE_CODES, languageName } from './util'
 
-type Tab = 'general' | 'accounts' | 'images' | 'security'
+export type SettingsTab = 'general' | 'accounts' | 'images' | 'security'
+type Tab = SettingsTab
 
 interface Props {
   accounts: Account[]
@@ -15,10 +18,11 @@ interface Props {
   onAddAccount: () => void
   onSignOut: () => void
   onClose: () => void
+  initialTab?: SettingsTab
 }
 
 export function Settings(props: Props) {
-  const [tab, setTab] = useState<Tab>('general')
+  const [tab, setTab] = useState<Tab>(props.initialTab ?? 'general')
   useEffect(() => {
     const h = (e: KeyboardEvent) => { if (e.key === 'Escape') props.onClose() }
     window.addEventListener('keydown', h)
@@ -35,14 +39,14 @@ export function Settings(props: Props) {
         <div className="settings-header">
           <h2>Settings</h2>
           <button className="btn-icon" onClick={props.onClose} aria-label="Close">
-            <span className="material-icons-outlined">close</span>
+            <span aria-hidden="true" className="material-icons-outlined">close</span>
           </button>
         </div>
         <div className="settings-tabs" role="tablist">
           {tabs.map(([key, icon, label]) => (
             <button key={key} role="tab" aria-selected={tab === key}
                     className={`settings-tab ${tab === key ? 'active' : ''}`} onClick={() => setTab(key)}>
-              <span className="material-icons-outlined" style={{ fontSize: 18 }}>{icon}</span>{label}
+              <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 18 }}>{icon}</span>{label}
             </button>
           ))}
         </div>
@@ -59,7 +63,7 @@ export function Settings(props: Props) {
 
 function Toggle({ on, onChange, label }: { on: boolean; onChange: (v: boolean) => void; label: string }) {
   return (
-    <button className={`settings-toggle ${on ? 'on' : ''}`} role="switch" aria-checked={on}
+    <button type="button" className={`settings-toggle ${on ? 'on' : ''}`} role="switch" aria-checked={on}
             aria-label={label} onClick={() => onChange(!on)}>
       <div className="settings-toggle-thumb" />
     </button>
@@ -117,7 +121,7 @@ function General({ prefs, onPrefs, config }: Props) {
                 {languageName(r.from)} → {languageName(r.to)}
                 <button className="settings-remove-btn" aria-label="Remove"
                         onClick={() => save({ auto_translate: prefs.auto_translate.filter((_, j) => j !== i) })}>
-                  <span className="material-icons-outlined" style={{ fontSize: 14 }}>close</span>
+                  <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 14 }}>close</span>
                 </button>
               </span>
             ))}
@@ -137,29 +141,39 @@ function General({ prefs, onPrefs, config }: Props) {
 
 function Accounts({ accounts, onAccountsChanged, onAddAccount }: Props) {
   const [editing, setEditing] = useState<string | null>(accounts.length === 1 ? accounts[0].id : null)
+  const [google, setGoogle] = useState<OAuthClientConfig | null>(null)
+  useEffect(() => { api.googleConfig().then(setGoogle).catch(() => {}) }, [])
   return (
     <div className="settings-section">
       {accounts.map(a => (
         <div key={a.id} className="account-card">
           <button className="account-card-head" onClick={() => setEditing(e => e === a.id ? null : a.id)}>
-            <span className="material-icons-outlined">{a.topology === 'allmail' ? 'mark_email_read' : 'mail'}</span>
+            <span aria-hidden="true" className="material-icons-outlined">{a.topology === 'allmail' ? 'mark_email_read' : 'mail'}</span>
             <span className="grow">
               <strong>{a.email}</strong>
               <span className="muted small"> · {a.imap.host}{a.status?.state === 'error' ? ' · sync failing' : ''}</span>
             </span>
-            <span className="material-icons-outlined">{editing === a.id ? 'expand_less' : 'expand_more'}</span>
+            <span aria-hidden="true" className="material-icons-outlined">{editing === a.id ? 'expand_less' : 'expand_more'}</span>
           </button>
-          {editing === a.id && <AccountEditor account={a} onChanged={onAccountsChanged} />}
+          {editing === a.id && <AccountEditor account={a} google={google} onChanged={onAccountsChanged} />}
         </div>
       ))}
       <button className="settings-add-btn" onClick={onAddAccount}>
-        <span className="material-icons-outlined" style={{ fontSize: 18 }}>add</span> Add account
+        <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 18 }}>add</span> Add account
       </button>
+      <details className="settings-subsection" open={!!google?.configured}>
+        <summary className="settings-subtitle">
+          Google sign-in <span className="muted small">(experimental, instead of app passwords)</span>
+        </summary>
+        <GoogleClientSetup config={google} onSaved={setGoogle} />
+      </details>
     </div>
   )
 }
 
-function AccountEditor({ account, onChanged }: { account: Account; onChanged: () => Promise<unknown> }) {
+function AccountEditor({ account, google, onChanged }: {
+  account: Account; google: OAuthClientConfig | null; onChanged: () => Promise<unknown>
+}) {
   const [name, setName] = useState(account.name)
   const [signature, setSignature] = useState(account.signature)
   const [password, setPassword] = useState('')
@@ -202,16 +216,52 @@ function AccountEditor({ account, onChanged }: { account: Account; onChanged: ()
       </div>
 
       <div className="settings-subsection">
-        <label className="field"><span>New password (app password)</span>
+        {account.auth === 'oauth' ? (
+          <>
+            <p className="small">
+              <span aria-hidden="true" className="material-icons-outlined inline-icon">verified_user</span>
+              Signs in with Google as <strong>{account.imap.username}</strong>. If access was revoked or
+              has expired, sign in again; mail and folders stay as they are.
+            </p>
+            <div className="form-actions">
+              <GoogleSignInButton accountId={account.id} label="Sign in with Google again" primary={false}
+                                  onDone={async () => { await onChanged(); setMessage({ ok: true, text: 'Signed in with Google' }) }}
+                                  onError={text => setMessage({ ok: false, text })} />
+            </div>
+          </>
+        ) : account.provider === 'gmail' && (
+          <>
+            <p className="muted small">
+              Instead of an app password, this account can sign in with Google.
+              {!google?.configured && ' Set up Google sign-in below first.'}
+            </p>
+            {google?.configured && (
+              <div className="form-actions">
+                <GoogleSignInButton accountId={account.id} label="Switch to Google sign-in" primary={false}
+                                    onDone={async () => { await onChanged(); setMessage({ ok: true, text: 'Now signs in with Google' }) }}
+                                    onError={text => setMessage({ ok: false, text })} />
+              </div>
+            )}
+          </>
+        )}
+        <label className="field">
+          <span>{account.auth === 'oauth' ? 'Use an app password instead' : 'New password (app password)'}</span>
           <input type="password" value={password} autoComplete="new-password"
                  onChange={e => setPassword(e.target.value)} /></label>
         <div className="form-actions">
           <button className="btn-secondary" type="button" disabled={busy || !password}
-                  onClick={() => save({ password }, 'Password updated and verified').then(() => setPassword(''))}>
-            Update password
+                  onClick={() => save({ password }, account.auth === 'oauth'
+                    ? 'Now signs in with the app password' : 'Password updated and verified')
+                    .then(() => setPassword(''))}>
+            {account.auth === 'oauth' ? 'Switch to app password' : 'Update password'}
           </button>
         </div>
       </div>
+
+      {account.auth === 'password' && (
+        <ServerEditor account={account} busy={busy}
+                      onSave={update => save(update, 'Server settings checked and saved')} />
+      )}
 
       <div className="settings-subsection">
         <div className="muted small">
@@ -229,6 +279,64 @@ function AccountEditor({ account, onChanged }: { account: Account; onChanged: ()
         </div>
       </div>
     </form>
+  )
+}
+
+/** The account's servers, editable after it was added (the product audit
+ *  found no way to fix a port or add sending later). The server checks the
+ *  IMAP and SMTP logins before saving. */
+function ServerEditor({ account, busy, onSave }: {
+  account: Account; busy: boolean; onSave: (update: api.AccountUpdate) => Promise<unknown>
+}) {
+  const [imap, setImap] = useState<api.Server>(account.imap)
+  const [sending, setSending] = useState(!!account.smtp)
+  const [smtp, setSmtp] = useState<api.Server>(account.smtp ?? {
+    host: `smtp.${account.email.split('@')[1] ?? ''}`, port: 465, security: 'ssl', username: account.imap.username,
+  })
+  const [smtpPassword, setSmtpPassword] = useState('')
+  const same = (a: api.Server, b: api.Server | null) =>
+    !!b && a.host === b.host && a.port === b.port && a.security === b.security && a.username === b.username
+
+  const submit = () => {
+    const update: api.AccountUpdate = {}
+    if (!same(imap, account.imap)) update.imap = imap
+    if (!sending && account.smtp) update.smtp_off = true
+    if (sending && (!same(smtp, account.smtp) || smtpPassword)) {
+      update.smtp = smtp
+      if (smtpPassword) update.smtp_password = smtpPassword
+    }
+    if (Object.keys(update).length) onSave(update).then(() => setSmtpPassword(''))
+  }
+
+  return (
+    <details className="settings-subsection server-editor">
+      <summary className="settings-subtitle">Server settings</summary>
+      <p className="muted small">
+        Changing the server keeps this account's mail. To read another mailbox, add it as a new account.
+      </p>
+      <ServerFields title="Incoming (IMAP)" value={imap} onChange={setImap}
+                    defaults={{ ssl: 993, starttls: 143, none: 143 }} />
+      <label className="check">
+        <input type="checkbox" checked={sending} onChange={e => setSending(e.target.checked)} />
+        Send mail from this account (SMTP)
+      </label>
+      {sending && (
+        <>
+          <ServerFields title="Outgoing (SMTP)" value={smtp} onChange={setSmtp}
+                        defaults={{ ssl: 465, starttls: 587, none: 25 }} />
+          <label className="field">
+            <span>SMTP password <em>(only if different from the account's)</em></span>
+            <input type="password" value={smtpPassword} autoComplete="off"
+                   onChange={e => setSmtpPassword(e.target.value)} />
+          </label>
+        </>
+      )}
+      <div className="form-actions">
+        <button className="btn-secondary" type="button" disabled={busy} onClick={submit}>
+          {busy ? 'Checking…' : 'Check and save'}
+        </button>
+      </div>
+    </details>
   )
 }
 
@@ -271,14 +379,14 @@ function Images({ onChanged }: { onChanged: () => void }) {
           <span key={d} className="settings-domain-tag">{d}
             <button className="settings-remove-btn" aria-label={`Remove ${d}`}
                     onClick={() => change({ remove_domains: [d] })}>
-              <span className="material-icons-outlined" style={{ fontSize: 14 }}>close</span></button>
+              <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 14 }}>close</span></button>
           </span>
         ))}
         {policy.senders.map(s => (
           <span key={s} className="settings-domain-tag">{s}
             <button className="settings-remove-btn" aria-label={`Remove ${s}`}
                     onClick={() => change({ remove_senders: [s] })}>
-              <span className="material-icons-outlined" style={{ fontSize: 14 }}>close</span></button>
+              <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 14 }}>close</span></button>
           </span>
         ))}
       </div>

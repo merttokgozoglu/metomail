@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,11 +13,13 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from metomail import __version__
 from metomail.api import accounts as accounts_api
 from metomail.api import auth as auth_api
 from metomail.api import mail as mail_api
+from metomail.api import oauth as oauth_api
 from metomail.api import settings as settings_api
 from metomail.auth import SESSION_COOKIE
 from metomail.context import AppContext
@@ -34,6 +37,73 @@ CSP = (
     "frame-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; "
     "frame-ancestors 'self'"
 )
+
+
+class _TooLarge(BaseException):
+    # BaseException: FastAPI turns any Exception raised while it reads a body
+    # into "400 error parsing the body", and this must reach BodyLimit.
+    pass
+
+
+class BodyLimit:
+    """Refuse request bodies over a size, counted as they arrive (413).
+
+    Nothing limited them: a 64 MB body to the unauthenticated login was read,
+    parsed and hashed (robustness audit). Sending mail may carry 25 MB of
+    attachments; everything else is small JSON.
+    """
+
+    DEFAULT = 2 * 1024 * 1024
+    LIMITS = ((re.compile(r"^/api/accounts/[^/]+/send$"), 32 * 1024 * 1024),)
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        limit = next((n for pattern, n in self.LIMITS if pattern.match(path)), self.DEFAULT)
+        for name, value in scope.get("headers", []):
+            if name == b"content-length" and value.isdigit() and int(value) > limit:
+                await self._refuse(scope, receive, send)
+                return
+        received = 0
+        started = False
+
+        async def counting() -> Message:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    raise _TooLarge
+            return message
+
+        async def tracking(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, counting, tracking)
+        except _TooLarge:
+            if started:
+                raise
+            await self._refuse(scope, receive, send)
+        except BaseExceptionGroup as group:
+            # Middleware that runs the app in a task group (BaseHTTPMiddleware)
+            # hands the signal back wrapped.
+            if started or group.subgroup(_TooLarge) is None:
+                raise
+            await self._refuse(scope, receive, send)
+
+    @staticmethod
+    async def _refuse(scope: Scope, receive: Receive, send: Send) -> None:
+        response = JSONResponse({"detail": "The request is too large"}, status_code=413)
+        await response(scope, receive, send)
 
 
 def _default_frontend() -> Path | None:
@@ -133,6 +203,8 @@ def create_app(settings: Settings | None = None, start_sync: bool = True) -> Fas
             headers.setdefault("Cache-Control", "no-store")
         return response
 
+    app.add_middleware(BodyLimit)
+
     @app.exception_handler(ValueError)
     async def value_error(request: Request, exc: ValueError) -> JSONResponse:
         return JSONResponse({"detail": str(exc) or "Invalid request"}, status_code=400)
@@ -144,6 +216,7 @@ def create_app(settings: Settings | None = None, start_sync: bool = True) -> Fas
     app.include_router(auth_api.router, prefix="/api")
     app.include_router(accounts_api.router, prefix="/api")
     app.include_router(mail_api.router, prefix="/api")
+    app.include_router(oauth_api.router, prefix="/api")
     app.include_router(settings_api.router, prefix="/api")
 
     frontend = settings.frontend_dir or _default_frontend()
@@ -160,5 +233,15 @@ def create_app(settings: Settings | None = None, start_sync: bool = True) -> Fas
             if path and candidate.is_relative_to(root) and candidate.is_file():
                 return FileResponse(candidate)
             return FileResponse(root / "index.html", headers={"Cache-Control": "no-cache"})
+
+    else:
+        # Without this line a non-Docker install answered "/" with
+        # {"detail":"Not Found"} and said nothing (product audit).
+        log.warning(
+            "No web UI found%s; only the API is served. Build it with "
+            "`cd frontend && npm ci && npm run build` and set METOMAIL_FRONTEND_DIR "
+            "to frontend/dist.",
+            f" in {frontend}" if frontend else "",
+        )
 
     return app

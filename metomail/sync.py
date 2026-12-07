@@ -31,6 +31,7 @@ from metomail.actions import run_pending
 from metomail.gmail import begin_first_download, retire_inbox_mirror
 from metomail.maildir import ensure_database, reconcile, write_notmuch_config
 from metomail.notmuch import NotmuchError
+from metomail.oauth import OAuthError
 
 if TYPE_CHECKING:
     from metomail.service import AccountService
@@ -241,27 +242,67 @@ class AccountWorker:
             )
         self.status.pending = self.svc.store.count_pending_ops(self.svc.account.id)
 
+    def _check_credential(self) -> None:
+        """Refresh an OAuth token before mbsync needs it, so a revoked or expired
+        grant is reported as such rather than as mbsync's failure."""
+        if self.svc.account.auth != "oauth":
+            return
+        try:
+            self.svc.credential()
+        except OAuthError as exc:
+            if exc.kind == "auth":
+                raise AuthFailed(str(exc)) from exc
+            raise SyncFailed(str(exc)) from exc
+
+    def _auth_message(self) -> str:
+        if self.svc.account.auth == "oauth":
+            return (
+                "The server refused the sign-in token. Sign in with Google again in "
+                "Settings → Accounts."
+            )
+        return (
+            "The server rejected the password. Update it in Settings → "
+            "Accounts; Gmail, iCloud, Yahoo and Fastmail need an app "
+            "password."
+        )
+
     def _mbsync_passes(self) -> bool:
         """Run mbsync until a pass pulls nothing. True if it got there."""
-        account = self.svc.account
         st = self.status
         deadline = time.time() + self.MAX_RUN_SECONDS
         idle_passes = 0
         while time.time() < deadline and not self._stop.is_set():
+            # Re-read each pass: switching between a password and Google sign-in
+            # replaces the service (and deletes the old credential) mid-sync.
+            account = self.svc.account
+            self._check_credential()
             config = mbsync.write_config(account, self.svc.accounts, self.rate.depth)
             st.phase = "mbsync"
             pulled_before = st.pulled
             limited = False
             auth_error = ""
+            sasl_missing = False
+            credential_error = False
+            connect_error = ""
+            first_error = ""
             remote = 0
             last_index = time.monotonic()
 
             def on_event(ev: mbsync.Event, pulled_before: int = pulled_before) -> None:
-                nonlocal limited, auth_error, remote, last_index
+                nonlocal limited, auth_error, sasl_missing, credential_error, remote, last_index
+                nonlocal connect_error, first_error
                 if ev.kind == "rate_limit":
                     limited = True
                 elif ev.kind == "auth_error":
                     auth_error = ev.value
+                elif ev.kind == "sasl_missing":
+                    sasl_missing = True
+                elif ev.kind == "credential_error":
+                    credential_error = True
+                elif ev.kind == "connect_error":
+                    connect_error = connect_error or ev.value
+                elif ev.kind == "error":
+                    first_error = first_error or ev.value
                 elif ev.kind == "folder":
                     st.folder = ev.value
                 elif ev.kind == "far_count":
@@ -274,12 +315,20 @@ class AccountWorker:
                     self._index_incrementally()
 
             code = mbsync.run(config, account.id, on_event, on_start=self._track)
-            if auth_error:
-                raise AuthFailed(
-                    "The server rejected the password. Update it in Settings → "
-                    "Accounts; Gmail, iCloud, Yahoo and Fastmail need an app "
-                    "password."
+            if sasl_missing:
+                raise SyncFailed(
+                    "mbsync cannot sign in with OAuth: Cyrus SASL's XOAUTH2 plugin is not "
+                    "installed (Debian and Ubuntu: libsasl2-modules-kdexoauth2)."
                 )
+            if auth_error:
+                raise AuthFailed(self._auth_message())
+            if credential_error:
+                raise SyncFailed(
+                    "mbsync could not get this account's password or sign-in token; will try again."
+                )
+            if connect_error and code != 0:
+                # mbsync exits 1 for these too; that is no partial sync.
+                raise SyncFailed(f"Cannot reach {account.imap.host}: {connect_error}")
             if limited:
                 st.rate_limited = True
                 self.rate.limited()
@@ -296,7 +345,9 @@ class AccountWorker:
                 raise SyncFailed(f"mbsync exited with status {code}")
             if code == 1:
                 # Some folder or message failed; the rest synced. Say so, retry later.
-                st.error = "Some messages could not be synced; will retry."
+                st.error = "Some messages could not be synced; will retry." + (
+                    f" ({first_error})" if first_error else ""
+                )
                 st.error_kind = "partial"
             self.rate.success()
             if st.pulled == pulled_before:
@@ -329,10 +380,10 @@ class AccountWorker:
             LabelSync(
                 self.svc.account,
                 self.svc.nm,
-                self.svc.password(),
+                self.svc.credential(),
                 busy=lambda: self.svc.store.count_pending_ops(account_id) > 0,
             ).run()
-        except (ImapError, OSError, RuntimeError) as exc:
+        except (ImapError, OAuthError, OSError, RuntimeError) as exc:
             log.warning("Gmail label import for %s failed: %s", self.svc.account.id, exc)
 
 

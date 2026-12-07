@@ -27,9 +27,12 @@ alone and reported, rather than guessed at.
 
 from __future__ import annotations
 
+import imaplib
 import json
 import logging
 import os
+import re
+import ssl
 import uuid
 from collections.abc import Iterable
 from pathlib import Path
@@ -38,8 +41,9 @@ from typing import TYPE_CHECKING, Any
 from metomail.accounts import Account
 from metomail.imap import ImapError, Outcome, WriteClient
 from metomail.maildir import role_folder
-from metomail.mbsync import server_folder
-from metomail.notmuch import Notmuch, id_query, validate_tag
+from metomail.mbsync import far_uid, server_folder
+from metomail.notmuch import Notmuch, NotmuchError, id_query, validate_tag
+from metomail.oauth import OAuthError
 from metomail.store import Store
 
 if TYPE_CHECKING:
@@ -145,9 +149,19 @@ class Actions:
         spool = self.svc.accounts.dir(self.account.id) / "outbox"
         spool.mkdir(parents=True, exist_ok=True)
         name = f"{uuid.uuid4().hex}.eml"
-        fd = os.open(spool / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(raw)
+        # Whole or not at all: a full disk left a partial file with no queued
+        # change to file it (robustness audit).
+        tmp = spool / f".{name}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, spool / name)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
         dest, record = self._destination(role)
         self.svc.store.enqueue_op(
             self.account.id,
@@ -398,9 +412,17 @@ def run_pending(svc: AccountService) -> tuple[int, int]:
     client: WriteClient | None = None
     try:
         for op in ops:
+            if client is None:
+                try:
+                    credential = svc.credential()
+                except (OAuthError, OSError) as exc:
+                    # No token (revoked grant, Google unreachable) or no password
+                    # file (mid-switch): like a failed login, not the op's fault.
+                    log.warning("%s: cannot sign in, keeping queued changes: %s", account.id, exc)
+                    break
             try:
                 if client is None:
-                    client = WriteClient(account.imap, svc.password(), account.roles.get("all"))
+                    client = WriteClient(account.imap, credential, account.roles.get("all"))
                 _apply(client, svc, op)
                 store.finish_op(op["id"])
                 applied += 1
@@ -411,29 +433,107 @@ def run_pending(svc: AccountService) -> tuple[int, int]:
                     )
                     break
                 failed += 1
-                _fail(store, account, op, str(exc))
+                _fail(store, svc, op, str(exc))
+            except NETWORK_ERRORS as exc:
+                # The connection broke under this change: the change is not at
+                # fault, and the rest of the batch would hit the same wall.
+                log.warning("%s: connection lost, keeping queued changes: %s", account.id, exc)
+                break
+            except imaplib.IMAP4.error as exc:
+                # A refused command imaplib reports itself. Count it against
+                # this change, and start the next on a fresh connection.
+                failed += 1
+                _fail(store, svc, op, str(exc))
+                if client is not None:
+                    client.close()
+                client = None
             except (OSError, ValueError, KeyError) as exc:
                 failed += 1
-                _fail(store, account, op, str(exc))
+                _fail(store, svc, op, str(exc))
     finally:
         if client is not None:
             client.close()
     return applied, failed
 
 
-def _fail(store: Store, account: Account, op: dict[str, Any], error: str) -> None:
+# Failures of the connection rather than of a change. imaplib.IMAP4.abort is a
+# subclass of IMAP4.error, so it is caught before it.
+NETWORK_ERRORS = (TimeoutError, ConnectionError, ssl.SSLError, imaplib.IMAP4.abort)
+
+
+def _fail(store: Store, svc: AccountService, op: dict[str, Any], error: str) -> None:
+    account = svc.account
     if op["attempts"] + 1 >= MAX_ATTEMPTS:
         log.error(
             "Dropping %s for %s after %d attempts: %s", op["op"], account.id, MAX_ATTEMPTS, error
         )
+        if op["op"] == "append":
+            _keep_unfiled(svc, op["payload"].get("file", ""))
         store.finish_op(op["id"])
     else:
         store.fail_op(op["id"], error)
 
 
+def _keep_unfiled(svc: AccountService, name: str) -> None:
+    """A sent message the server would not file: keep it, never delete it."""
+    outbox = svc.accounts.dir(svc.account.id) / "outbox"
+    path = outbox / name
+    if not name or "/" in name or not path.is_file():
+        return
+    failed = outbox / "failed"
+    failed.mkdir(exist_ok=True)
+    os.replace(path, failed / name)
+    log.error("%s: kept the unfiled Sent copy in %s", svc.account.id, failed / name)
+
+
+_NEAR_UID = re.compile(r",U=(\d+)")
+
+
+def uid_locations(svc: AccountService, message_id: str) -> dict[str, tuple[int, int] | None] | None:
+    """Where a message is on the server by UID, when its Message-ID cannot find it
+    there; None when it can (the usual case).
+
+    A message without a Message-ID, with one notmuch normalised (spaces
+    removed), or with raw 8-bit bytes (the IMAP search is ASCII) was archived
+    locally and quietly moved back by the next sync (robustness audit).
+    """
+    from metomail.service import message_id_from_file
+
+    try:
+        files = svc.nm.search_files(id_query(message_id))
+    except (NotmuchError, ValueError):
+        return None  # the usual Message-ID search then decides
+    if not files:
+        return None
+    header = message_id_from_file(files[0])
+    if header is not None and header.strip("<>") == message_id and message_id.isascii():
+        return None
+    mail_dir = svc.nm.mail_dir
+    known: dict[str, tuple[int, int] | None] = {}
+    for name in files:
+        path = Path(name)
+        m = _NEAR_UID.search(path.name)
+        try:
+            local = path.parent.parent.relative_to(mail_dir).as_posix()
+        except ValueError:
+            continue
+        where = far_uid(mail_dir / local, int(m.group(1))) if m else None
+        if where is None:
+            continue
+        folder = server_folder(svc.account, local)
+        # Two copies in one folder: which one is meant cannot be known.
+        known[folder] = None if folder in known else where
+    return known
+
+
 def _apply(client: WriteClient, svc: AccountService, op: dict[str, Any]) -> None:
     kind, p = op["op"], op["payload"]
     account = svc.account
+    for mid in p.get("ids", []):
+        if mid not in client.uids:
+            locations = uid_locations(svc, mid)
+            if locations is not None:
+                client.uids[mid] = locations
     outcomes: list[str] = []
     if kind in ("move", "gmail_move", "append") and p.get("dest"):
         client.ensure(p["dest"])

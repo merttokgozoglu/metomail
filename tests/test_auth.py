@@ -184,3 +184,28 @@ def test_auth_disabled_rejects_other_localhost_ports(tmp_path: Path) -> None:
         assert evil.status_code == 403
         ok = client.post("/api/preferences", json={}, headers={"Origin": "http://localhost:9700"})
         assert ok.status_code == 200
+
+
+def test_the_setup_code_survives_a_restart_and_goes_with_the_password(tmp_path: Path) -> None:
+    store = Store(tmp_path / "db.sqlite")
+    first = Auth(store).setup_token()
+    # A new process (a restart, or `metomail setup-code`) sees the same code.
+    assert Auth(Store(tmp_path / "db.sqlite")).setup_token() == first
+    Auth(store).set_password("long enough password")
+    assert store.get_meta("setup_token") is None
+    assert Auth(store).setup_token() is None
+
+
+def test_setup_code_command(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from metomail.cli import main
+
+    data = tmp_path / "data"
+    monkeypatch.setenv("METOMAIL_DATA_DIR", str(data))
+    assert main(["setup-code"]) == 0
+    code = capsys.readouterr().out.strip()
+    assert code and Auth(Store(data / "metomail.db")).check_setup_token(code)
+    Auth(Store(data / "metomail.db")).set_password("long enough password")
+    assert main(["setup-code"]) == 3
+    assert capsys.readouterr().out == ""

@@ -6,6 +6,77 @@ All notable changes to metomail are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-08
+
+### Added
+
+- One-command installer for Linux, macOS and Windows (`install.sh`,
+  `install.ps1`, attached to every release): finds or installs a container
+  runtime (Docker or Podman), starts metomail on 127.0.0.1 and opens the
+  browser with the setup code filled in; run again to update. See
+  [docs/install.md](docs/install.md).
+- `metomail setup-code` prints the one-time setup code, which now survives
+  restarts until a password is chosen.
+- Recipient suggestions in To, Cc and Bcc: people you write to first, then
+  people who write to you.
+- Server settings can be changed after an account was added, and sending
+  (SMTP) added or turned off; SMTP logins are checked before they are saved.
+  Without SMTP the sidebar says "Set up sending" instead of hiding Compose.
+- Undo puts messages back in the folder they were taken from, and Move can
+  be undone.
+- Links in plain-text mail are clickable.
+- Experimental: sign in with Google (OAuth 2.0, SASL XOAUTH2) for Gmail and Google
+  Workspace accounts, as an alternative to app passwords, for syncing
+  (mbsync), server-side changes (IMAP) and sending (SMTP). You bring your own
+  "Desktop app" OAuth client, entered in Settings or set with
+  `METOMAIL_GOOGLE_CLIENT_ID` / `METOMAIL_GOOGLE_CLIENT_SECRET`; see
+  [docs/oauth.md](docs/oauth.md). Opened on localhost (or through an SSH
+  tunnel), Google returns to metomail by itself; behind a reverse proxy you
+  paste the address Google ends on. PKCE throughout. Not yet run against
+  Google itself; app passwords remain the default.
+- Existing Gmail accounts can switch between an app password and Google
+  sign-in in Settings, keeping their mail and sync state.
+- Access tokens are refreshed shortly before they expire. A revoked or expired
+  sign-in shows as a sign-in error with a "Sign in again" button, like a wrong
+  password does.
+
+### Changed
+
+- The container image runs Python 3.15 (tested on 3.11 and 3.15) and
+  includes Cyrus SASL's XOAUTH2 plugin (`libsasl2-modules-kdexoauth2`);
+  installations outside Docker need it for Google sign-in.
+- List dates are shown in your own time zone and locale (they were in the
+  server's, usually UTC).
+- A failed sign-in shows what the mail server said.
+
+### Fixed
+
+- Archive, trash and delete reached the server only for messages the
+  server's search could find by Message-ID: messages without one, with one
+  containing spaces, or with raw 8-bit bytes were changed locally and moved
+  back by the next sync. They are found by their IMAP UID now.
+- A folder or account named like an error ("Budget exceeded", "Login
+  failed") put the account into a six-hour rate-limit backoff or reported a
+  wrong password; an unreachable server (DNS, refused, TLS) stopped mail
+  without an error.
+- Network failures in the middle of a queued server change used up its
+  retries (five outages dropped archives and trashes); imaplib errors
+  stopped the whole sync; a refused Sent copy was deleted; large uploads
+  timed out on slow connections.
+- Hostile messages could use unbounded memory (one inline image referenced
+  thousands of times), quadratic CPU (crafted HTML in previews) or overflow
+  the stack (very long reply chains, deeply nested MIME).
+- Parallel password guesses bypassed the login lockout; request bodies had
+  no size limit.
+- Keyboard shortcuts acted behind open dialogs, and Enter on a focused
+  button opened a conversation; a half-written reply or forward was lost on
+  Escape; a Settings switch submitted the form; dark-theme previews and
+  light-theme labels had too little contrast; icon names were read out as
+  text by screen readers; list rows and collapsed messages could not be
+  reached by keyboard.
+- The sync stream outlived a sign-out; an interrupted account deletion left
+  its credentials behind; a full disk left a partial Sent spool file.
+
 ## [1.0.0] - 2026-12-07
 
 First public release. metomail was developed privately before this; this
@@ -47,5 +118,6 @@ browser and work with any IMAP server.
 - One container image for amd64 and arm64; configuration by environment
   variables; all state in one data volume.
 
-[Unreleased]: https://github.com/merttokgozoglu/metomail/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/merttokgozoglu/metomail/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/merttokgozoglu/metomail/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/merttokgozoglu/metomail/releases/tag/v1.0.0

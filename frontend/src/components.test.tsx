@@ -69,3 +69,17 @@ describe('LabelPicker', () => {
     expect(onClose).toHaveBeenCalled()
   })
 })
+
+describe('Keyboard reach', () => {
+  it('the cursor row can take focus, and focusing a row moves the cursor', () => {
+    const onCursor = vi.fn()
+    render(<ThreadList threads={[thread('a', []), thread('b', [])]} cursor={0} checked={new Set()}
+                       snippets={{}} hiddenLabels={new Set()} onOpen={() => {}} onCursor={onCursor}
+                       onCheck={() => {}} onStar={() => {}} />)
+    const rows = document.querySelectorAll('.thread-row')
+    expect(rows[0].getAttribute('tabindex')).toBe('0')
+    expect(rows[1].getAttribute('tabindex')).toBe('-1')
+    fireEvent.focus(rows[1])
+    expect(onCursor).toHaveBeenCalledWith(1)
+  })
+})

@@ -12,13 +12,15 @@ interface Props {
   activeQuery: string
   canCompose: boolean
   onCompose: () => void
+  /** Without SMTP: where to set it up. */
+  onSetUpSending?: () => void
   onSwitchAccount: (id: string) => void
   onAddAccount: () => void
   onOpen: (key: string, query: string) => void
   onLabelMenu: (label: SidebarLabel, x: number, y: number) => void
 }
 
-export function Sidebar({ accounts, current, statuses, data, activeQuery, canCompose, onCompose,
+export function Sidebar({ accounts, current, statuses, data, activeQuery, canCompose, onCompose, onSetUpSending,
                           onSwitchAccount, onAddAccount, onOpen, onLabelMenu }: Props) {
   const [moreViews, setMoreViews] = useState(false)
   const [moreLabels, setMoreLabels] = useState(false)
@@ -47,7 +49,7 @@ export function Sidebar({ accounts, current, statuses, data, activeQuery, canCom
             <span className="account-email">{current.email}</span>
           </span>
           <StatusDot status={statuses[current.id]} />
-          <span className="material-icons-outlined">{switcher ? 'expand_less' : 'expand_more'}</span>
+          <span aria-hidden="true" className="material-icons-outlined">{switcher ? 'expand_less' : 'expand_more'}</span>
         </button>
         {switcher && (
           <div className="account-menu" role="menu">
@@ -64,17 +66,24 @@ export function Sidebar({ accounts, current, statuses, data, activeQuery, canCom
             ))}
             <button className="account-menu-item add" role="menuitem"
                     onClick={() => { setSwitcher(false); onAddAccount() }}>
-              <span className="material-icons-outlined">add</span>
+              <span aria-hidden="true" className="material-icons-outlined">add</span>
               Add account
             </button>
           </div>
         )}
       </div>
 
-      {canCompose && (
+      {canCompose ? (
         <button className="compose-btn" onClick={onCompose} title="Compose (c)">
-          <span className="material-icons-outlined">edit</span>
+          <span aria-hidden="true" className="material-icons-outlined">edit</span>
           Compose
+        </button>
+      ) : (
+        // It used to vanish without a word when the account had no SMTP server.
+        <button className="compose-btn compose-off" onClick={onSetUpSending}
+                title="This account has no outgoing (SMTP) server. Set one up in Settings → Accounts.">
+          <span aria-hidden="true" className="material-icons-outlined">edit_off</span>
+          Set up sending
         </button>
       )}
 
@@ -122,13 +131,23 @@ function Item({ icon, label, count, active, dimmed, muted, onClick, onContextMen
       className={`sidebar-item ${active ? 'active' : ''} ${count ? 'has-unread' : ''} ${dimmed ? 'dimmed' : ''} ${muted ? 'sidebar-more' : ''}`}
       onClick={onClick}
       onContextMenu={onContextMenu ? e => { e.preventDefault(); onContextMenu(e.clientX, e.clientY) } : undefined}
+      // The ⋮ menu is a mouse target inside the button; from the keyboard it
+      // opens with the context-menu key or Shift+F10, as elsewhere.
+      onKeyDown={onContextMenu ? e => {
+        if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) {
+          e.preventDefault()
+          const r = e.currentTarget.getBoundingClientRect()
+          onContextMenu(r.right - 24, r.bottom)
+        }
+      } : undefined}
+      aria-haspopup={onContextMenu ? 'menu' : undefined}
       aria-current={active ? 'page' : undefined}
     >
-      <span className="sidebar-icon material-icons-outlined">{icon}</span>
+      <span aria-hidden="true" className="sidebar-icon material-icons-outlined">{icon}</span>
       <span className="sidebar-label">{label}</span>
       {!!count && <span className="count">{count.toLocaleString()}</span>}
       {onContextMenu && (
-        <span className="sidebar-item-menu material-icons-outlined"
+        <span aria-hidden="true" className="sidebar-item-menu material-icons-outlined"
               onClick={e => { e.stopPropagation(); const r = (e.target as HTMLElement).getBoundingClientRect(); onContextMenu(r.left, r.bottom) }}>
           more_vert
         </span>

@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from metomail.accounts import Account
+from metomail.credentials import Credential
 from metomail.imap import _quote_mailbox, connect, decode_mutf7
 from metomail.mbsync import FIRST_DOWNLOAD, first_download, local_folder
 from metomail.notmuch import Notmuch, folder_query, id_query, validate_message_id, validate_tag
@@ -148,7 +149,7 @@ class LabelSync:
         self,
         account: Account,
         nm: Notmuch,
-        password: str,
+        password: str | Credential,
         busy: Callable[[], bool] | None = None,
     ):
         self.account = account
@@ -305,11 +306,13 @@ class LabelSync:
         out: dict[str, tuple[int, set[str], bool]],
     ) -> None:
         items = "(UID X-GM-LABELS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])"
-        args = [uid_set, items]
         if changed_since:
-            args.append(f"(CHANGEDSINCE {changed_since})")
+            # One argument with the modifier: Python 3.15's imaplib takes
+            # exactly two for UID FETCH (a third crashed every label pass),
+            # and older ones join arguments with spaces, so the wire is the same.
+            items += f" (CHANGEDSINCE {changed_since})"
         try:
-            typ, data = conn.uid("FETCH", *args)
+            typ, data = conn.uid("FETCH", uid_set, items)
         except imaplib.IMAP4.error as exc:
             log.warning("Label FETCH %s failed: %s", uid_set, exc)
             return

@@ -140,3 +140,46 @@ export function shortList(list: { name: string; email: string }[]): string {
   if (names.length <= 2) return names.join(', ')
   return `${names[0]}, ${names[1]} +${names.length - 2}`
 }
+
+/** A list date in the reader's own time zone and locale. notmuch's
+ *  date_relative is computed on the server, in the container's zone (UTC),
+ *  so it was hours off for most people. */
+export function formatListDate(timestamp: number, now: Date = new Date(), locale?: string): string {
+  if (!timestamp) return ''
+  const d = new Date(timestamp * 1000)
+  const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime()
+  const days = Math.round((day(now) - day(d)) / 86_400_000)
+  const time = d.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })
+  if (days === 0) return time
+  if (days === 1) return `Yest. ${time}`
+  if (days > 1 && days < 7) return `${d.toLocaleDateString(locale, { weekday: 'short' })} ${time}`
+  if (d.getFullYear() === now.getFullYear()) {
+    return d.toLocaleDateString(locale, { month: 'short', day: 'numeric' })
+  }
+  return d.toLocaleDateString(locale, { year: 'numeric', month: 'short', day: 'numeric' })
+}
+
+const LINK = /\b(?:https?:\/\/|mailto:)[^\s<>"']+/gi
+// A link's last characters are usually the sentence's, not the URL's.
+const TRAILING = /[.,;:!?)\]}'"]+$/
+
+export type LinkPart = string | { href: string; text: string }
+
+/** Plain text split into text and http(s)/mailto links. */
+export function linkify(text: string): LinkPart[] {
+  const out: LinkPart[] = []
+  let last = 0
+  for (const m of text.matchAll(LINK)) {
+    let url = m[0]
+    const trail = TRAILING.exec(url)?.[0] ?? ''
+    // Keep a closing bracket that closes one inside the URL (Wikipedia style).
+    const keep = trail.startsWith(')') && url.slice(0, -trail.length).includes('(') ? 1 : 0
+    url = url.slice(0, url.length - trail.length + keep)
+    const start = m.index ?? 0
+    if (start > last) out.push(text.slice(last, start))
+    out.push({ href: url, text: url })
+    last = start + url.length
+  }
+  if (last < text.length) out.push(text.slice(last))
+  return out
+}

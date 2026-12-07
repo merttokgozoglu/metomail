@@ -1,12 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import copy
 import json
 import logging
-import smtplib
-import ssl
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 
@@ -14,13 +11,17 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from metomail import mbsync, providers
+from metomail import mbsync, providers, smtp
 from metomail.accounts import Account, AccountError, Server
 from metomail.api import ctx_of, service_of
+from metomail.auth import SESSION_COOKIE
+from metomail.credentials import Credential, Password
 from metomail.imap import ImapError, probe
 from metomail.maildir import write_notmuch_config
+from metomail.oauth import OAuthError
 
 router = APIRouter(tags=["accounts"])
+SESSION_CHECK_EVERY = 15  # seconds between session checks of a live stream
 log = logging.getLogger("metomail.api")
 
 
@@ -57,6 +58,7 @@ class UpdateBody(BaseModel):
     save_sent: bool | None = None
     imap: ServerBody | None = None
     smtp: ServerBody | None = None
+    smtp_off: bool | None = None  # stop sending from this account
     password: str | None = Field(default=None, max_length=1024)
     smtp_password: str | None = Field(default=None, max_length=1024)
     roles: dict[str, str] | None = None
@@ -77,45 +79,21 @@ def _public(request: Request, account: Account) -> dict[str, Any]:
     return data
 
 
-def _probe(server: Server, password: str) -> dict[str, Any]:
+def _probe(server: Server, credential: str | Credential) -> dict[str, Any]:
     try:
-        return probe(server, password).to_dict()
+        return probe(server, credential).to_dict()
     except ImapError as exc:
         raise HTTPException(
             status_code=422, detail={"message": str(exc), "kind": exc.kind}
         ) from exc
 
 
-def _check_smtp(server: Server, password: str) -> None:
-    context = ssl.create_default_context()
+def _check_smtp(server: Server, credential: str | Credential) -> None:
     try:
-        conn: smtplib.SMTP
-        if server.security == "ssl":
-            conn = smtplib.SMTP_SSL(server.host, server.port, timeout=20, context=context)
-        else:
-            conn = smtplib.SMTP(server.host, server.port, timeout=20)
-            if server.security == "starttls":
-                conn.starttls(context=context)
-        try:
-            if server.username:
-                conn.login(server.username, password)
-        finally:
-            with contextlib.suppress(smtplib.SMTPException):
-                conn.quit()
-    except smtplib.SMTPAuthenticationError as exc:
+        smtp.check(server, credential)
+    except smtp.SendError as exc:
         raise HTTPException(
-            status_code=422,
-            detail={"message": "The SMTP server rejected the login", "kind": "auth"},
-        ) from exc
-    except ssl.SSLError as exc:
-        raise HTTPException(
-            status_code=422,
-            detail={"message": f"SMTP TLS error: {exc.reason or exc}", "kind": "tls"},
-        ) from exc
-    except (TimeoutError, smtplib.SMTPException, OSError) as exc:
-        raise HTTPException(
-            status_code=422,
-            detail={"message": f"Cannot reach the SMTP server: {exc}", "kind": "network"},
+            status_code=422, detail={"message": str(exc), "kind": exc.kind}
         ) from exc
 
 
@@ -192,12 +170,35 @@ def update_account(account_id: str, body: UpdateBody, request: Request) -> dict[
             setattr(
                 account, name, value.strip() if isinstance(value, str) and name == "name" else value
             )
-    if body.smtp is not None:
+    smtp_password = body.smtp_password
+    if body.smtp_off:
+        account.smtp = None
+        smtp_password = ""  # deletes the SMTP password file
+    elif body.smtp is not None:
         account.smtp = body.smtp.to_server()
+    if body.smtp_password and not body.password and account.auth == "oauth":
+        raise HTTPException(status_code=400, detail="This account signs in with Google")
+    if account.auth == "oauth" and not body.password:
+        # A Google token goes to Google's servers only; check before probing.
+        candidate = copy.deepcopy(account)
+        if body.imap is not None:
+            candidate.imap = body.imap.to_server()
+        try:
+            candidate.validate()
+        except AccountError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     if body.imap is not None or body.password:
         server = body.imap.to_server() if body.imap else account.imap
-        password = body.password or ctx.accounts.password(account_id)
-        found = _probe(server, password)
+        # A new password also switches an account that signed in with Google.
+        try:
+            credential = (
+                Password(body.password) if body.password else ctx.accounts.credential(account)
+            )
+        except OAuthError as exc:
+            raise HTTPException(
+                status_code=422, detail={"message": str(exc), "kind": exc.kind}
+            ) from exc
+        found = _probe(server, credential)
         account.imap = server
         # Keep folders the user assigned unless the server now names its own.
         account.roles = {**account.roles, **found["roles"]}
@@ -213,10 +214,23 @@ def update_account(account_id: str, body: UpdateBody, request: Request) -> dict[
                 detail="Only sent, drafts, trash, spam and archive folders can be assigned",
             )
         account.roles = {**account.roles, **{k: v for k, v in body.roles.items() if v}}
+    if body.smtp is not None and not body.smtp_off:
+        # Check the login before saving, as when the account was added.
+        try:
+            smtp_credential = (
+                Password(body.smtp_password)
+                if body.smtp_password
+                else Password(body.password)
+                if body.password and account.auth == "password"
+                else ctx.accounts.credential(account, "smtp")
+            )
+        except (OAuthError, OSError) as exc:
+            raise HTTPException(
+                status_code=422, detail={"message": str(exc), "kind": "auth"}
+            ) from exc
+        _check_smtp(account.smtp, smtp_credential)  # type: ignore[arg-type]
     try:
-        ctx.accounts.save(
-            account, imap_password=body.password or None, smtp_password=body.smtp_password
-        )
+        ctx.accounts.save(account, imap_password=body.password or None, smtp_password=smtp_password)
     except AccountError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     write_notmuch_config(account, ctx.accounts)
@@ -268,12 +282,26 @@ def sync_status(request: Request) -> dict[str, Any]:
 
 @router.get("/sync/stream")
 async def sync_stream(request: Request) -> StreamingResponse:
-    """Server-sent events with every account's sync status whenever it changes."""
+    """Server-sent events with every account's sync status whenever it changes.
+
+    Ends when its session does (sign-out, a new password): the stream outlived
+    them before (robustness audit).
+    """
+    ctx = ctx_of(request)
+    token = request.cookies.get(SESSION_COOKIE)
 
     async def events() -> AsyncIterator[str]:
         last = ""
         quiet = 0
+        ticks = 0
         while not await request.is_disconnected():
+            ticks += 1
+            if (
+                ctx.auth.enabled
+                and ticks % SESSION_CHECK_EVERY == 0
+                and ctx.auth.get_session(token) is None
+            ):
+                return
             state = json.dumps(sync_status(request), sort_keys=True)
             if state != last:
                 last, quiet = state, 0

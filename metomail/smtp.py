@@ -13,11 +13,15 @@ import os
 import re
 import smtplib
 import ssl
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from email.message import EmailMessage
 from email.utils import formatdate, getaddresses, make_msgid
 
-from metomail.accounts import Account, Accounts
+from metomail.accounts import Account, Accounts, Server
+from metomail.credentials import Bearer, Credential, as_credential, xoauth2
+from metomail.imap import socket_timeout, upload_timeout
+from metomail.oauth import OAuthError
 
 log = logging.getLogger("metomail.smtp")
 
@@ -93,6 +97,73 @@ def build(account: Account, out: Outgoing) -> EmailMessage:
     return msg
 
 
+def authenticate(conn: smtplib.SMTP, username: str, password: str | Credential) -> None:
+    """Log in with a password, or with SASL XOAUTH2 for a ``Bearer`` token."""
+    credential = as_credential(password)
+    if isinstance(credential, Bearer):
+        conn.ehlo_or_helo_if_needed()
+        offered = str(conn.esmtp_features.get("auth", "")).upper().split()
+        if "XOAUTH2" not in offered:
+            # Never hand a token to a server that did not ask for one.
+            raise smtplib.SMTPNotSupportedError("The SMTP server does not offer XOAUTH2 sign-in")
+        initial = xoauth2(username, credential.token).decode()
+        sent = False
+
+        def answer(challenge: bytes | None = None) -> str:
+            nonlocal sent
+            if not sent:
+                sent = True
+                return initial
+            # The server's error report (base64 JSON) wants an empty reply.
+            return ""
+
+        conn.auth("XOAUTH2", answer, initial_response_ok=True)
+    elif username:
+        conn.login(username, credential.value)
+
+
+@contextlib.contextmanager
+def session(
+    server: Server, password: str | Credential, timeout: int = 30
+) -> Iterator[smtplib.SMTP]:
+    """An authenticated SMTP connection; smtplib's exceptions pass through."""
+    context = ssl.create_default_context()
+    conn: smtplib.SMTP
+    if server.security == "ssl":
+        conn = smtplib.SMTP_SSL(server.host, server.port, timeout=timeout, context=context)
+    else:
+        conn = smtplib.SMTP(server.host, server.port, timeout=timeout)
+    try:
+        if server.security == "starttls":
+            conn.starttls(context=context)
+        authenticate(conn, server.username, password)
+        yield conn
+    finally:
+        with contextlib.suppress(smtplib.SMTPException, OSError):
+            conn.quit()
+
+
+def _auth_message(password: str | Credential) -> str:
+    if isinstance(password, Bearer):
+        return "The SMTP server refused the sign-in token. Sign in with Google again."
+    return "The SMTP server rejected the login"
+
+
+def check(server: Server, password: str | Credential) -> None:
+    """Log in and out, raising SendError on failure (used when an account is added)."""
+    try:
+        with session(server, password, timeout=20):
+            pass
+    except smtplib.SMTPAuthenticationError as exc:
+        raise SendError(_auth_message(password), "auth") from exc
+    except smtplib.SMTPNotSupportedError as exc:
+        raise SendError(str(exc), "auth") from exc
+    except ssl.SSLError as exc:
+        raise SendError(f"SMTP TLS error: {exc.reason or exc}", "tls") from exc
+    except (TimeoutError, smtplib.SMTPException, OSError) as exc:
+        raise SendError(f"Cannot reach the SMTP server: {exc}", "network") from exc
+
+
 def send(account: Account, accounts: Accounts, out: Outgoing) -> EmailMessage:
     out.validate()
     if account.smtp is None:
@@ -100,25 +171,19 @@ def send(account: Account, accounts: Accounts, out: Outgoing) -> EmailMessage:
     msg = build(account, out)
     recipients = out.to + out.cc + out.bcc
     server = account.smtp
-    password = accounts.password(account.id, "smtp")
-    context = ssl.create_default_context()
     try:
-        conn: smtplib.SMTP
-        if server.security == "ssl":
-            conn = smtplib.SMTP_SSL(server.host, server.port, timeout=30, context=context)
-        else:
-            conn = smtplib.SMTP(server.host, server.port, timeout=30)
-            if server.security == "starttls":
-                conn.starttls(context=context)
-        try:
-            if server.username:
-                conn.login(server.username, password)
-            conn.send_message(msg, from_addr=account.email, to_addrs=recipients)
-        finally:
-            with contextlib.suppress(smtplib.SMTPException):
-                conn.quit()
+        credential = accounts.credential(account, "smtp")
+    except OAuthError as exc:
+        raise SendError(str(exc), "auth" if exc.kind == "auth" else "network") from exc
+    try:
+        with session(server, credential) as conn:
+            size = len(msg.as_bytes())
+            with socket_timeout(getattr(conn, "sock", None), upload_timeout(size)):
+                conn.send_message(msg, from_addr=account.email, to_addrs=recipients)
     except smtplib.SMTPAuthenticationError as exc:
-        raise SendError("The SMTP server rejected the login", "auth") from exc
+        raise SendError(_auth_message(credential), "auth") from exc
+    except smtplib.SMTPNotSupportedError as exc:
+        raise SendError(str(exc), "auth") from exc
     except smtplib.SMTPRecipientsRefused as exc:
         raise SendError(
             "The server refused the recipients: " + ", ".join(exc.recipients), "input"

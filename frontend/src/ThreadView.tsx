@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import * as api from './api'
 import type { Account, Action, AllowedImages, Attachment, CalendarEvent, Message, Preferences,
               ThreadDetail } from './api'
-import { avatarColor, displayName, formatMessageDate, formatSize, languageName,
+import { avatarColor, displayName, formatMessageDate, formatSize, languageName, linkify,
          shortList } from './util'
 
 interface Props {
@@ -105,7 +105,7 @@ function Btn({ icon, title, onClick, disabled }: {
 }) {
   return (
     <button className="tv-btn" title={title} aria-label={title} onClick={onClick} disabled={disabled}>
-      <span className="material-icons-outlined">{icon}</span>
+      <span aria-hidden="true" className="material-icons-outlined">{icon}</span>
     </button>
   )
 }
@@ -215,7 +215,9 @@ function MessageCard({ account, message, expanded, last, onToggle, allowed, tran
 
   if (!expanded) {
     return (
-      <div className="msg-card msg-collapsed" onClick={onToggle}>
+      <div className="msg-card msg-collapsed" onClick={onToggle} role="button" tabIndex={0}
+           aria-expanded={false} aria-label={`Message from ${displayName(sender)}, ${date.short}`}
+           onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onToggle() } }}>
         <div className="msg-header-collapsed">
           <div className="msg-avatar" style={{ background: avatarColor(sender.email) }}>
             {displayName(sender).charAt(0).toUpperCase()}
@@ -241,7 +243,7 @@ function MessageCard({ account, message, expanded, last, onToggle, allowed, tran
           </div>
           <button className="msg-to-line" onClick={() => setDetails(d => !d)}>
             to {shortList(message.to_list) || 'undisclosed recipients'}
-            <span className="material-icons-outlined msg-details-arrow">arrow_drop_down</span>
+            <span aria-hidden="true" className="material-icons-outlined msg-details-arrow">arrow_drop_down</span>
           </button>
           {details && (
             <div className="msg-details-popup">
@@ -286,7 +288,7 @@ function MessageCard({ account, message, expanded, last, onToggle, allowed, tran
 
       {hasRemote && !remoteAllowed && (
         <div className="img-banner">
-          <span className="material-icons-outlined" style={{ fontSize: 16 }}>hide_image</span>
+          <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 16 }}>hide_image</span>
           <span>Remote images are hidden to protect your privacy.</span>
           <button onClick={() => setShowRemote(true)}>Show images</button>
           <button onClick={async () => {
@@ -301,7 +303,7 @@ function MessageCard({ account, message, expanded, last, onToggle, allowed, tran
 
       {translated && (
         <div className="translate-banner">
-          <span className="material-icons-outlined" style={{ fontSize: 18 }}>translate</span>
+          <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 18 }}>translate</span>
           <span className="translate-title">
             {original ? `Original (${languageName(translated.from)})`
                       : `Translated from ${languageName(translated.from)} to ${languageName(translated.to)}`}
@@ -322,7 +324,7 @@ function MessageCard({ account, message, expanded, last, onToggle, allowed, tran
                   referrerPolicy="no-referrer" style={{ minHeight: 60 }} />
         ) : (
           <div className="msg-body-text">
-            {translated?.text && !original ? translated.text : message.body_text}
+            <Linkified text={translated?.text && !original ? translated.text : message.body_text} />
           </div>
         )}
       </div>
@@ -332,11 +334,11 @@ function MessageCard({ account, message, expanded, last, onToggle, allowed, tran
       {last && (onReply || onForward) && (
         <div className="msg-reply-bar">
           {onReply && <button className="msg-reply-btn" onClick={() => onReply(message)}>
-            <span className="material-icons-outlined">reply</span>Reply</button>}
+            <span aria-hidden="true" className="material-icons-outlined">reply</span>Reply</button>}
           {onReplyAll && <button className="msg-reply-btn" onClick={() => onReplyAll(message)}>
-            <span className="material-icons-outlined">reply_all</span>Reply all</button>}
+            <span aria-hidden="true" className="material-icons-outlined">reply_all</span>Reply all</button>}
           {onForward && <button className="msg-reply-btn" onClick={() => onForward(message)}>
-            <span className="material-icons-outlined">forward</span>Forward</button>}
+            <span aria-hidden="true" className="material-icons-outlined">forward</span>Forward</button>}
         </div>
       )}
     </div>
@@ -353,14 +355,14 @@ function Attachments({ account, messageId }: { account: string; messageId: strin
   return (
     <div className="attachment-list">
       <div className="attachment-label">
-        <span className="material-icons-outlined" style={{ fontSize: 16 }}>attach_file</span>
+        <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 16 }}>attach_file</span>
         {files.length} attachment{files.length > 1 ? 's' : ''}
       </div>
       <div className="attachment-chips">
         {files.map(a => (
           <a key={a.index} className="attachment-chip" href={api.attachmentUrl(account, messageId, a.index)}
              download={a.filename} title={`${a.filename} (${formatSize(a.size)})`}>
-            <span className="material-icons-outlined" style={{ fontSize: 16 }}>
+            <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 16 }}>
               {a.content_type.startsWith('image/') ? 'image'
                 : a.content_type === 'application/pdf' ? 'picture_as_pdf' : 'description'}
             </span>
@@ -407,4 +409,13 @@ function CalendarCard({ event }: { event: CalendarEvent }) {
       </div>
     </div>
   )
+}
+
+/** Plain-text mail with its web and mailto links clickable. Only http(s) and
+ *  mailto become links (a sender's "javascript:" stays text); React escapes
+ *  everything else. */
+export function Linkified({ text }: { text: string }) {
+  return <>{linkify(text).map((part, i) => typeof part === 'string' ? part : (
+    <a key={i} href={part.href} target="_blank" rel="noopener noreferrer nofollow">{part.text}</a>
+  ))}</>
 }

@@ -1,6 +1,10 @@
 # Deployment
 
-## Docker Compose (recommended)
+The [installer](install.md) is the quickest way to a running metomail on
+one machine. This page covers running it yourself with Compose, behind a
+reverse proxy, and keeping it backed up.
+
+## Docker Compose
 
 ```yaml
 services:
@@ -15,11 +19,15 @@ volumes:
   metomail-data:
 ```
 
-On first start the log contains a one-time **setup code**:
+On first start metomail makes a one-time **setup code**; print it with:
 
 ```bash
-docker compose logs metomail | grep -A2 "setup code"
+docker compose up -d --wait
+docker compose exec metomail metomail setup-code
 ```
+
+(It is also in the log. It stays the same across restarts until you have
+chosen a password.)
 
 Only someone with that code can choose the password, so an instance that
 is briefly reachable before you finish setting it up cannot be claimed by a
@@ -107,6 +115,15 @@ pip install .                           # in a checkout of this repository
 METOMAIL_DATA_DIR=~/.local/share/metomail metomail serve
 ```
 
-Build the web UI once with `cd frontend && npm ci && npm run build`; the
-server finds `frontend/dist` next to the package, or set
-`METOMAIL_FRONTEND_DIR`.
+Build the web UI once and tell the server where it is:
+
+```bash
+cd frontend && npm ci && npm run build && cd ..
+METOMAIL_FRONTEND_DIR="$PWD/frontend/dist" metomail serve
+```
+
+(An editable install, `pip install -e .`, finds `frontend/dist` by itself. When
+the server finds no UI it says so in its log and serves only the API.)
+
+On Windows, use the [installer](install.md): metomail needs `notmuch` and
+`mbsync`, which run there only inside its container.

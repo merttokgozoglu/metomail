@@ -5,7 +5,7 @@ import type { Account, Action, AllowedImages, Message, Preferences, ServerConfig
 import { AccountForm } from './AccountForm'
 import { ComposeDialog, type ComposeData } from './ComposeDialog'
 import { LabelPicker } from './LabelPicker'
-import { Settings } from './Settings'
+import { Settings, type SettingsTab } from './Settings'
 import { Sidebar } from './Sidebar'
 import { SyncBanner } from './SyncProgress'
 import { ThreadList } from './ThreadList'
@@ -31,6 +31,25 @@ const UNDO: Partial<Record<Action, [Action, string | null]>> = {
   read: ['unread', null], unread: ['read', null], star: ['unstar', null], unstar: ['star', null],
 }
 const SOURCE_VIEWS = new Set(['inbox', 'archive', 'sent', 'drafts', 'spam', 'trash'])
+const LEAVE_TO: Partial<Record<Action, string>> = { archive: 'archive', trash: 'trash', spam: 'spam' }
+
+/** What undoes ``action`` taken in view ``source``: put the messages back in the
+ *  folder they were taken from. That used to be the Inbox whatever the view, so
+ *  undoing a trash in Archive or Sent filed the mail into the Inbox (product
+ *  audit). Gmail's labels and search results keep the Inbox: where a message
+ *  came from is not known there. */
+export function undoFor(action: Action, source: string | null, folder: string | undefined,
+                        account: { topology: string; roles: Record<string, string> }):
+    { action: Action; folder?: string; source: string | null } | null {
+  const now = action === 'move' ? (folder ? `folder:${folder}` : null) : (LEAVE_TO[action] ?? null)
+  let from: string | null = null
+  if (source?.startsWith('folder:')) from = source.slice('folder:'.length)
+  else if (source && source !== 'inbox' && account.topology === 'folders') from = account.roles[source] ?? null
+  if (from && (LEAVE_TO[action] || action === 'move')) return { action: 'move', folder: from, source: now }
+  if (action === 'move' && source === 'inbox') return { action: 'inbox', source: now }
+  const undo = UNDO[action]
+  return undo ? { action: undo[0], source: undo[1] } : null
+}
 const DONE: Partial<Record<Action, string>> = {
   archive: 'Archived', trash: 'Moved to Trash', spam: 'Marked as spam', inbox: 'Moved to Inbox',
   not_spam: 'Not spam', delete_forever: 'Deleted forever', move: 'Moved',
@@ -44,8 +63,10 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
   const [prefs, setPrefs] = useState<Preferences | null>(null)
   const [allowed, setAllowed] = useState<AllowedImages | null>(null)
   const [adding, setAdding] = useState(false)
-  const [showSettings, setShowSettings] = useState(false)
+  // Which Settings tab is open, if any.
+  const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null)
   const { theme, cycleTheme } = useTheme()
 
   const reloadAccounts = useCallback(async () => {
@@ -73,13 +94,40 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
     localStorage.setItem(ACCOUNT_KEY, id)
   }, [])
 
+  // Back from Google's consent page (the UI is on localhost): finish the sign-in.
+  useEffect(() => {
+    const returned = api.googleReturn(window.location)
+    if (!returned) return
+    window.history.replaceState(null, '', window.location.pathname)
+    setNotice({ ok: true, text: 'Finishing Google sign-in…' })
+    api.completeGoogleSignIn(returned)
+      .then(async ({ account, created }) => {
+        await reloadAccounts()
+        switchAccount(account.id)
+        setAdding(false)
+        setNotice({ ok: true, text: created ? `Added ${account.email}` : `${account.email} signs in with Google` })
+      })
+      .catch(e => setNotice({ ok: false, text: e instanceof Error ? e.message : 'Google sign-in failed' }))
+  }, [reloadAccounts, switchAccount])
+
+  const noticeBanner = notice && (
+    <div className={`app-notice ${notice.ok ? 'form-ok' : 'form-error'}`} role={notice.ok ? 'status' : 'alert'}>
+      <div>{notice.text}</div>
+      <button className="btn-icon" aria-label="Dismiss" onClick={() => setNotice(null)}>
+        <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 18 }}>close</span>
+      </button>
+    </div>
+  )
+
   if (accounts === null) {
     return <div className="login-page">{error ? <div className="login-error">{error}</div>
-      : <span className="material-icons-outlined spin" style={{ fontSize: 32 }}>sync</span>}</div>
+      : <span aria-hidden="true" className="material-icons-outlined spin" style={{ fontSize: 32 }}>sync</span>}</div>
   }
 
   if (!current || adding) {
     return (
+      <>
+      {noticeBanner}
       <AccountForm
         first={!current}
         onCancel={current ? () => setAdding(false) : undefined}
@@ -89,11 +137,13 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
           setAdding(false)
         }}
       />
+      </>
     )
   }
 
   return (
     <>
+      {noticeBanner}
       <Mailbox
         key={current.id}
         account={current}
@@ -106,20 +156,21 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
         onCycleTheme={cycleTheme}
         onSwitchAccount={switchAccount}
         onAddAccount={() => setAdding(true)}
-        onOpenSettings={() => setShowSettings(true)}
+        onOpenSettings={(tab = 'general') => setSettingsTab(tab)}
         onAllowedChanged={() => api.allowedImages().then(setAllowed).catch(() => {})}
       />
-      {showSettings && (
+      {settingsTab && (
         <Settings
+          initialTab={settingsTab}
           accounts={accounts}
           config={config}
           prefs={prefs}
           onPrefs={setPrefs}
           onAccountsChanged={reloadAccounts}
           onAllowedChanged={() => api.allowedImages().then(setAllowed).catch(() => {})}
-          onAddAccount={() => { setShowSettings(false); setAdding(true) }}
+          onAddAccount={() => { setSettingsTab(null); setAdding(true) }}
           onSignOut={async () => { await api.logout(); onSignedOut() }}
-          onClose={() => setShowSettings(false)}
+          onClose={() => setSettingsTab(null)}
         />
       )}
     </>
@@ -137,7 +188,7 @@ interface MailboxProps {
   onCycleTheme: () => void
   onSwitchAccount: (id: string) => void
   onAddAccount: () => void
-  onOpenSettings: () => void
+  onOpenSettings: (tab?: SettingsTab) => void
   onAllowedChanged: () => void
 }
 
@@ -267,8 +318,9 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
       outcome = await api.act(aid, action, sel, folder, source)
     } catch (e) { return fail(e) }
     if (outcome.skipped) {
-      notify({ text: `${outcome.skipped} message${outcome.skipped > 1 ? 's are' : ' is'} in more ` +
-                     'than one folder and was left alone. Open the folder to act on one copy.' })
+      const many = outcome.skipped > 1
+      notify({ text: `${outcome.skipped} message${many ? 's are' : ' is'} in more than one folder ` +
+                     `and ${many ? 'were' : 'was'} left alone. Open the folder to act on one copy.` })
       if (!outcome.messages) return
     }
     const leaves = ['archive', 'trash', 'spam', 'inbox', 'not_spam', 'delete_forever', 'move']
@@ -289,18 +341,14 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
         .catch(() => {})
     }
     refreshSidebar()
-    const undo = UNDO[action]
-    // Taken in a user folder, undo puts the message back in that folder.
-    const backTo = source?.startsWith('folder:') && ['archive', 'trash', 'spam'].includes(action)
-      ? source.slice('folder:'.length) : null
-    const undoIt = backTo && undo
-      ? () => api.act(aid, 'move', sel, backTo, undo[1])
-      : undo ? () => api.act(aid, undo[0], sel, undefined, undo[1]) : null
+    const undoIt = undoFor(action, source, folder, account)
+    const undoAct = undoIt && (() => api.act(aid, undoIt.action, sel, undoIt.folder, undoIt.source))
     if (DONE[action]) {
       notify({ text: `${DONE[action]}: ${outcome.messages} message${outcome.messages === 1 ? '' : 's'}`,
-               undo: undoIt ? async () => { await undoIt(); refresh() } : undefined })
+               undo: undoAct ? async () => { await undoAct(); refresh() } : undefined })
     }
-  }, [aid, view, targets, open, threads, openThread, load, query, page, refreshSidebar, notify, fail, refresh])
+  }, [aid, account, view, targets, open, threads, openThread, load, query, page, refreshSidebar, notify,
+      fail, refresh])
 
   const toggleStar = (items: Thread[] = targets()) => {
     const starred = items.every(t => t.tags.includes('flagged'))
@@ -352,7 +400,10 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
     setSearch('')
     setOpen(null)
     setView(key)
-    setQuery(q)
+    // The view already showing: setQuery would change nothing, so reload it
+    // from the first page (what clicking it again means).
+    if (q === query) { load(q, 0); refreshSidebar() }
+    else setQuery(q)
   }
 
   const submitSearch = (e: FormEvent) => {
@@ -369,11 +420,20 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
     const handler = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) || el.isContentEditable) return
-      if (compose || picker || e.ctrlKey || e.metaKey || e.altKey) return
+      if (compose || picker || labelMenu || e.ctrlKey || e.metaKey || e.altKey) return
       const k = e.key
       const handled = () => e.preventDefault()
-      if (k === '?') { handled(); setHelp(h => !h); return }
-      if (k === 'Escape' && help) { setHelp(false); return }
+      if (help) {
+        // The shortcut list is open: only its own keys, nothing behind it.
+        if (k === '?' || k === 'Escape') { handled(); setHelp(false) }
+        return
+      }
+      // Another dialog (Settings) is open over the mailbox: its keys are its own.
+      if (document.querySelector('[role="dialog"]')) return
+      // Enter and Space on a focused button or link belong to that control.
+      if ((k === 'Enter' || k === ' ') &&
+          el.closest('button, a, summary, [role="button"], [role="tab"], [role="link"]')) return
+      if (k === '?') { handled(); setHelp(true); return }
       if (k === '/') { handled(); searchRef.current?.focus(); return }
       if (k === 'c' && canSend) { handled(); setCompose({ mode: 'compose' }); return }
       if (k === 'e') { handled(); perform('archive'); return }
@@ -430,14 +490,14 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
       <header className="header">
         <button className="btn-icon menu-btn" onClick={() => setDrawer(d => !d)}
                 aria-label="Mailboxes" aria-expanded={drawer}>
-          <span className="material-icons-outlined">menu</span>
+          <span aria-hidden="true" className="material-icons-outlined">menu</span>
         </button>
         <div className="logo">
-          <span className="logo-icon material-icons-outlined">mail</span>
+          <span aria-hidden="true" className="logo-icon material-icons-outlined">mail</span>
           metomail
         </div>
         <form className="search-box" onSubmit={submitSearch} role="search">
-          <span className="search-icon material-icons-outlined">search</span>
+          <span aria-hidden="true" className="search-icon material-icons-outlined">search</span>
           <input ref={searchRef} type="search" value={search} onChange={e => setSearch(e.target.value)}
                  placeholder="Search mail — from: to: subject: is:unread has:attachment larger:5M newer_than:7d"
                  aria-label="Search mail" />
@@ -445,19 +505,19 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
         </form>
         <div className="header-actions">
           <button className="btn-icon" onClick={() => setHelp(true)} title="Keyboard shortcuts (?)">
-            <span className="material-icons-outlined">keyboard</span>
+            <span aria-hidden="true" className="material-icons-outlined">keyboard</span>
           </button>
           <button className="btn-icon" onClick={onCycleTheme} title={`Theme: ${theme}`}>
-            <span className="material-icons-outlined">
+            <span aria-hidden="true" className="material-icons-outlined">
               {theme === 'dark' ? 'dark_mode' : theme === 'light' ? 'light_mode' : 'brightness_auto'}
             </span>
           </button>
-          <button className="btn-icon" onClick={onOpenSettings} title="Settings">
-            <span className="material-icons-outlined">settings</span>
+          <button className="btn-icon" onClick={() => onOpenSettings()} title="Settings">
+            <span aria-hidden="true" className="material-icons-outlined">settings</span>
           </button>
           <button className={`btn ${status?.state === 'syncing' ? 'syncing' : ''}`}
                   onClick={() => api.syncAccount(aid).catch(fail)} title="Sync now">
-            <span className={`material-icons-outlined ${status?.state === 'syncing' ? 'spin' : ''}`}
+            <span aria-hidden="true" className={`material-icons-outlined ${status?.state === 'syncing' ? 'spin' : ''}`}
                   style={{ fontSize: 18 }}>sync</span>
             {status?.state === 'syncing' ? 'Syncing…' : 'Sync'}
           </button>
@@ -465,7 +525,7 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
       </header>
 
       <SyncBanner status={status} account={account} hasMail={total > 0 || query !== DEFAULT_QUERY}
-                  onFix={onOpenSettings} />
+                  onFix={() => onOpenSettings('accounts')} />
 
       <div className={`main ${drawer ? 'drawer-open' : ''}`}>
         {drawer && <div className="drawer-backdrop" onClick={() => setDrawer(false)} />}
@@ -473,6 +533,7 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
           accounts={accounts} current={account} statuses={statuses} data={sidebar}
           activeQuery={query} canCompose={canSend}
           onCompose={() => { setDrawer(false); setCompose({ mode: 'compose' }) }}
+          onSetUpSending={() => { setDrawer(false); onOpenSettings('accounts') }}
           onSwitchAccount={onSwitchAccount} onAddAccount={onAddAccount}
           onOpen={(key, q) => { setDrawer(false); goTo(key, q) }}
           onLabelMenu={(label, x, y) => setLabelMenu({ label, x, y })}
@@ -512,7 +573,7 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
                                                                : new Set(threads.map(t => t.thread_id)))} />
                   {checked.size === 0 ? (
                     <button className="btn-icon" title="Refresh" onClick={refresh}>
-                      <span className="material-icons-outlined">refresh</span>
+                      <span aria-hidden="true" className="material-icons-outlined">refresh</span>
                     </button>
                   ) : (
                     <>
@@ -538,10 +599,10 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
                       {total.toLocaleString()}{list?.truncated ? '+' : ''}
                     </span>
                     <button className="btn-icon" disabled={page === 0} onClick={() => load(query, page - 1)} title="Newer">
-                      <span className="material-icons-outlined">chevron_left</span>
+                      <span aria-hidden="true" className="material-icons-outlined">chevron_left</span>
                     </button>
                     <button className="btn-icon" disabled={to >= total} onClick={() => load(query, page + 1)} title="Older">
-                      <span className="material-icons-outlined">chevron_right</span>
+                      <span aria-hidden="true" className="material-icons-outlined">chevron_right</span>
                     </button>
                   </div>
                 )}
@@ -579,7 +640,7 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
             </button>
           )}
           <button className="undo-close" onClick={() => setToast(null)} aria-label="Dismiss">
-            <span className="material-icons-outlined" style={{ fontSize: 16 }}>close</span>
+            <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 16 }}>close</span>
           </button>
         </div>
       )}
@@ -624,7 +685,7 @@ function ToolButton({ icon, title, onClick }: {
 }) {
   return (
     <button className="btn-icon" title={title} aria-label={title} onClick={onClick}>
-      <span className="material-icons-outlined">{icon}</span>
+      <span aria-hidden="true" className="material-icons-outlined">{icon}</span>
     </button>
   )
 }
@@ -633,7 +694,7 @@ function EmptyState({ query, syncing }: { query: string; syncing: boolean }) {
   const inbox = query === DEFAULT_QUERY
   return (
     <div className="empty-state">
-      <span className="material-icons-outlined icon">{syncing ? 'cloud_sync' : inbox ? 'inbox' : 'search_off'}</span>
+      <span aria-hidden="true" className="material-icons-outlined icon">{syncing ? 'cloud_sync' : inbox ? 'inbox' : 'search_off'}</span>
       <div>{syncing ? 'Your mail is on its way. Messages appear here as they arrive.'
                     : inbox ? 'Inbox zero. Nicely done.' : 'Nothing matches.'}</div>
     </div>
@@ -698,7 +759,7 @@ function ShortcutHelp({ onClose }: { onClose: () => void }) {
         <div className="settings-header">
           <h2>Keyboard shortcuts</h2>
           <button className="btn-icon" onClick={onClose} aria-label="Close">
-            <span className="material-icons-outlined">close</span>
+            <span aria-hidden="true" className="material-icons-outlined">close</span>
           </button>
         </div>
         <table>

@@ -128,3 +128,19 @@ def test_virtual_all_folder_on_a_non_gmail_server_is_not_allmail() -> None:
     roles, topology, provider = resolve_roles(folders, "/", ["IMAP4rev1"])
     assert topology == "folders" and provider == "generic"
     assert roles["all"] == "Virtual/All"
+
+
+def test_login_failure_keeps_what_the_server_said() -> None:
+    import imaplib
+
+    from metomail.imap import server_text
+
+    exc = imaplib.IMAP4.error(b"[ALERT] Application-specific password required: https://x/y")
+    assert server_text(exc) == "[ALERT] Application-specific password required: https://x/y"
+    assert server_text(
+        imaplib.IMAP4.error("b'[AUTHENTICATIONFAILED] Invalid\\r\\ncredentials'")
+    ) == ("[AUTHENTICATIONFAILED] Invalid\\r\\ncredentials")
+    assert (
+        server_text(imaplib.IMAP4.error("x\x00\x1b[31my" + "z" * 500))
+        == ("x [31my" + "z" * 500)[:200]
+    )

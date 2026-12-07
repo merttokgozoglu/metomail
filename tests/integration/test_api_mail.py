@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from tests.conftest import sync
 from tests.integration import seed
-from tests.integration.conftest import imap, threads
+from tests.integration.conftest import PASSWORD, imap, threads
 
 pytestmark = pytest.mark.integration
 
@@ -159,19 +159,6 @@ def test_send_through_smtp(
     from metomail import smtp as smtp_mod
 
     aid = account["id"]
-    r = app_client.patch(
-        f"/api/accounts/{aid}",
-        json={
-            "smtp": {
-                "host": "smtp.test.invalid",
-                "port": 465,
-                "security": "ssl",
-                "username": account["email"],
-            },
-            "name": "Tester",
-        },
-    )
-    assert r.status_code == 200, r.text
     delivered: list = []
 
     class FakeSMTP:
@@ -188,6 +175,20 @@ def test_send_through_smtp(
             pass
 
     monkeypatch.setattr(smtp_mod.smtplib, "SMTP_SSL", FakeSMTP)
+    # Adding SMTP checks the login first: against the fake server here.
+    r = app_client.patch(
+        f"/api/accounts/{aid}",
+        json={
+            "smtp": {
+                "host": "smtp.test.invalid",
+                "port": 465,
+                "security": "ssl",
+                "username": account["email"],
+            },
+            "name": "Tester",
+        },
+    )
+    assert r.status_code == 200, r.text
     original = threads(app_client, aid, "in:inbox")["threads"][0]
     detail = app_client.get(f"/api/accounts/{aid}/threads/{original['thread_id']}").json()
     reply_to = detail["messages"][0]["id"]
@@ -262,13 +263,23 @@ def test_account_update_and_sync_endpoints(app_client: TestClient, account: dict
     aid = account["id"]
     r = app_client.patch(f"/api/accounts/{aid}", json={"signature": "-- me", "save_sent": False})
     assert r.json()["signature"] == "-- me" and r.json()["save_sent"] is False
+    # Dovecot accepts any user name, but only with its one password: a new
+    # password is checked against the server before it is stored.
     r = app_client.patch(f"/api/accounts/{aid}", json={"password": "wrong"})
-    assert r.status_code == 422 or r.status_code == 200  # the dev server accepts any password
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"]["kind"] == "auth"
+    ctx = app_client.app.state.ctx  # type: ignore[attr-defined]
+    assert ctx.accounts.password(aid) == PASSWORD
     assert app_client.post(f"/api/accounts/{aid}/sync").status_code == 200
     status = app_client.get("/api/sync/status").json()
     assert aid in status
     listed = app_client.get("/api/accounts").json()["accounts"]
-    assert "password" not in json.dumps(listed).lower().replace("app password", "")
+    assert [a["auth"] for a in listed] == ["password"]
+    # No credential, and no field that looks like one ("auth" names the method).
+    shown = json.dumps([{k: v for k, v in a.items() if k != "auth"} for a in listed])
+    assert "password" not in shown.lower().replace("app password", "")
+    for secret in (PASSWORD, "wrong"):
+        assert secret not in json.dumps(listed)
 
 
 def test_guards_on_selections_and_system_labels(app_client: TestClient, account: dict) -> None:

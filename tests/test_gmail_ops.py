@@ -7,6 +7,7 @@ Gmail reacts; see the UNVERIFIED notes in metomail/imap.py.
 
 from __future__ import annotations
 
+import imaplib
 import json
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ class FakeConn:
         caps=("IMAP4REV1", "X-GM-EXT-1", "CONDSTORE", "ENABLE"),
     ):
         self.folders = folders  # folder -> message-id -> [uid]
+        self.untagged_responses: dict[str, list[bytes]] = {}
         self.capabilities = caps
         self.selected: str | None = None
         self.calls: list[tuple[Any, ...]] = []
@@ -216,8 +218,7 @@ def test_label_changes_on_old_messages_use_condstore(conn: FakeConn, tmp_path: P
         (
             "FETCH",
             "1:2",
-            "(UID X-GM-LABELS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])",
-            "(CHANGEDSINCE 100)",
+            "(UID X-GM-LABELS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]) (CHANGEDSINCE 100)",
         )
     ]
     add, remove = _ops(nm)['id:"m1@x"']
@@ -434,3 +435,48 @@ def test_restore_relabels_when_not_in_trash(conn: FakeConn) -> None:
     client = imap.WriteClient(ACCOUNT.imap, "pw", ALL)
     assert client.gmail_restore(["[Gmail]/Trash"], "a@x") == imap.Outcome.DONE
     assert ("STORE", "10", "+X-GM-LABELS", "(\\Inbox)") in conn.calls
+
+
+def _real_imaplib(sent: list) -> imaplib.IMAP4:
+    """imaplib's own command building with no server behind it: Python 3.15
+    validates and rewrites UID FETCH/STORE/COPY arguments itself."""
+    conn = imaplib.IMAP4.__new__(imaplib.IMAP4)
+    conn.state = "SELECTED"
+    conn._encoding = "ascii"
+    conn.untagged_responses = {}
+
+    def simple(*args):  # type: ignore[no-untyped-def]
+        sent.append(
+            " ".join(a.decode() if isinstance(a, bytes) else str(a) for a in args if a is not None)
+        )
+        return "OK", [None]
+
+    conn._simple_command = simple  # type: ignore[method-assign]
+    conn._untagged_response = lambda typ, dat, name: (typ, [None])  # type: ignore[method-assign]
+    return conn
+
+
+def test_label_fetch_with_changedsince_works_with_this_pythons_imaplib() -> None:
+    """Python 3.15's imaplib takes exactly two arguments for UID FETCH; the
+    CHANGEDSINCE modifier as a third crashed every label pass (live,
+    2026-12-07, image on Python 3.15)."""
+    sent: list[str] = []
+    gmail.LabelSync._fetch(None, _real_imaplib(sent), "1:5", 7, {})  # type: ignore[arg-type]
+    assert sent == [
+        "UID FETCH 1:5 (UID X-GM-LABELS BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]) (CHANGEDSINCE 7)"
+    ]
+
+
+def test_gmail_writes_go_out_unchanged_through_this_pythons_imaplib() -> None:
+    """Quoted mailbox names and parenthesised label lists must reach the wire
+    as written, whatever imaplib does to arguments."""
+    sent: list[str] = []
+    conn = _real_imaplib(sent)
+    conn.uid("COPY", "42", imap._quote_mailbox("[Gmail]/Trash"))
+    conn.uid("STORE", "42", "+X-GM-LABELS", '(\\Inbox "&AMw-zel")')
+    conn.uid("STORE", "42", "+FLAGS.SILENT", "(\\Deleted)")
+    assert sent == [
+        'UID COPY 42 "[Gmail]/Trash"',
+        'UID STORE 42 +X-GM-LABELS (\\Inbox "&AMw-zel")',
+        "UID STORE 42 +FLAGS.SILENT (\\Deleted)",
+    ]

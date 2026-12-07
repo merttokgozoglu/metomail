@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import logging
+import shutil
 import threading
 
 from metomail.accounts import Account, Accounts
 from metomail.auth import Auth
 from metomail.maildir import write_notmuch_config
+from metomail.oauth import Flows
 from metomail.service import AccountService
 from metomail.settings import Settings
 from metomail.store import Store
@@ -27,12 +29,33 @@ class AppContext:
         self.engine = SyncEngine(settings.sync_interval)
         self.translator = Translator.from_env()
         self.start_sync = start_sync
+        self.oauth_flows = Flows()
         self._services: dict[str, AccountService] = {}
         self._lock = threading.Lock()
 
     def start(self) -> None:
+        self._clean_leftovers()
         for account in self.accounts.all():
             self.attach(account)
+
+    # Credentials of an account whose record is gone (its deletion could not
+    # stop the sync in time and left them, or the process died midway).
+    _SECRETS = ("imap-password", "smtp-password", "oauth.json", "oauth-token.json")
+
+    def _clean_leftovers(self) -> None:
+        """Finish interrupted deletions; nothing ever cleaned these up before
+        (robustness audit). Mail directories are never removed by guessing."""
+        known = {a.id for a in self.accounts.all()}
+        for root in (self.settings.accounts_dir, self.settings.mail_root):
+            for path in root.glob(".deleting-*"):
+                shutil.rmtree(path, ignore_errors=True)
+                log.info("Removed %s, left by an interrupted deletion", path.name)
+        for path in self.settings.accounts_dir.iterdir():
+            if path.is_dir() and not path.name.startswith(".") and path.name not in known:
+                for name in self._SECRETS:
+                    if (path / name).exists():
+                        (path / name).unlink()
+                        log.warning("Removed %s of the deleted account %s", name, path.name)
 
     def stop(self) -> None:
         self.engine.stop()

@@ -58,3 +58,16 @@ def test_gateway_keyword_resolves_from_the_route_table(
     assert settings_mod.resolve_proxies(("127.0.0.1", "gateway")) == ["127.0.0.1", "172.17.0.1"]
     monkeypatch.setattr(settings_mod, "default_gateway", lambda: None)
     assert settings_mod.resolve_proxies(("gateway",)) == []
+
+
+def test_a_missing_web_ui_is_logged(tmp_path, caplog) -> None:  # type: ignore[no-untyped-def]
+    import logging
+
+    from metomail.app import create_app
+    from metomail.settings import Settings
+
+    with caplog.at_level(logging.WARNING, logger="metomail"):
+        create_app(
+            Settings(data_dir=tmp_path / "d", frontend_dir=tmp_path / "nowhere"), start_sync=False
+        )
+    assert "No web UI found" in caplog.text

@@ -1,7 +1,7 @@
 # Image for running the full test suite (unit + end-to-end) in a container.
-FROM python:3.12-slim
+FROM python:3.15-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends notmuch isync ca-certificates \
+ && apt-get install -y --no-install-recommends notmuch isync libsasl2-modules-kdexoauth2 ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY requirements.lock ./

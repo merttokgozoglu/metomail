@@ -2,19 +2,37 @@ from __future__ import annotations
 
 import shutil
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+from metomail import oauth
 from metomail.app import create_app
 from metomail.settings import Settings
+from tests.fake_google import FakeGoogle
 
 TEST_PASSWORD = "correct horse battery"
 
 
 def have_mail_tools() -> bool:
     return bool(shutil.which("notmuch") and shutil.which("mbsync"))
+
+
+@pytest.fixture(autouse=True)
+def _no_oauth_client_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("METOMAIL_GOOGLE_CLIENT_ID", raising=False)
+    monkeypatch.delenv("METOMAIL_GOOGLE_CLIENT_SECRET", raising=False)
+
+
+@pytest.fixture
+def google(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeGoogle]:
+    """A fake Google token endpoint, wired in as the Google provider's."""
+    fake = FakeGoogle()
+    monkeypatch.setitem(oauth.PROVIDERS, "google", replace(oauth.GOOGLE, token_uri=fake.url))
+    yield fake
+    fake.close()
 
 
 @pytest.fixture

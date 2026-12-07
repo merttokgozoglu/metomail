@@ -84,8 +84,21 @@ can be removed by deleting two directories.
 
 `metomail.db` (SQLite, WAL) holds the login password hash, sessions (as
 hashes of their tokens), account records, label display settings,
-preferences and the queue of pending changes. Mail credentials are kept in
-per-account files with mode 0600, never in the database or in API responses.
+preferences and the queue of pending changes. Mail credentials — passwords,
+or a Google sign-in's refresh and access tokens — are kept in per-account
+files with mode 0600, never in the database or in API responses.
+
+## Signing in to mail servers
+
+An account signs in with a password or, for Google, with OAuth 2.0
+([oauth.md](oauth.md)). Everything that talks to the server asks
+`Accounts.credential()` for a `Password` or a `Bearer` token; a token is
+refreshed shortly before it expires, under a file lock shared by every process
+that may need one. IMAP and SMTP send a token with SASL XOAUTH2; mbsync gets
+it from its `PassCmd` (`metomail oauth-token`) and needs Cyrus SASL's XOAUTH2
+plugin. The sync worker refreshes the token before each mbsync run, so a
+revoked or expired grant is reported as a sign-in problem rather than as
+whatever mbsync makes of it.
 
 ## Security boundaries
 
@@ -105,6 +118,7 @@ declared by senders never echoed back; every subprocess call list-argv with
 | `api/` | HTTP routes |
 | `context.py` | shared objects of a running server |
 | `accounts.py` | account records, paths, secrets |
+| `credentials.py`, `oauth.py` | passwords and tokens; Google sign-in, token refresh |
 | `imap.py` | connecting, probing folder roles, server-side moves and deletes |
 | `providers.py` | presets for well-known providers |
 | `mbsync.py` | generated mbsync config, running mbsync |

@@ -7,6 +7,7 @@ in the sidebar, which attachments a message has.
 
 from __future__ import annotations
 
+import html
 import logging
 import os
 import re
@@ -19,14 +20,17 @@ from urllib.parse import quote
 
 from metomail import mime
 from metomail.accounts import Account, Accounts
+from metomail.credentials import Credential
 from metomail.maildir import ROLE_TAGS, notmuch_for, role_folder
 from metomail.mbsync import local_folder
 from metomail.notmuch import (
     Notmuch,
     NotmuchError,
     escape_phrase,
+    flatten,
     folder_query,
     id_query,
+    parts_in_order,
     tag_query,
     validate_message_id,
     validate_tag,
@@ -94,8 +98,59 @@ class AccountService:
         if self._kick:
             self._kick()
 
-    def password(self, kind: str = "imap") -> str:
-        return self.accounts.password(self.account.id, "smtp" if kind == "smtp" else "imap")
+    def credential(self, kind: str = "imap") -> Credential:
+        """Password or fresh OAuth token; raises ``oauth.OAuthError`` when there is none."""
+        return self.accounts.credential(self.account, "smtp" if kind == "smtp" else "imap")
+
+    _ADDRESS_PREFIX = re.compile(r"^[\w.@+'-]{1,64}$")
+
+    def addresses(self, prefix: str, limit: int = 8) -> list[dict[str, str]]:
+        """People to suggest for a recipient field: those you write to first,
+        then those who write to you, matching what was typed so far."""
+        prefix = prefix.strip().lower()
+        if not self._ADDRESS_PREFIX.match(prefix):
+            return []
+        # notmuch splits addresses into words, and a wildcard only works on a
+        # word ("priya@lum*" finds nothing): query by the first word, then
+        # match the whole prefix here.
+        word = re.split(r"[^\w]+", prefix)[0]
+        if not word:
+            return []
+        scores: dict[str, tuple[int, str]] = {}
+        for query, output, weight in (
+            (f"tag:sent and (to:{word}* or cc:{word}*)", "recipients", 10),
+            (f"from:{word}* and not tag:spam", "sender", 1),
+        ):
+            try:
+                found = self.nm.json(
+                    "address",
+                    "--format=json",
+                    f"--output={output}",
+                    "--output=count",
+                    "--deduplicate=address",
+                    "--",
+                    query,
+                )
+            except NotmuchError:
+                continue
+            for entry in found if isinstance(found, list) else []:
+                address = str(entry.get("address", "")).strip()
+                name = str(entry.get("name", "")).strip()
+                own = {a.lower() for a in self.account.addresses}
+                if "@" not in address or address.lower() in own:
+                    continue
+                words = [address.lower(), *name.lower().split()]
+                if not any(w.startswith(prefix) for w in words) and not address.lower().startswith(
+                    prefix
+                ):
+                    continue
+                old_score, old_name = scores.get(address.lower(), (0, ""))
+                scores[address.lower()] = (
+                    old_score + weight * int(entry.get("count", 1) or 1),
+                    old_name or name,
+                )
+        ranked = sorted(scores.items(), key=lambda kv: (-kv[1][0], kv[0]))[:limit]
+        return [{"name": name, "address": address} for address, (_, name) in ranked]
 
     def translate(self, query: str) -> Translation:
         return translate_query(query, me=self.account.addresses)
@@ -254,7 +309,7 @@ class AccountService:
             except OSError:
                 continue
             if lo <= size <= hi:
-                mid = _message_id_from_file(path)
+                mid = message_id_from_file(path)
                 if mid and mid not in seen:
                     seen.add(mid)
                     matched_ids.append(mid)
@@ -281,33 +336,43 @@ class AccountService:
         if not thread_ids:
             return out
         query = " or ".join(f"thread:{tid}" for tid in thread_ids)
-        raw = self.nm.json(
-            "show",
+        id_to_thread = self._message_thread_map(thread_ids)
+        # Only the newest message of each thread is shown: loading whole
+        # threads with their HTML (up to 200 of them) cost far more than a
+        # line each needs (robustness audit). Message ids alone are cheap.
+        newest: dict[str, str] = {}
+        ids = self.nm.json(
+            "search",
             "--format=json",
-            "--entire-thread=true",
-            "--body=true",
-            "--include-html",
+            "--output=messages",
+            "--sort=newest-first",
             "--exclude=false",
             "--",
             query,
         )
-        threads = raw if isinstance(raw, list) else []
-        # notmuch show returns threads in the same newest-first order as search,
-        # but to be safe each thread is matched back by its message ids.
-        id_to_thread = self._message_thread_map(thread_ids)
-        for thread in threads:
-            msgs = _flatten(thread)
-            if not msgs:
+        for mid in ids if isinstance(ids, list) else []:
+            owner = id_to_thread.get(str(mid))
+            if owner and owner not in newest:
+                newest[owner] = str(mid)
+        if not newest:
+            return out
+        raw = self.nm.json(
+            "show",
+            "--format=json",
+            "--entire-thread=false",
+            "--body=true",
+            "--include-html",
+            "--exclude=false",
+            "--",
+            " or ".join(id_query(mid) for mid in newest.values()),
+        )
+        for msg in flatten(raw):
+            owner = id_to_thread.get(str(msg.get("id", "")))
+            if not owner or newest.get(owner) != msg.get("id"):
                 continue
-            tid = next(
-                (id_to_thread[str(m["id"])] for m in msgs if m.get("id") in id_to_thread), ""
-            )
-            if not tid:
-                continue
-            last = max(msgs, key=lambda m: m.get("timestamp", 0))
-            text = _snippet_text(last.get("body", []))
+            text = _snippet_text(msg.get("body", []))
             if text:
-                out[tid] = text[:length]
+                out[owner] = text[:length]
         return out
 
     def _message_thread_map(self, thread_ids: list[str]) -> dict[str, str]:
@@ -367,29 +432,21 @@ class AccountService:
         attachments = False
         needs_raw = False
 
-        def walk(parts: list[Any]) -> None:
-            nonlocal attachments, needs_raw
-            for part in parts:
-                if not isinstance(part, dict):
-                    continue
-                ctype = part.get("content-type", "")
-                if part.get("content-disposition") == "attachment" or part.get("filename"):
-                    attachments = True
-                    if str(part.get("filename", "")).lower().endswith(".ics"):
-                        needs_raw = True
-                if ctype == "text/html" and part.get("content-disposition") != "attachment":
-                    html_parts.append(part.get("content", ""))
-                elif ctype == "text/plain" and part.get("content-disposition") != "attachment":
-                    text_parts.append(part.get("content", ""))
-                elif ctype in ("text/calendar", "application/ics"):
-                    if isinstance(part.get("content"), str):
-                        calendar_parts.append(part["content"])
-                    else:
-                        needs_raw = True
-                elif ctype.startswith("multipart/"):
-                    walk(part.get("content", []))
-
-        walk(msg.get("body", []))
+        for part in parts_in_order(msg.get("body", [])):
+            ctype = part.get("content-type", "")
+            if part.get("content-disposition") == "attachment" or part.get("filename"):
+                attachments = True
+                if str(part.get("filename", "")).lower().endswith(".ics"):
+                    needs_raw = True
+            if ctype == "text/html" and part.get("content-disposition") != "attachment":
+                html_parts.append(part.get("content", ""))
+            elif ctype == "text/plain" and part.get("content-disposition") != "attachment":
+                text_parts.append(part.get("content", ""))
+            elif ctype in ("text/calendar", "application/ics"):
+                if isinstance(part.get("content"), str):
+                    calendar_parts.append(part["content"])
+                else:
+                    needs_raw = True
         message_id = msg.get("id", "")
         body_html = "\n".join(p for p in html_parts if isinstance(p, str))
         raw = None
@@ -643,46 +700,63 @@ def _addresses(header: str) -> list[dict[str, str]]:
     return out
 
 
-def _flatten(node: Any) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    if isinstance(node, dict) and "id" in node:
-        out.append(node)
-    elif isinstance(node, list):
-        for item in node:
-            out.extend(_flatten(item))
-    return out
+# Characters of a body that a snippet is made from: enough for the ~200 shown,
+# and a bound on work done on sender-controlled HTML.
+SNIPPET_SOURCE = 32_000
+_TAG_RE = re.compile(r"<[^<>]*>")  # linear: never backtracks across another "<"
+
+
+def html_to_text(markup: str) -> str:
+    """The visible text of an HTML fragment, in time linear in its length.
+
+    Style and script blocks are skipped with str.find rather than a lazy regex,
+    which costs quadratic time on a body of unclosed "<style>" tags (a 200 KB
+    message took 16 s; robustness audit).
+    """
+    lower = markup.lower()
+    out: list[str] = []
+    i = 0
+    next_style, next_script = lower.find("<style"), lower.find("<script")
+    while True:
+        if 0 <= next_style < i:
+            next_style = lower.find("<style", i)
+        if 0 <= next_script < i:
+            next_script = lower.find("<script", i)
+        starts = [p for p in (next_style, next_script) if p >= 0]
+        if not starts:
+            out.append(markup[i:])
+            break
+        start = min(starts)
+        out.append(markup[i:start])
+        closing = "</style" if start == next_style else "</script"
+        end = lower.find(closing, start)
+        if end < 0:
+            break  # unclosed: nothing after it is visible text
+        gt = lower.find(">", end)
+        i = len(markup) if gt < 0 else gt + 1
+    return html.unescape(_TAG_RE.sub(" ", " ".join(out)))
 
 
 def _snippet_text(parts: list[Any]) -> str:
     texts: list[str] = []
     htmls: list[str] = []
-
-    def walk(items: list[Any]) -> None:
-        for p in items:
-            if not isinstance(p, dict) or p.get("content-disposition") == "attachment":
-                continue
-            ctype = p.get("content-type", "")
-            if ctype == "text/plain" and isinstance(p.get("content"), str):
-                texts.append(p["content"])
-            elif ctype == "text/html" and isinstance(p.get("content"), str):
-                htmls.append(p["content"])
-            elif ctype.startswith("multipart/"):
-                walk(p.get("content", []))
-
-    walk(parts)
-    text = " ".join(texts)
+    for p in parts_in_order(parts):
+        if p.get("content-disposition") == "attachment":
+            continue
+        ctype = p.get("content-type", "")
+        if ctype == "text/plain" and isinstance(p.get("content"), str):
+            texts.append(p["content"])
+        elif ctype == "text/html" and isinstance(p.get("content"), str):
+            htmls.append(p["content"])
+    text = " ".join(texts)[:SNIPPET_SOURCE]
     if not text.strip() and htmls:
-        text = re.sub(r"<(style|script)[^>]*>.*?</\1>", " ", " ".join(htmls), flags=re.S | re.I)
-        text = re.sub(r"<[^>]+>", " ", text)
-        import html as _html
-
-        text = _html.unescape(text)
+        text = html_to_text(" ".join(htmls)[:SNIPPET_SOURCE])
     # Drop quoted replies so the snippet shows what is new.
     lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith(">")]
     return re.sub(r"\s+", " ", " ".join(lines)).strip()
 
 
-def _message_id_from_file(path: str) -> str | None:
+def message_id_from_file(path: str) -> str | None:
     try:
         with open(path, "rb") as f:
             for _ in range(300):

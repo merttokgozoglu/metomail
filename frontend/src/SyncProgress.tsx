@@ -14,11 +14,15 @@ export function SyncBanner({ status, account, hasMail, onFix }: Props) {
   if (status.state === 'error') {
     return (
       <div className="error-banner" role="alert">
-        <span className="material-icons-outlined" style={{ fontSize: 18 }}>error_outline</span>
+        <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 18 }}>error_outline</span>
         <span>
           {account.email}: {status.error || 'sync failed'}
         </span>
-        {status.error_kind === 'auth' && <button className="banner-btn" onClick={onFix}>Update password</button>}
+        {status.error_kind === 'auth' && (
+          <button className="banner-btn" onClick={onFix}>
+            {account.auth === 'oauth' ? 'Sign in again' : 'Update password'}
+          </button>
+        )}
       </div>
     )
   }

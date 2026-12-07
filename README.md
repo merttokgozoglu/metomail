@@ -40,25 +40,48 @@ so archiving here archives on your phone too.
 - **Yours to keep.** If a provider closes your account or deletes old mail,
   your archive is still a folder of standard files you can back up, grep, or
   open with any Maildir client.
-- **One container.** `docker compose up -d`, open the browser, paste a setup
-  code, add an account. No config files to edit.
+- **One command.** The installer sets up the container on Linux, macOS or
+  Windows and opens the browser on the setup page. No config files to edit.
 
 ## Quick start
 
-You need Docker with Compose.
+**Linux and macOS:**
+
+```bash
+curl -fsSL https://github.com/merttokgozoglu/metomail/releases/latest/download/install.sh | sh
+```
+
+**Windows** (PowerShell):
+
+```powershell
+irm https://github.com/merttokgozoglu/metomail/releases/latest/download/install.ps1 | iex
+```
+
+The installer uses Docker or Podman (and offers to install Podman if you have
+neither), starts metomail on <http://localhost:9700> and opens it with the
+one-time setup code filled in: choose a password and add your first account.
+Run it again to update. Options, uninstalling and what it does:
+[docs/install.md](docs/install.md).
+
+**With Docker Compose** instead:
 
 ```bash
 curl -O https://raw.githubusercontent.com/merttokgozoglu/metomail/main/docker-compose.yml
-docker compose up -d
-docker compose logs metomail | grep -A2 "setup code"
+docker compose up -d --wait
+docker compose exec metomail metomail setup-code
 ```
 
-Open <http://localhost:9700>, enter the setup code, choose a password, and add
-your first account. The first sync of a large mailbox can take a while; mail
-shows up as it arrives, inbox first.
+Open <http://localhost:9700> and enter that code. On a remote server, reach it
+through an SSH tunnel first: `ssh -L 9700:127.0.0.1:9700 you@server`.
+
+The first sync of a large mailbox can take a while; mail shows up as it
+arrives, inbox first.
 
 > **Gmail, iCloud, Yahoo, Fastmail** and most large providers require an
 > **app password** for IMAP. See [docs/providers.md](docs/providers.md).
+> Gmail and Google Workspace can also [sign in with Google](docs/oauth.md)
+> (experimental) instead, with an OAuth client from your own Google Cloud
+> project.
 
 To reach metomail from other devices, put it behind a TLS reverse proxy —
 [docs/deployment.md](docs/deployment.md) has a five-line Caddy example.
@@ -111,7 +134,9 @@ More in [docs/architecture.md](docs/architecture.md).
 
 - [Deployment](docs/deployment.md) — reverse proxy, TLS, backups, upgrades
 - [Configuration](docs/configuration.md) — every environment variable
+- [Installing](docs/install.md) — the installer, its options, how it was tested
 - [Providers](docs/providers.md) — app passwords and provider notes
+- [Signing in with Google](docs/oauth.md) — OAuth client setup and how it works
 - [Search syntax](docs/search.md)
 - [Architecture](docs/architecture.md)
 - [Development](docs/development.md) — run it locally, tests, the dev stack
@@ -134,7 +159,8 @@ No. One metomail instance serves one person, with as many mail accounts as
 they like. Run one instance per person.
 
 **What about Outlook / Microsoft 365?**
-Microsoft only allows OAuth2 for IMAP, which metomail does not support yet.
+Microsoft only allows OAuth2 for IMAP. metomail signs in with OAuth2 to
+Google so far; Microsoft is next.
 It is the top item on the roadmap.
 
 **Does it send my mail anywhere?**
@@ -143,7 +169,7 @@ it, to a translation server of your choice. Nothing else.
 
 ## Roadmap
 
-- OAuth2 sign-in (Microsoft 365 / Outlook.com, Google)
+- OAuth2 sign-in for Microsoft 365 / Outlook.com (Google is done)
 - Unified inbox across accounts
 - Server-side drafts and scheduled send
 - Push (IMAP IDLE) instead of interval polling

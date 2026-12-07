@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 import type { Thread } from './api'
+import { formatListDate } from './util'
 
 const HIDDEN_TAGS = new Set(['unread', 'signed', 'passed', 'replied', 'encrypted', 'new', 'inbox',
                              'flagged', 'attachment', 'sent', 'draft', 'archive'])
@@ -37,7 +38,12 @@ export function ThreadList({ threads, cursor, checked, snippets, hiddenLabels, o
           <li key={t.thread_id}
               className={`thread-row ${i === cursor ? 'selected' : ''} ${unread ? 'unread' : ''} ${isChecked ? 'checked' : ''}`}
               onClick={() => onOpen(i)}
-              onMouseEnter={() => onCursor(i)}>
+              onMouseEnter={() => onCursor(i)}
+              // Reachable by keyboard: Tab lands on the cursor row, j/k or the
+              // arrows move it, Enter opens it (the shortcut handler).
+              tabIndex={i === cursor ? 0 : -1}
+              onFocus={() => onCursor(i)}
+              aria-current={i === cursor ? 'true' : undefined}>
             <input type="checkbox" className="thread-check" checked={isChecked}
                    aria-label={`Select ${t.subject}`}
                    onClick={e => e.stopPropagation()}
@@ -45,7 +51,7 @@ export function ThreadList({ threads, cursor, checked, snippets, hiddenLabels, o
             <button className={`thread-star ${starred ? 'starred' : ''}`}
                     onClick={e => { e.stopPropagation(); onStar(t) }}
                     title={starred ? 'Unstar' : 'Star'} aria-label={starred ? 'Unstar' : 'Star'}>
-              <span className="material-icons-outlined">{starred ? 'star' : 'star_border'}</span>
+              <span aria-hidden="true" className="material-icons-outlined">{starred ? 'star' : 'star_border'}</span>
             </button>
             <span className="thread-authors">{t.authors}</span>
             <div className="thread-content">
@@ -55,9 +61,9 @@ export function ThreadList({ threads, cursor, checked, snippets, hiddenLabels, o
             </div>
             {t.total > 1 && <span className="thread-count">{t.total}</span>}
             {t.tags.includes('attachment') && (
-              <span className="material-icons-outlined thread-attach" title="Has attachments">attach_file</span>
+              <span aria-hidden="true" className="material-icons-outlined thread-attach" title="Has attachments">attach_file</span>
             )}
-            <span className="thread-date">{t.date_relative}</span>
+            <span className="thread-date">{formatListDate(t.timestamp) || t.date_relative}</span>
           </li>
         )
       })}

@@ -182,6 +182,12 @@ def sidebar(account_id: str, request: Request) -> dict[str, Any]:
     return service_of(request, account_id).sidebar()
 
 
+@router.get("/accounts/{account_id}/addresses")
+def addresses(account_id: str, request: Request, q: str = "") -> dict[str, Any]:
+    """Recipient suggestions for what was typed so far."""
+    return {"addresses": service_of(request, account_id).addresses(q[:64])}
+
+
 @router.post("/accounts/{account_id}/actions")
 def action(account_id: str, body: ActionBody, request: Request) -> dict[str, Any]:
     if body.action not in ACTIONS:
@@ -249,6 +255,8 @@ async def send(account_id: str, request: Request) -> dict[str, Any]:
     total = 0
     for key, value in form.multi_items():
         if key == "attachments" and isinstance(value, UploadFile):
+            if total + (value.size or 0) > smtp.MAX_ATTACHMENTS:
+                raise HTTPException(status_code=413, detail="Attachments exceed 25 MB")
             data = await value.read()
             total += len(data)
             if total > smtp.MAX_ATTACHMENTS:

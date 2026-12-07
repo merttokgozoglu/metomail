@@ -50,6 +50,7 @@ controls, behind TLS when reachable from other devices.
 
 - Bind the port to loopback or an internal network; reach it through a TLS
   reverse proxy, and set `METOMAIL_TRUSTED_PROXIES` to that proxy only.
-- Use app passwords for mail accounts, so they can be revoked on their own.
+- Use app passwords or Google sign-in for mail accounts, so they can be
+  revoked on their own.
 - Keep the container updated (`docker compose pull`).
 - Back up the data volume, and encrypt the backups.

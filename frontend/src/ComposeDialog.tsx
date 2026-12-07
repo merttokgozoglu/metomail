@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { AddressInput } from './AddressInput'
 import * as api from './api'
 import type { Account } from './api'
 import { splitAddresses } from './util'
@@ -45,10 +46,18 @@ function loadDraft(key: string): Draft | null {
 }
 
 export function ComposeDialog({ account, data, onClose, onSent }: Props) {
-  const draftKey = `metomail-draft-${account.id}`
+  // One draft per new message, and one per reply or forward of a message, so
+  // closing a half-written reply (Escape, ×) keeps it like a new message.
+  const draftKey = data.mode === 'compose'
+    ? `metomail-draft-${account.id}`
+    : `metomail-draft-${account.id}-${data.mode}-${data.in_reply_to ?? data.forwardFrom ?? data.subject ?? ''}`
   const signature = account.signature ? `\n\n-- \n${account.signature}` : ''
-  // New messages resume a local draft, so a closed tab does not lose them.
-  const [draft] = useState(() => (data.mode === 'compose' ? loadDraft(draftKey) : null))
+  // Resume a local draft, so a closed dialog or tab does not lose it.
+  const [draft] = useState(() => loadDraft(draftKey))
+  const [initial] = useState(() => ({
+    to: data.to ?? '', cc: data.cc ?? '', subject: data.subject ?? '',
+    body: signature + (data.body ?? ''),
+  }))
   const [to, setTo] = useState(draft?.to ?? data.to ?? '')
   const [cc, setCc] = useState(draft?.cc ?? data.cc ?? '')
   const [bcc, setBcc] = useState(draft?.bcc ?? '')
@@ -65,13 +74,13 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
   const bodyRef = useRef<HTMLTextAreaElement>(null)
 
   const saveDraft = useCallback(() => {
-    if (data.mode !== 'compose') return
-    if (to || cc || bcc || subject || body.trim() !== signature.trim()) {
-      localStorage.setItem(draftKey, JSON.stringify({ to, cc, bcc, subject, body }))
-    } else {
-      localStorage.removeItem(draftKey)
-    }
-  }, [data.mode, draftKey, to, cc, bcc, subject, body, signature])
+    const changed = to !== initial.to || cc !== initial.cc || bcc !== '' ||
+      subject !== initial.subject || body.trim() !== initial.body.trim()
+    try {
+      if (changed) localStorage.setItem(draftKey, JSON.stringify({ to, cc, bcc, subject, body }))
+      else localStorage.removeItem(draftKey)
+    } catch { /* storage full or disabled: the draft lives as long as the dialog */ }
+  }, [draftKey, initial, to, cc, bcc, subject, body])
 
   useEffect(() => {
     const t = setTimeout(saveDraft, 1500)
@@ -114,7 +123,7 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
         to: toList, cc: ccList, bcc: bccList, subject, body,
         in_reply_to: data.in_reply_to, references: data.references,
       }, files)
-      if (data.mode === 'compose') localStorage.removeItem(draftKey)
+      localStorage.removeItem(draftKey)
       onSent()
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Sending failed')
@@ -126,11 +135,11 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
   if (minimized) {
     return (
       <div className="compose-minimized" onClick={() => setMinimized(false)}>
-        <span className="material-icons-outlined" style={{ fontSize: 18 }}>edit</span>
+        <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 18 }}>edit</span>
         <span className="compose-minimized-title">{subject || TITLES[data.mode]}</span>
         <button className="compose-header-btn" aria-label="Close"
                 onClick={e => { e.stopPropagation(); saveDraft(); onClose() }}>
-          <span className="material-icons-outlined" style={{ fontSize: 18 }}>close</span>
+          <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 18 }}>close</span>
         </button>
       </div>
     )
@@ -146,10 +155,10 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
         <span className="compose-title">{TITLES[data.mode]}</span>
         <div className="compose-header-actions">
           <button className="compose-header-btn" onClick={() => setMinimized(true)} aria-label="Minimize">
-            <span className="material-icons-outlined" style={{ fontSize: 18 }}>minimize</span>
+            <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 18 }}>minimize</span>
           </button>
           <button className="compose-header-btn" onClick={() => { saveDraft(); onClose() }} aria-label="Close">
-            <span className="material-icons-outlined" style={{ fontSize: 18 }}>close</span>
+            <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 18 }}>close</span>
           </button>
         </div>
       </div>
@@ -161,21 +170,21 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
         </div>
         <div className="compose-field">
           <label htmlFor="compose-to">To</label>
-          <input id="compose-to" ref={firstField} value={to} onChange={e => setTo(e.target.value)}
-                 placeholder="Recipients" autoComplete="off" />
+          <AddressInput id="compose-to" account={account.id} inputRef={firstField} value={to}
+                        onChange={setTo} placeholder="Recipients" />
           {!showCc && <button className="compose-toggle" onClick={() => setShowCc(true)}>Cc</button>}
           {!showBcc && <button className="compose-toggle" onClick={() => setShowBcc(true)}>Bcc</button>}
         </div>
         {showCc && (
           <div className="compose-field">
             <label htmlFor="compose-cc">Cc</label>
-            <input id="compose-cc" value={cc} onChange={e => setCc(e.target.value)} autoComplete="off" />
+            <AddressInput id="compose-cc" account={account.id} value={cc} onChange={setCc} />
           </div>
         )}
         {showBcc && (
           <div className="compose-field">
             <label htmlFor="compose-bcc">Bcc</label>
-            <input id="compose-bcc" value={bcc} onChange={e => setBcc(e.target.value)} autoComplete="off" />
+            <AddressInput id="compose-bcc" account={account.id} value={bcc} onChange={setBcc} />
           </div>
         )}
         <div className="compose-field">
@@ -189,11 +198,11 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
         <div className="compose-attachments">
           {files.map((f, i) => (
             <div key={i} className="compose-file-chip">
-              <span className="material-icons-outlined" style={{ fontSize: 14 }}>attach_file</span>
+              <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 14 }}>attach_file</span>
               <span className="compose-file-name">{f.name}</span>
               <button className="compose-file-remove" aria-label={`Remove ${f.name}`}
                       onClick={() => setFiles(list => list.filter((_, j) => j !== i))}>
-                <span className="material-icons-outlined" style={{ fontSize: 14 }}>close</span>
+                <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 14 }}>close</span>
               </button>
             </div>
           ))}
@@ -204,14 +213,14 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
           {sending ? 'Sending…' : 'Send'}
         </button>
         <button className="compose-action-btn" onClick={() => fileRef.current?.click()} title="Attach files">
-          <span className="material-icons-outlined" style={{ fontSize: 20 }}>attach_file</span>
+          <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 20 }}>attach_file</span>
         </button>
         <input ref={fileRef} type="file" multiple hidden
                onChange={e => { const list = e.target.files; if (list) setFiles(f => [...f, ...Array.from(list)]); e.target.value = '' }} />
         <div style={{ flex: 1 }} />
         <button className="compose-action-btn" title="Discard"
                 onClick={() => { if (data.mode === 'compose') localStorage.removeItem(draftKey); onClose() }}>
-          <span className="material-icons-outlined" style={{ fontSize: 20 }}>delete</span>
+          <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 20 }}>delete</span>
         </button>
       </div>
     </div>

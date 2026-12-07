@@ -37,6 +37,7 @@ export interface Account {
   signature: string
   sync_enabled: boolean
   save_sent: boolean
+  auth: 'password' | 'oauth'
   created: number
   status: SyncStatus
 }
@@ -340,8 +341,41 @@ export interface AccountUpdate {
   save_sent?: boolean
   imap?: Server
   smtp?: Server
+  /** Stop sending from this account (removes its SMTP server and password). */
+  smtp_off?: boolean
   password?: string
   smtp_password?: string
+}
+
+// --- Google sign-in (OAuth) --------------------------------------------------
+
+export interface OAuthClientConfig {
+  configured: boolean
+  client_id: string
+  source: 'env' | 'file' | null
+  docs: string
+}
+
+export interface OAuthStart {
+  url: string
+  /** redirect: Google sends the browser back here; paste: the person pastes the address. */
+  mode: 'redirect' | 'paste'
+  redirect_uri: string
+}
+
+export const googleConfig = () => get<{ google: OAuthClientConfig }>('/oauth').then(r => r.google)
+export const saveGoogleClient = (clientId: string, clientSecret: string) =>
+  request<OAuthClientConfig>('PUT', '/oauth/google/client', { client_id: clientId, client_secret: clientSecret })
+export const removeGoogleClient = () => request<OAuthClientConfig>('DELETE', '/oauth/google/client')
+export const startGoogleSignIn = (input: { email?: string; name?: string; account_id?: string }) =>
+  post<OAuthStart>('/oauth/google/start', input)
+export const completeGoogleSignIn = (url: string) =>
+  post<{ account: Account; created: boolean }>('/oauth/google/complete', { url })
+
+/** The address Google sent the browser back to, if this page load is one. */
+export function googleReturn(location: { search: string; href: string }): string | null {
+  const params = new URLSearchParams(location.search)
+  return params.get('state') && (params.get('code') || params.get('error')) ? location.href : null
 }
 
 export const updateAccount = (id: string, update: AccountUpdate) =>
@@ -390,6 +424,10 @@ export const getMessage = (account: string, messageId: string) =>
   get<ThreadDetail>(`${acct(account)}/message?id=${encodeURIComponent(messageId)}`)
 
 export const sidebar = (account: string) => get<Sidebar>(`${acct(account)}/sidebar`)
+
+export const addresses = (account: string, q: string) =>
+  get<{ addresses: { name: string; address: string }[] }>(
+    `${acct(account)}/addresses?q=${encodeURIComponent(q)}`).then(r => r.addresses)
 
 export const attachments = (account: string, messageId: string) =>
   get<Attachment[]>(`${acct(account)}/message/attachments?id=${encodeURIComponent(messageId)}`)

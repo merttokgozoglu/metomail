@@ -14,8 +14,9 @@ Read `docs/architecture.md` first, then `docs/development.md`.
   reaches a notmuch query, argv, a response header or markup.
 - Subprocess calls are list-argv with `--` before queries; tag changes go
   through `Notmuch.tag_batch` (stdin, percent-encoded tags).
-- Mail credentials live only in `accounts/<id>/*-password` (0600). Never put
-  them in the database, logs or API responses.
+- Mail credentials live only in `accounts/<id>/*-password` or, for Google
+  sign-in, `accounts/<id>/oauth*.json` (0600). Never put them in the
+  database, logs or API responses; credentials and tokens keep out of `repr`.
 - Folders are the source of truth for `inbox`/`sent`/`draft`/`spam`/
   `deleted`/`archive`; tags follow folders (`maildir.reconcile`). Gmail's
   Inbox is the exception: `inbox` follows the `\Inbox` label (`gmail.py`).

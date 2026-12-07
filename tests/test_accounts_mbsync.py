@@ -217,3 +217,59 @@ def test_tls_keyword_follows_the_installed_isync(monkeypatch: pytest.MonkeyPatch
     assert mbsync.tls_keyword() == "SSLType"
     monkeypatch.setattr(mbsync, "version", lambda: (1, 5))
     assert mbsync.tls_keyword() == "TLSType"
+
+
+# What isync 1.5.1 printed, measured against Dovecot on 2026-12-07; only
+# mbsync's own reports may be classified, never names it prints.
+@pytest.mark.parametrize(
+    ("line", "kind"),
+    [
+        (
+            "IMAP command 'LOGIN <user> <pass>' returned an error: "
+            "[AUTHENTICATIONFAILED] Authentication failed.",
+            "auth_error",
+        ),
+        (
+            "Error: Cannot resolve server 'no-such-host.invalid': Name or service not known",
+            "connect_error",
+        ),
+        ("Cannot connect to dovecot (172.25.0.2:1): Connection refused", "connect_error"),
+        ("No working address found for dovecot", "connect_error"),
+        (
+            "Socket error: secure connect to dovecot (172.25.0.2:143): "
+            "error:0A00010B:SSL routines::wrong version number",
+            "connect_error",
+        ),
+        (
+            "IMAP command 'SELECT \"Lists\"' returned an error: NO [OVERQUOTA] "
+            "Account exceeded command or bandwidth limits",
+            "rate_limit",
+        ),
+        ("*** IMAP Warning *** Password is being sent in the clear", "line"),
+        # Names: folders, the account, paths. Never errors.
+        ("Opening far side box Budget exceeded...", "folder"),
+        ("Opening near side box Too many cooks...", "line"),
+        ("Opening far side box Alerts/Login failed...", "folder"),
+        ("Opening far side box Invalid credentials...", "folder"),
+        ("Channel throttle-test-priority", "channel"),
+        ("Reading configuration file /data/accounts/x-exceeded/mbsyncrc", "line"),
+        # A folder named like an error inside a failing command: only the
+        # server's answer counts.
+        (
+            "IMAP command 'SELECT \"Login failed\"' returned an error: NO Mailbox busy",
+            "error",
+        ),
+    ],
+)
+def test_only_mbsync_reports_are_classified(line: str, kind: str) -> None:
+    assert mbsync.parse_line(line).kind == kind
+
+
+def test_password_accounts_always_log_in_with_a_password(accounts: Accounts) -> None:
+    """With Cyrus SASL's XOAUTH2 plugin installed (for Google sign-in), an
+    mbsyncrc that names no mechanism let isync pick XOAUTH2 whenever the
+    server offered it, and send the app password as a token: Gmail refused,
+    sync stopped (live, 2026-12-07; measured with mbsync --list)."""
+    acct = accounts.save(make(imap=Server("imap.gmail.com", 993, "ssl", "me")), imap_password="pw")
+    text = mbsync.render(acct, accounts)
+    assert "AuthMechs LOGIN" in text and "XOAUTH2" not in text

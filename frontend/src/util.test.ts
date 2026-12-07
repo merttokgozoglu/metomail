@@ -48,3 +48,66 @@ describe('formatting', () => {
     expect(formatDuration(7260)).toBe('2h 1m')
   })
 })
+
+describe('takeSetupCode', () => {
+  it('takes the installer\'s code from the fragment once and clears it', async () => {
+    const { takeSetupCode } = await import('./AuthGate')
+    const replaced: string[] = []
+    const history = { replaceState: (_d: null, _u: string, url: string) => { replaced.push(url) } }
+    const loc = (hash: string) => ({ hash, pathname: '/', search: '?x=1' })
+    expect(takeSetupCode(loc('#setup=Abc_123-xyzQRST'), history)).toBe('Abc_123-xyzQRST')
+    expect(replaced).toEqual(['/?x=1'])
+    expect(takeSetupCode(loc('#other=1&setup=Abc_123-xyzQRST'), history)).toBe('Abc_123-xyzQRST')
+    expect(takeSetupCode(loc(''), history)).toBe('')
+    expect(takeSetupCode(loc('#setup=<script>'), history)).toBe('')
+    expect(takeSetupCode(loc('#setup=short'), history)).toBe('')
+    expect(replaced).toHaveLength(2)
+  })
+})
+
+describe('formatListDate', () => {
+  const now = new Date(2026, 11, 7, 21, 30)          // local time: Mon 7 Dec 2026, 21:30
+  const at = (...a: [number, number, number, number, number]) => new Date(...a).getTime() / 1000
+  it('uses the reader\'s own clock and calendar', async () => {
+    const { formatListDate } = await import('./util')
+    expect(formatListDate(at(2026, 11, 7, 18, 4), now, 'en-GB')).toBe('18:04')
+    expect(formatListDate(at(2026, 11, 6, 23, 59), now, 'en-GB')).toBe('Yest. 23:59')
+    expect(formatListDate(at(2026, 11, 3, 8, 4), now, 'en-GB')).toBe('Thu 08:04')
+    expect(formatListDate(at(2026, 0, 31, 8, 4), now, 'en-GB')).toBe('31 Jan')
+    expect(formatListDate(at(2025, 11, 1, 8, 4), now, 'en-GB')).toBe('1 Dec 2025')
+    expect(formatListDate(0, now)).toBe('')
+  })
+})
+
+describe('undoFor', () => {
+  const folders = { topology: 'folders', roles: { inbox: 'INBOX', archive: 'Archive', sent: 'Sent', trash: 'Trash', spam: 'Junk' } }
+  const gmail = { topology: 'allmail', roles: { inbox: 'INBOX', all: '[Gmail]/All Mail', trash: '[Gmail]/Trash' } }
+  it('puts messages back where they were taken from', async () => {
+    const { undoFor } = await import('./App')
+    expect(undoFor('trash', 'archive', undefined, folders)).toEqual({ action: 'move', folder: 'Archive', source: 'trash' })
+    expect(undoFor('trash', 'sent', undefined, folders)).toEqual({ action: 'move', folder: 'Sent', source: 'trash' })
+    expect(undoFor('spam', 'folder:Projects', undefined, folders)).toEqual({ action: 'move', folder: 'Projects', source: 'spam' })
+    expect(undoFor('move', 'archive', 'Projects', folders)).toEqual({ action: 'move', folder: 'Archive', source: 'folder:Projects' })
+    expect(undoFor('move', 'inbox', 'Projects', folders)).toEqual({ action: 'inbox', source: 'folder:Projects' })
+    expect(undoFor('archive', 'inbox', undefined, folders)).toEqual({ action: 'inbox', source: 'archive' })
+    // Unknown origin (search) and Gmail: as before.
+    expect(undoFor('trash', null, undefined, folders)).toEqual({ action: 'inbox', source: 'trash' })
+    expect(undoFor('trash', 'archive', undefined, gmail)).toEqual({ action: 'inbox', source: 'trash' })
+    expect(undoFor('delete_forever', 'trash', undefined, folders)).toBeNull()
+  })
+})
+
+describe('linkify', () => {
+  it('links http(s) and mailto, leaves the sentence its punctuation, and nothing else', async () => {
+    const { linkify } = await import('./util')
+    expect(linkify('See https://example.org/a?b=1. Thanks')).toEqual(
+      ['See ', { href: 'https://example.org/a?b=1', text: 'https://example.org/a?b=1' }, '. Thanks'])
+    expect(linkify('(mailto:ada@example.org)')).toEqual(
+      ['(', { href: 'mailto:ada@example.org', text: 'mailto:ada@example.org' }, ')'])
+    expect(linkify('https://en.wikipedia.org/wiki/Ada_(name), ok')[0]).toEqual(
+      { href: 'https://en.wikipedia.org/wiki/Ada_(name)', text: 'https://en.wikipedia.org/wiki/Ada_(name)' })
+    expect(linkify('javascript:alert(1) and data:text/html,x')).toEqual(['javascript:alert(1) and data:text/html,x'])
+    expect(linkify('no links here')).toEqual(['no links here'])
+    expect(linkify('a http://x.test b https://y.test')).toHaveLength(4)
+  })
+})

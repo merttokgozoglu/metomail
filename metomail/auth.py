@@ -99,9 +99,9 @@ class Auth:
     def __init__(self, store: Store, enabled: bool = True):
         self.store = store
         self.enabled = enabled
-        self._setup_token: str | None = None
         self._attempts: dict[str, list[float]] = defaultdict(list)
         self._attempts_lock = threading.Lock()
+        self._hash_slots = threading.BoundedSemaphore(4)
 
     # --- password -----------------------------------------------------------
 
@@ -119,10 +119,13 @@ class Auth:
         self.store.set_meta("password_hash", hash_password(password))
         # Every existing session was minted under the old password.
         self.store.execute("DELETE FROM sessions")
-        self._setup_token = None
+        self.store.delete_meta("setup_token")
 
     def check_password(self, password: str) -> bool:
-        return verify_password(password, self.password_hash)
+        # scrypt is meant to be slow; a few at a time keep a burst of requests
+        # from taking every CPU and worker thread.
+        with self._hash_slots:
+            return verify_password(password, self.password_hash)
 
     def _epoch(self) -> str:
         return hashlib.sha256(self.password_hash.encode()).hexdigest()[:16]
@@ -130,12 +133,20 @@ class Auth:
     # --- first-run setup ------------------------------------------------------
 
     def setup_token(self) -> str | None:
-        """The one-time token that allows choosing the first password."""
+        """The one-time token that allows choosing the first password.
+
+        Kept in the store until a password is chosen, so it survives restarts
+        (the code in an earlier log line stays valid) and ``metomail
+        setup-code`` can print it: whoever can read the data directory could
+        set the password with ``metomail set-password`` anyway.
+        """
         if self.has_password:
             return None
-        if self._setup_token is None:
-            self._setup_token = secrets.token_urlsafe(18)
-        return self._setup_token
+        token = self.store.get_meta("setup_token")
+        if not token:
+            token = secrets.token_urlsafe(18)
+            self.store.set_meta("setup_token", token)
+        return token
 
     def check_setup_token(self, token: str) -> bool:
         expected = self.setup_token()
@@ -187,6 +198,26 @@ class Auth:
             else:
                 self._attempts.pop(client, None)
             return len(recent) >= self.MAX_FAILURES
+
+    def begin_attempt(self, client: str) -> bool:
+        """Count an attempt before it is checked; False when locked out.
+
+        Checking first and recording after the slow hash let parallel guesses
+        all pass the check (60 of 60 were evaluated; robustness audit).
+        """
+        now = time.time()
+        with self._attempts_lock:
+            recent = [t for t in self._attempts.get(client, []) if now - t < self.WINDOW]
+            if len(recent) >= self.MAX_FAILURES:
+                self._attempts[client] = recent
+                return False
+            recent.append(now)
+            self._attempts[client] = recent
+            return True
+
+    def succeeded(self, client: str) -> None:
+        with self._attempts_lock:
+            self._attempts.pop(client, None)
 
     def record_failure(self, client: str) -> None:
         with self._attempts_lock:

@@ -4,6 +4,19 @@ import App from './App'
 
 type State = 'loading' | 'setup' | 'login' | 'app' | 'offline'
 
+/** The installer opens `/#setup=<code>`: take the code once, then drop it from
+ *  the address (the fragment never reaches the server). Read at load, not in
+ *  render, so StrictMode's double render cannot lose it. */
+export function takeSetupCode(location: { hash: string; pathname: string; search: string },
+                              history: { replaceState: (data: null, unused: string, url: string) => void }): string {
+  const m = /(?:^#|&)setup=([A-Za-z0-9_-]{8,64})(?:&|$)/.exec(location.hash)
+  if (!m) return ''
+  history.replaceState(null, '', location.pathname + location.search)
+  return m[1]
+}
+
+const SETUP_CODE = typeof window === 'undefined' ? '' : takeSetupCode(window.location, window.history)
+
 export function AuthGate() {
   const [state, setState] = useState<State>('loading')
 
@@ -25,7 +38,7 @@ export function AuthGate() {
   if (state === 'loading') {
     return (
       <div className="login-page">
-        <span className="material-icons-outlined spin" style={{ fontSize: 32, color: 'var(--accent)' }}>sync</span>
+        <span aria-hidden="true" className="material-icons-outlined spin" style={{ fontSize: 32, color: 'var(--accent)' }}>sync</span>
       </div>
     )
   }
@@ -48,7 +61,7 @@ function AuthCard({ subtitle, children, onSubmit }: {
     <div className="login-page">
       <form className="login-card" onSubmit={onSubmit ?? (e => e.preventDefault())}>
         <div className="login-logo">
-          <span className="material-icons-outlined login-logo-icon">mail</span>
+          <span aria-hidden="true" className="material-icons-outlined login-logo-icon">mail</span>
           <span className="login-logo-text">metomail</span>
         </div>
         <p className="login-subtitle">{subtitle}</p>
@@ -64,7 +77,7 @@ function PasswordField({ value, onChange, placeholder, autoComplete, autoFocus }
 }) {
   return (
     <div className="login-field">
-      <span className="material-icons-outlined login-field-icon">lock</span>
+      <span aria-hidden="true" className="material-icons-outlined login-field-icon">lock</span>
       <input type="password" placeholder={placeholder} value={value} autoComplete={autoComplete}
              onChange={e => onChange(e.target.value)} autoFocus={autoFocus} required />
     </div>
@@ -72,7 +85,7 @@ function PasswordField({ value, onChange, placeholder, autoComplete, autoFocus }
 }
 
 function Setup({ onDone }: { onDone: () => void }) {
-  const [token, setToken] = useState('')
+  const [token, setToken] = useState(SETUP_CODE)
   const [password, setPassword] = useState('')
   const [repeat, setRepeat] = useState('')
   const [error, setError] = useState('')
@@ -98,16 +111,19 @@ function Setup({ onDone }: { onDone: () => void }) {
     <AuthCard subtitle="Welcome. Choose the password that protects this mailbox." onSubmit={submit}>
       {error && <div className="login-error">{error}</div>}
       <p className="login-hint">
-        Enter the setup code printed in the server log
-        (<code>docker compose logs metomail</code>).
+        {SETUP_CODE
+          ? 'The installer filled in the setup code.'
+          : <>Enter the setup code printed in the server log, or by{' '}
+              <code>docker exec metomail metomail setup-code</code>.</>}
       </p>
       <div className="login-field">
-        <span className="material-icons-outlined login-field-icon">key</span>
-        <input placeholder="Setup code" value={token} onChange={e => setToken(e.target.value)}
-               autoComplete="one-time-code" autoFocus required spellCheck={false} />
+        <span aria-hidden="true" className="material-icons-outlined login-field-icon">key</span>
+        <input placeholder="Setup code" aria-label="Setup code" value={token}
+               onChange={e => setToken(e.target.value)}
+               autoComplete="one-time-code" autoFocus={!SETUP_CODE} required spellCheck={false} />
       </div>
       <PasswordField value={password} onChange={setPassword} placeholder="New password"
-                     autoComplete="new-password" />
+                     autoComplete="new-password" autoFocus={!!SETUP_CODE} />
       <PasswordField value={repeat} onChange={setRepeat} placeholder="Repeat password"
                      autoComplete="new-password" />
       <button className="login-btn" type="submit" disabled={busy}>

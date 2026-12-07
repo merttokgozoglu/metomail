@@ -50,7 +50,14 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           awk -v v="$version" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md > notes.md
           test -s notes.md || echo "See CHANGELOG.md" > notes.md
+      - name: Installers and their checksums
+        # Served at releases/latest/download/install.sh (and .ps1).
+        run: cp install/install.sh install/install.ps1 . && sha256sum install.sh install.ps1 > SHA256SUMS
       - uses: softprops/action-gh-release@v3
         with:
           body_path: notes.md
           prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            install.sh
+            install.ps1
+            SHA256SUMS

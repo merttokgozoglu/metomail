@@ -18,7 +18,10 @@ account with IMAP server `dovecot`, port `143`, security *None*, user
 
 Dovecot here accepts any user name with that password, and each user gets
 its own empty mailbox with Sent, Drafts, Trash, Junk, Archive and a folder
-with a space in its name.
+with a space in its name. It also offers XOAUTH2 and accepts `devpassword`
+as the bearer token, which is how `tests/integration/test_oauth.py` runs the
+Google sign-in path end to end against a fake token endpoint
+(`tests/fake_google.py`).
 
 ## Backend
 
@@ -31,8 +34,9 @@ pytest                                    # unit tests
 METOMAIL_TEST_IMAP=127.0.0.1:11143 pytest # plus end-to-end tests against the dev Dovecot
 ```
 
-The end-to-end tests (`tests/integration`) need `notmuch` and `mbsync` on the
-machine running pytest and skip themselves otherwise. On macOS, run them in a
+The end-to-end tests (`tests/integration`) need `notmuch` and `mbsync` (with
+Cyrus SASL's XOAUTH2 plugin, `libsasl2-modules-kdexoauth2` on Debian and
+Ubuntu) on the machine running pytest and skip themselves otherwise. On macOS, run them in a
 container:
 
 ```bash
@@ -67,11 +71,24 @@ npm run build
 
 ## Pitfalls
 
-- `mbsync` refuses to send a password over plain IMAP unless `AuthMechs` is
-  set; the generated config does this only for `security: none`.
+- The generated mbsync config always names the mechanism: `LOGIN` for
+  passwords, `XOAUTH2` for Google sign-in. Left unnamed, isync picks the
+  best one the server offers that Cyrus SASL supports, which with the XOAUTH2
+  plugin installed is XOAUTH2 on Gmail: the password goes out as a token and
+  is refused. (Over plain IMAP, mbsync also refuses to send a password
+  without it.)
+- With `AuthMechs XOAUTH2`, isync 1.5 reports a refused token as "IMAP wants
+  more steps despite successful SASL authentication" and then aborts (exit
+  134); a missing SASL plugin shows as "selected SASL mechanism(s) not
+  available". `mbsync.parse_line` maps both.
 - Xapian allows one writer: a `notmuch tag` during `notmuch new` fails at
   once. `metomail/notmuch.py` retries writers briefly.
 - notmuch's `folder:` matches if *any* file of a message is in the folder,
   which is what tag reconciliation relies on for Gmail's duplicate copies.
 - The upstream `dovecot/dovecot:2.3` image is amd64-only; the dev image is
   built from Debian so it runs natively on arm64 as well.
+- Building the image needs BuildKit (`docker buildx`): the web UI stage runs
+  on the build machine's own platform (`--platform=$BUILDPLATFORM`). The
+  legacy builder fails with `failed to parse platform : ""`; Ubuntu's
+  `docker.io` package ships without buildx (`apt install docker-buildx`), or
+  build elsewhere and move the image with `docker save | docker load`.

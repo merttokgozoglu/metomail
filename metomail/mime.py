@@ -42,11 +42,20 @@ INLINE_IMAGE_TYPES = frozenset(
 )
 
 _CID_SRC_RE = re.compile(r"""src\s*=\s*["']cid:([^"']+)["']""", re.IGNORECASE)
-_META_CHARSET_RE = re.compile(r"""<meta\s+charset\s*=\s*["'][^"']*["']\s*/?\s*>""", re.IGNORECASE)
+# `\s*(?:/\s*)?>`, not `\s*/?\s*>`: two optional runs of the same whitespace
+# split a long run in quadratically many ways (robustness audit).
+_META_CHARSET_RE = re.compile(
+    r"""<meta\s+charset\s*=\s*["'][^"']*["']\s*(?:/\s*)?>""", re.IGNORECASE
+)
 _META_CT_RE = re.compile(
-    r"""<meta\s+http-equiv\s*=\s*["']Content-Type["']\s+content\s*=\s*["'][^"']*["']\s*/?\s*>""",
+    r"""<meta\s+http-equiv\s*=\s*["']Content-Type["']\s+content\s*=\s*["'][^"']*["']"""
+    r"""\s*(?:/\s*)?>""",
     re.IGNORECASE,
 )
+# Inline images travel as data: URIs (the sandboxed frame has no cookie to
+# fetch them with); this caps what one message may add, since a sender can
+# reference one image thousands of times (87 KB → 87 MB, robustness audit).
+MAX_INLINED = 10_000_000
 
 
 def safe_media_type(declared: str) -> str:
@@ -103,10 +112,14 @@ def inline_cid_images(body: str, raw: EmailMessage | None, inline_url: Callable[
             data = base64.b64encode(part_bytes(part)).decode("ascii")
             cid_map[cid] = f"data:{ctype};base64,{data}"
 
+    inlined = 0
+
     def repl(m: re.Match[str]) -> str:
+        nonlocal inlined
         cid = m.group(1)
         uri = cid_map.get(cid)
-        if uri:
+        if uri and inlined + len(uri) <= MAX_INLINED:
+            inlined += len(uri)
             return f'src="{html.escape(uri, quote=True)}"'
         return f'src="{html.escape(inline_url(cid), quote=True)}"'
 

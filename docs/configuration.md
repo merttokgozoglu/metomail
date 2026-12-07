@@ -14,6 +14,9 @@ UI and stored in the data directory.
 | `METOMAIL_AUTH` | `true` | Set to `false` to disable the login. Only loopback host names (`localhost`, `127.0.0.1`) are then accepted, to stop DNS-rebinding attacks. Never expose such an instance. |
 | `METOMAIL_TRANSLATE_URL` | unset | A [LibreTranslate](https://libretranslate.com)-compatible server. When set, messages can be translated; the text of a translated message is sent there. |
 | `METOMAIL_TRANSLATE_KEY` | unset | API key for that server, if it needs one. |
+| `METOMAIL_GOOGLE_CLIENT_ID` | unset | Google OAuth client for "Sign in with Google" ([oauth.md](oauth.md)). When set, it replaces the client entered in the UI, which becomes read-only. |
+| `METOMAIL_GOOGLE_CLIENT_SECRET` | unset | That client's secret. |
+| `METOMAIL_FRONTEND_DIR` | `/app/web` in the container; unset otherwise | The built web UI (`frontend/dist`). Without one only the API is served, and the log says so. |
 | `METOMAIL_LOG_LEVEL` | `info` | `debug`, `info`, `warning` or `error`. |
 
 ## The data directory
@@ -21,17 +24,21 @@ UI and stored in the data directory.
 ```
 /data
 ├── metomail.db              settings, sessions, accounts, queued changes (SQLite)
+├── oauth/google.json         Google OAuth client entered in the UI, mode 0600
 ├── accounts/<id>/
-│   ├── imap-password        mode 0600
+│   ├── imap-password        mode 0600 (password sign-in)
 │   ├── smtp-password        mode 0600, only if different
+│   ├── oauth.json           mode 0600 (Google sign-in): refresh token and its client
+│   ├── oauth-token.json     mode 0600, the current access token
 │   ├── mbsyncrc             generated on every sync
 │   └── notmuch-config       generated on every sync
 └── mail/<id>/               Maildir, one folder per IMAP folder
     └── .notmuch/            the search index for this account
 ```
 
-Passwords for your mail accounts are stored in plain files readable only by
-the metomail process, because mbsync and SMTP need them in clear text. Treat
+Passwords and Google sign-in tokens for your mail accounts are stored in
+plain files readable only by the metomail process, because mbsync and SMTP
+need them in clear text. Treat
 the data directory like the mailbox it contains: back it up, and keep it on a
 disk only you can read. See [deployment.md](deployment.md#backups).
 
@@ -44,3 +51,7 @@ docker compose exec metomail metomail --version
 
 `set-password` reads the new password from the terminal, or from standard
 input when piped. Changing the password signs out every session.
+
+`metomail oauth-token <data>/accounts/<id>` prints a fresh access token for an
+account that signs in with Google. mbsync runs it as its `PassCmd`; you never
+need to.

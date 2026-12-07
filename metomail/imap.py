@@ -23,14 +23,40 @@ import logging
 import re
 import socket
 import ssl
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
 from metomail.accounts import Server
+from metomail.credentials import Bearer, Credential, as_credential, xoauth2
 
 log = logging.getLogger("metomail.imap")
 
 TIMEOUT = 20
+# Python applies a socket timeout to a whole sendall(), not to each pause, so
+# an upload needs time in proportion to its size: this assumes the uplink
+# moves at least 50 kB/s.
+MIN_UPLOAD_RATE = 50_000
+
+
+def upload_timeout(size: int) -> float:
+    """Seconds to allow for sending ``size`` bytes."""
+    return float(max(TIMEOUT, size / MIN_UPLOAD_RATE))
+
+
+@contextlib.contextmanager
+def socket_timeout(sock: Any, seconds: float) -> Iterator[None]:
+    """Temporarily give ``sock`` another timeout (no-op without a socket)."""
+    if not hasattr(sock, "settimeout"):
+        yield
+        return
+    previous = sock.gettimeout()
+    sock.settimeout(seconds)
+    try:
+        yield
+    finally:
+        sock.settimeout(previous)
+
 
 SPECIAL_USE = {
     "\\sent": "sent",
@@ -183,8 +209,12 @@ def encode_mutf7(name: str) -> str:
 # --- connecting ---------------------------------------------------------------
 
 
-def connect(server: Server, password: str, timeout: int = TIMEOUT) -> imaplib.IMAP4:
-    """Open an authenticated IMAP connection, or raise ImapError."""
+def connect(server: Server, password: str | Credential, timeout: int = TIMEOUT) -> imaplib.IMAP4:
+    """Open an authenticated IMAP connection, or raise ImapError.
+
+    ``password`` is a password, or a ``Bearer`` token sent with SASL XOAUTH2.
+    """
+    credential = as_credential(password)
     context = ssl.create_default_context()
     try:
         conn: imaplib.IMAP4
@@ -209,17 +239,37 @@ def connect(server: Server, password: str, timeout: int = TIMEOUT) -> imaplib.IM
     except imaplib.IMAP4.error as exc:
         raise ImapError(f"The server refused the connection: {exc}", "protocol") from exc
 
+    if isinstance(credential, Bearer) and "AUTH=XOAUTH2" not in {
+        str(c).upper() for c in conn.capabilities
+    }:
+        _logout(conn)
+        raise ImapError("This server does not offer OAuth sign-in (XOAUTH2)", "protocol")
     try:
-        conn.login(server.username, password)
+        if isinstance(credential, Bearer):
+            _authenticate_xoauth2(conn, server.username, credential.token)
+        else:
+            conn.login(server.username, credential.value)
+    except imaplib.IMAP4.abort as exc:
+        with contextlib.suppress(Exception):
+            conn.logout()
+        raise ImapError(f"The connection to {server.host} broke during login", "network") from exc
     except imaplib.IMAP4.error as exc:
         with contextlib.suppress(Exception):
             conn.logout()
         text = str(exc)
+        if isinstance(credential, Bearer):
+            raise ImapError(
+                "The server refused the sign-in token. Sign in with Google again; if that "
+                "does not help, check that IMAP is enabled in Gmail's settings.",
+                "auth",
+            ) from exc
         if "PRIVACYREQUIRED" in text or "plaintext" in text.lower():
             raise ImapError("The server requires an encrypted connection for login", "tls") from exc
+        said = server_text(exc)
         raise ImapError(
             "Login failed. Check the user name and password; providers such as Gmail, "
-            "iCloud, Yahoo and Fastmail require an app password.",
+            "iCloud, Yahoo and Fastmail require an app password."
+            + (f" The server said: {said}" if said else ""),
             "auth",
         ) from exc
     # Servers may advertise more after login than before it; Gmail lists ENABLE
@@ -233,6 +283,37 @@ def connect(server: Server, password: str, timeout: int = TIMEOUT) -> imaplib.IM
             )
             conn.capabilities = tuple(raw.upper().split())
     return conn
+
+
+def server_text(exc: BaseException) -> str:
+    """The server's own words from an imaplib error, made safe to show.
+
+    It often says what is wrong ("IMAP access is disabled", an [ALERT]) where
+    our message can only guess.
+    """
+    raw = exc.args[0] if exc.args else ""
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+    if text.startswith(("b'", 'b"')) and text[-1:] in ("'", '"'):
+        text = text[2:-1]
+    text = "".join(c if c.isprintable() else " " for c in text)
+    return " ".join(text.split())[:200]
+
+
+def _authenticate_xoauth2(conn: imaplib.IMAP4, user: str, token: str) -> None:
+    if "AUTH=XOAUTH2" not in {str(c).upper() for c in conn.capabilities}:
+        raise imaplib.IMAP4.error("the server does not offer AUTH=XOAUTH2")
+    sent = False
+
+    def answer(challenge: bytes) -> bytes:
+        nonlocal sent
+        if not sent:
+            sent = True
+            return xoauth2(user, token)
+        # A second challenge is the server's error report (base64 JSON); SASL
+        # wants an empty reply, after which the server answers NO.
+        return b""
+
+    conn.authenticate("XOAUTH2", answer)
 
 
 def _logout(conn: imaplib.IMAP4) -> None:
@@ -374,7 +455,7 @@ def resolve_roles(
     return roles, topology, provider
 
 
-def probe(server: Server, password: str) -> ProbeResult:
+def probe(server: Server, password: str | Credential) -> ProbeResult:
     conn = connect(server, password)
     try:
         caps = [c.decode() if isinstance(c, bytes) else str(c) for c in conn.capabilities]
@@ -432,13 +513,18 @@ class WriteClient:
     real Gmail account in CI (there is none); see tests/test_gmail_ops.py.
     """
 
-    def __init__(self, server: Server, password: str, all_mail: str | None = None):
+    def __init__(self, server: Server, password: str | Credential, all_mail: str | None = None):
         self.conn = connect(server, password)
         self.caps = {str(c).upper() for c in self.conn.capabilities}
         self.gmail = "X-GM-EXT-1" in self.caps
         self.all_mail = all_mail
         self.selected: str | None = None
         self._known: set[str] = set()
+        # Messages their Message-ID cannot find on the server (none, one
+        # notmuch normalised, raw 8-bit bytes): Message-ID → server folder →
+        # (UIDVALIDITY, UID) from mbsync's state, or None when ambiguous.
+        self.uids: dict[str, dict[str, tuple[int, int] | None]] = {}
+        self._validity: dict[str, int] = {}
 
     def close(self) -> None:
         _logout(self.conn)
@@ -456,6 +542,10 @@ class WriteClient:
             return True
         typ, _ = self.conn.select(_quote_mailbox(folder))
         self.selected = folder if typ == "OK" else None
+        if typ == "OK":
+            raw = self.conn.untagged_responses.get("UIDVALIDITY", [b""])[-1]
+            text = raw.decode() if isinstance(raw, bytes) else str(raw or "")
+            self._validity[folder] = int(text) if text.strip().isdigit() else 0
         return typ == "OK"
 
     def ensure(self, folder: str) -> None:
@@ -488,6 +578,9 @@ class WriteClient:
         return data[0].split()
 
     def _locate(self, sources: list[str], message_id: str) -> tuple[str, bytes] | str:
+        known = self.uids.get(message_id)
+        if known is not None:
+            return self._locate_by_uid(sources, known)
         for source in sources:
             if not self.select(source):
                 continue
@@ -502,6 +595,32 @@ class WriteClient:
                 )
                 return Outcome.AMBIGUOUS
             return source, uids[0]
+        return Outcome.ABSENT
+
+    def _locate_by_uid(
+        self, sources: list[str], known: dict[str, tuple[int, int] | None]
+    ) -> tuple[str, bytes] | str:
+        for source in sources:
+            if source not in known:
+                continue
+            where = known[source]
+            if where is None:
+                log.warning(
+                    "Not touching a message with several copies in %s", decode_mutf7(source)
+                )
+                return Outcome.AMBIGUOUS
+            if not self.select(source):
+                continue
+            validity, uid = where
+            if self._validity.get(source) != validity:
+                # The folder was rebuilt on the server: these UIDs mean other messages.
+                log.warning(
+                    "UIDVALIDITY of %s changed; not using stored UIDs", decode_mutf7(source)
+                )
+                continue
+            typ, data = self.conn.uid("SEARCH", "UID", str(uid))
+            if typ == "OK" and data and data[0] and str(uid).encode() in data[0].split():
+                return source, str(uid).encode()
         return Outcome.ABSENT
 
     # --- writing -------------------------------------------------------------
@@ -552,7 +671,8 @@ class WriteClient:
 
     def append(self, folder: str, raw: bytes, flags: str = "(\\Seen)") -> None:
         self.ensure(folder)
-        typ, data = self.conn.append(_quote_mailbox(folder), flags, None, raw)
+        with socket_timeout(self.conn.sock, upload_timeout(len(raw))):
+            typ, data = self.conn.append(_quote_mailbox(folder), flags, None, raw)
         if typ != "OK":
             raise ImapError(f"The server refused to store the message: {data}", "protocol")
 
