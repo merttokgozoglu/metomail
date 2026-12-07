@@ -21,6 +21,8 @@ import logging
 import os
 import re
 import subprocess
+import sys
+import threading
 import time
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -151,6 +153,8 @@ class Notmuch:
             return json.loads(out)
         except json.JSONDecodeError as exc:
             raise NotmuchError(f"notmuch {args[0]} returned invalid JSON") from exc
+        except RecursionError:
+            return _loads_deep(out, args[0])
 
     # --- database ---------------------------------------------------------
 
@@ -276,6 +280,29 @@ class Notmuch:
                 lines.append(" ".join(changes) + " -- " + query)
         if lines:
             self.run("tag", "--batch", stdin=("\n".join(lines) + "\n").encode(), check=True)
+
+
+_DEEP = threading.Lock()
+DEEP_JSON_LIMIT = 10_000
+
+
+def _loads_deep(text: str | bytes, command: str) -> Any:
+    """JSON nested deeper than the recursion limit, within a bound.
+
+    Before Python 3.12 the json decoder stops at the recursion limit (1,000):
+    notmuch's output for a 600-message reply chain or deeply nested MIME, both
+    a sender's to make, went past it (CI on 3.11). Beyond the bound it is an
+    error, never a crash.
+    """
+    with _DEEP:
+        previous = sys.getrecursionlimit()
+        sys.setrecursionlimit(max(previous, DEEP_JSON_LIMIT))
+        try:
+            return json.loads(text)
+        except RecursionError as exc:
+            raise NotmuchError(f"notmuch {command} output is nested too deeply to read") from exc
+        finally:
+            sys.setrecursionlimit(previous)
 
 
 def flatten(tree: Any) -> list[dict[str, Any]]:

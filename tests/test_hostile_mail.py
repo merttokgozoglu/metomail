@@ -6,6 +6,7 @@ From the robustness audit (2026-12-07); each test failed before its fix.
 from __future__ import annotations
 
 import base64
+import contextlib
 import os
 import shutil
 import time
@@ -179,3 +180,16 @@ def test_snippets_read_only_the_newest_message_of_each_thread(
     monkeypatch.setattr(svc.nm, "json", spy)
     assert svc.snippets([row["thread"]]) == {row["thread"]: "message number 4"}
     assert len(shown) == 1 and "t4@x.test" in shown[0] and "t0@x.test" not in shown[0]
+
+
+def test_json_nested_beyond_the_bound_is_an_error_not_a_crash() -> None:
+    import sys
+
+    from metomail import notmuch
+    from metomail.notmuch import NotmuchError
+
+    limit = sys.getrecursionlimit()
+    text = "[" * 50_000 + "]" * 50_000
+    with contextlib.suppress(NotmuchError):  # decoded, or refused: never a crash
+        notmuch._loads_deep(text, "show")
+    assert sys.getrecursionlimit() == limit
