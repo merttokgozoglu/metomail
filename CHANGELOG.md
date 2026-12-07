@@ -6,7 +6,7 @@ All notable changes to metomail are documented here. The format follows
 
 ## [Unreleased]
 
-## [1.0.0]
+## [1.0.0] - 2026-12-07
 
 First public release. metomail was developed privately before this; this
 release is a rewrite of that work around accounts that are set up in the
@@ -46,3 +46,6 @@ browser and work with any IMAP server.
   themselves; per-account signatures.
 - One container image for amd64 and arm64; configuration by environment
   variables; all state in one data volume.
+
+[Unreleased]: https://github.com/merttokgozoglu/metomail/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/merttokgozoglu/metomail/releases/tag/v1.0.0
