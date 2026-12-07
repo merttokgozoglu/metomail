@@ -79,3 +79,13 @@ jobs:
           for i in $(seq 1 30); do curl -fsS http://127.0.0.1:9700/api/health && break; sleep 1; done
           curl -fsS http://127.0.0.1:9700/ | grep -q '<div id="root">'
           docker logs mm 2>&1 | grep -q 'setup code'
+      # The release builds arm64 too, under emulation; build it here so a
+      # break shows up before a tag does.
+      - uses: docker/setup-qemu-action@v4
+      - name: Build for arm64
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/arm64
+          tags: metomail:ci-arm64
+          cache-from: type=gha

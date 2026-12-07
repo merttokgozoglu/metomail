@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
 
 # --- web UI -------------------------------------------------------------------
-FROM node:26-slim AS web
+# Static files, the same for every architecture: build them once, natively.
+# (Node under QEMU's arm64 emulation dies with SIGILL in `npm ci`.)
+FROM --platform=$BUILDPLATFORM node:26-slim AS web
 WORKDIR /web
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
