@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import type { Thread } from './api'
+import type { SyncStatus, Thread } from './api'
 import { LabelPicker } from './LabelPicker'
+import { StatusDot } from './Sidebar'
 import { ThreadList } from './ThreadList'
 
 afterEach(cleanup)
@@ -81,5 +82,36 @@ describe('Keyboard reach', () => {
     expect(rows[1].getAttribute('tabindex')).toBe('-1')
     fireEvent.focus(rows[1])
     expect(onCursor).toHaveBeenCalledWith(1)
+  })
+})
+
+describe('StatusDot', () => {
+  const status = (over: Partial<SyncStatus>): SyncStatus => ({
+    state: 'idle', phase: '', folder: '', pulled: 0, remote_total: 0, elapsed_seconds: 0,
+    last_success: 1, error: '', error_kind: '', rate_limited: false, pending: 0, ...over,
+  })
+  it('warns after a partial sync, which used to show nothing', () => {
+    const error = 'Some messages could not be synced; will retry. (Junk: message too large)'
+    render(<StatusDot status={status({ error, error_kind: 'partial' })} />)
+    expect(screen.getByRole('img', { name: error }).className).toContain('warning')
+  })
+  it('shows failures as errors and a clean idle as nothing', () => {
+    render(<StatusDot status={status({ state: 'error', error: 'Cannot resolve server', error_kind: 'server' })} />)
+    expect(screen.getByRole('img', { name: /Sync failed: Cannot resolve server/ }).className).toContain('error')
+    cleanup()
+    const { container } = render(<StatusDot status={status({})} />)
+    expect(container.innerHTML).toBe('')
+  })
+})
+
+describe('LabelPicker note', () => {
+  it('says labels stay local on servers without labels, and not on Gmail', () => {
+    render(<LabelPicker x={0} y={0} labels={['Work']} applied={new Set()} localOnly
+                        onApply={() => {}} onClose={() => {}} />)
+    expect(screen.getByText(/Labels stay in metomail/)).toBeTruthy()
+    cleanup()
+    render(<LabelPicker x={0} y={0} labels={['Work']} applied={new Set()}
+                        onApply={() => {}} onClose={() => {}} />)
+    expect(screen.queryByText(/Labels stay in metomail/)).toBeNull()
   })
 })

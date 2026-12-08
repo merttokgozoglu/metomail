@@ -92,3 +92,41 @@ def test_the_sync_stream_ends_after_sign_out(
     assert not ended.is_set()
     app_client.post("/api/auth/logout")
     assert ended.wait(10), "the stream kept going after sign-out"
+
+
+def test_background_thread_counts_are_bounded(tmp_path: Path) -> None:
+    """Every list load of a big mailbox started another slow notmuch count, with
+    no limit; now one per query and BACKGROUND_COUNTS at once."""
+    from metomail import service
+
+    svc = _svc(tmp_path)
+    release = threading.Event()
+    lock = threading.Lock()
+    running = {"now": 0, "most": 0, "started": 0}
+
+    class SlowCounts:
+        def count(self, query: str, threads: bool = False, include_excluded: bool = False) -> int:
+            if not threads:
+                return 5_000  # big enough to count threads in the background
+            with lock:
+                running["now"] += 1
+                running["started"] += 1
+                running["most"] = max(running["most"], running["now"])
+            release.wait(5)
+            with lock:
+                running["now"] -= 1
+            return 1_234
+
+    svc.nm = SlowCounts()  # type: ignore[assignment]
+    for _ in range(20):
+        for q in ("tag:inbox", "tag:a", "tag:b", "tag:c"):
+            assert svc._count_threads(q, False) == (5_000, False)
+    time.sleep(0.2)
+    assert running["started"] == service.BACKGROUND_COUNTS
+    assert running["most"] <= service.BACKGROUND_COUNTS
+    release.set()
+    deadline = time.monotonic() + 5
+    while svc._counting and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not svc._counting
+    assert svc._count_threads("tag:inbox", False) == (1_234, True)  # cached for next time

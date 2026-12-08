@@ -36,8 +36,9 @@ const LEAVE_TO: Partial<Record<Action, string>> = { archive: 'archive', trash: '
 /** What undoes ``action`` taken in view ``source``: put the messages back in the
  *  folder they were taken from. That used to be the Inbox whatever the view, so
  *  undoing a trash in Archive or Sent filed the mail into the Inbox (product
- *  audit). Gmail's labels and search results keep the Inbox: where a message
- *  came from is not known there. */
+ *  audit). Folder accounts use undoFromOrigins instead when the server reports
+ *  where each message came from; this is the fallback, and Gmail's labels and
+ *  searches keep the Inbox: where a message came from is not known there. */
 export function undoFor(action: Action, source: string | null, folder: string | undefined,
                         account: { topology: string; roles: Record<string, string> }):
     { action: Action; folder?: string; source: string | null } | null {
@@ -49,6 +50,23 @@ export function undoFor(action: Action, source: string | null, folder: string | 
   if (action === 'move' && source === 'inbox') return { action: 'inbox', source: now }
   const undo = UNDO[action]
   return undo ? { action: undo[0], source: undo[1] } : null
+}
+/** Undo for a folder account from what the server reports: each message goes
+ *  back to the folder it was taken from, searches included. One step per origin,
+ *  in batches the API accepts. */
+export function undoFromOrigins(action: Action, folder: string | undefined, origins: api.Origin[]):
+    { action: Action; folder?: string; source: string; message_ids: string[] }[] | null {
+  const now = action === 'move' ? (folder ? `folder:${folder}` : null) : (LEAVE_TO[action] ?? null)
+  if (!now || !origins.length) return null
+  const steps: { action: Action; folder?: string; source: string; message_ids: string[] }[] = []
+  for (const o of origins) {
+    for (let i = 0; i < o.message_ids.length; i += 1000) {
+      const message_ids = o.message_ids.slice(i, i + 1000)
+      steps.push(o.role === 'inbox' ? { action: 'inbox', source: now, message_ids }
+                                    : { action: 'move', folder: o.folder, source: now, message_ids })
+    }
+  }
+  return steps
 }
 const DONE: Partial<Record<Action, string>> = {
   archive: 'Archived', trash: 'Moved to Trash', spam: 'Marked as spam', inbox: 'Moved to Inbox',
@@ -313,7 +331,7 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
         !confirm(`Delete ${items.length} conversation(s) forever? This cannot be undone.`)) return
     const sel = selectionOf(items)
     const source = view && (SOURCE_VIEWS.has(view) || view.startsWith('folder:')) ? view : null
-    let outcome: { messages: number; skipped: number }
+    let outcome: api.ActOutcome
     try {
       outcome = await api.act(aid, action, sel, folder, source)
     } catch (e) { return fail(e) }
@@ -341,8 +359,16 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
         .catch(() => {})
     }
     refreshSidebar()
-    const undoIt = undoFor(action, source, folder, account)
-    const undoAct = undoIt && (() => api.act(aid, undoIt.action, sel, undoIt.folder, undoIt.source))
+    const steps = account.topology === 'folders' && outcome.origins?.length
+      ? undoFromOrigins(action, folder, outcome.origins) : null
+    const undoIt = steps ? null : undoFor(action, source, folder, account)
+    const undoAct = steps
+      ? async () => {
+          for (const s of steps) {
+            await api.act(aid, s.action, { thread_ids: [], message_ids: s.message_ids }, s.folder, s.source)
+          }
+        }
+      : undoIt && (() => api.act(aid, undoIt.action, sel, undoIt.folder, undoIt.source))
     if (DONE[action]) {
       notify({ text: `${DONE[action]}: ${outcome.messages} message${outcome.messages === 1 ? '' : 's'}`,
                undo: undoAct ? async () => { await undoAct(); refresh() } : undefined })
@@ -478,6 +504,9 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
   const allChecked = threads.length > 0 && threads.every(t => checked.has(t.thread_id))
   const inTrash = query === 'tag:deleted'
   const inSpam = query === 'tag:spam'
+  const selectedThreads = threads.filter(t => checked.has(t.thread_id))
+  const selectedInInbox = selectedThreads.some(t => t.tags.includes('inbox'))
+  const selectedOutside = selectedThreads.some(t => !t.tags.includes('inbox'))
   const hiddenLabels = new Set((sidebar?.labels ?? []).filter(l => l.message_visibility === 'hide')
                                                        .map(l => l.name))
   const labelNames = (sidebar?.labels ?? []).map(l => l.name)
@@ -577,9 +606,16 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
                     </button>
                   ) : (
                     <>
-                      {!inTrash && !inSpam && <ToolButton icon="archive" title="Archive (e)" onClick={() => perform('archive')} />}
+                      {/* As in the conversation view: Archive for what is in the Inbox, Move
+                          to Inbox for the rest. Archive used to be the only choice, and in
+                          Archive or a search it did nothing to mail outside the Inbox. */}
+                      {!inTrash && !inSpam && selectedInInbox &&
+                        <ToolButton icon="archive" title="Archive (e)" onClick={() => perform('archive')} />}
+                      {!inTrash && !inSpam && selectedOutside &&
+                        <ToolButton icon="move_to_inbox" title="Move to Inbox" onClick={() => perform('inbox')} />}
+                      {inTrash && <ToolButton icon="restore_from_trash" title="Restore to Inbox" onClick={() => perform('inbox')} />}
                       {inSpam && <ToolButton icon="report_off" title="Not spam" onClick={() => perform('not_spam')} />}
-                      {!inSpam && <ToolButton icon="report" title="Spam (!)" onClick={() => perform('spam')} />}
+                      {!inSpam && <ToolButton icon="report" title="Report spam (!)" onClick={() => perform('spam')} />}
                       {inTrash
                         ? <ToolButton icon="delete_forever" title="Delete forever" onClick={() => perform('delete_forever')} />
                         : <ToolButton icon="delete" title="Delete (#)" onClick={() => perform('trash')} />}
@@ -653,6 +689,7 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
       {picker && (
         <LabelPicker
           x={picker.x} y={picker.y} labels={labelNames}
+          localOnly={account.topology !== 'allmail' || !account.gmail_labels}
           applied={new Set(threads.filter(t => picker.ids.includes(t.thread_id))
                                   .flatMap(t => t.tags))}
           onApply={async (add, remove) => {

@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from metomail import smtp
 from metomail.actions import ACTIONS, ActionError, Actions
 from metomail.api import ctx_of, service_of
+from metomail.maildir import role_folder
 from metomail.mime import INLINE_IMAGE_TYPES
 from metomail.notmuch import id_query
 from metomail.query import MAX_QUERY_LENGTH
@@ -205,7 +206,14 @@ def action(account_id: str, body: ActionBody, request: Request) -> dict[str, Any
     except ActionError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     svc.invalidate_counts()
-    return {"ok": True, "messages": result.done, "skipped": result.skipped}
+    # Where each moved message was taken from, so Undo can put it back there,
+    # also from a search (folder accounts; Gmail moves report none).
+    role_of = {role_folder(svc.account, r): r for r in svc.account.roles}
+    origins = [
+        {"folder": folder, "role": role_of.get(folder), "message_ids": ids}
+        for folder, ids in result.origins.items()
+    ]
+    return {"ok": True, "messages": result.done, "skipped": result.skipped, "origins": origins}
 
 
 @router.post("/accounts/{account_id}/labels/apply")

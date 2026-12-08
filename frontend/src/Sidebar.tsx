@@ -156,11 +156,17 @@ function Item({ icon, label, count, active, dimmed, muted, onClick, onContextMen
   )
 }
 
-function StatusDot({ status }: { status?: SyncStatus }) {
+/** Sync state next to the account. A partial sync (some folder or message
+ *  failed, the rest arrived) used to show nothing at all; it gets a warning. */
+export function StatusDot({ status }: { status?: SyncStatus }) {
   if (!status) return null
   if (status.state === 'error') {
-    return <span className="status-dot error" title={status.error}>!</span>
+    return <span className="status-dot error" role="img" aria-label={`Sync failed: ${status.error}`}
+                 title={status.error}>!</span>
   }
   if (status.state === 'syncing') return <span className="status-dot syncing" title="Syncing" />
+  if (status.error_kind === 'partial' && status.error) {
+    return <span className="status-dot warning" role="img" aria-label={status.error} title={status.error}>!</span>
+  }
   return null
 }

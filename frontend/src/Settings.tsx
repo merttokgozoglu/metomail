@@ -151,7 +151,8 @@ function Accounts({ accounts, onAccountsChanged, onAddAccount }: Props) {
             <span aria-hidden="true" className="material-icons-outlined">{a.topology === 'allmail' ? 'mark_email_read' : 'mail'}</span>
             <span className="grow">
               <strong>{a.email}</strong>
-              <span className="muted small"> · {a.imap.host}{a.status?.state === 'error' ? ' · sync failing' : ''}</span>
+              <span className="muted small"> · {a.imap.host}{a.status?.state === 'error' ? ' · sync failing'
+                : a.status?.error_kind === 'partial' ? ' · some messages not syncing' : ''}</span>
             </span>
             <span aria-hidden="true" className="material-icons-outlined">{editing === a.id ? 'expand_less' : 'expand_more'}</span>
           </button>
@@ -245,7 +246,7 @@ function AccountEditor({ account, google, onChanged }: {
           </>
         )}
         <label className="field">
-          <span>{account.auth === 'oauth' ? 'Use an app password instead' : 'New password (app password)'}</span>
+          <span>{account.auth === 'oauth' ? 'Use an app password instead' : 'New password'}</span>
           <input type="password" value={password} autoComplete="new-password"
                  onChange={e => setPassword(e.target.value)} /></label>
         <div className="form-actions">

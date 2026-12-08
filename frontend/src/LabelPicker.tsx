@@ -7,10 +7,12 @@ interface Props {
   applied: Set<string>
   onApply: (add: string[], remove: string[]) => void
   onClose: () => void
+  /** Labels stay in metomail: plain IMAP has no labels (only Gmail's reach the server). */
+  localOnly?: boolean
 }
 
 /** Choose labels for the selected conversations, or create a new one. */
-export function LabelPicker({ x, y, labels, applied, onApply, onClose }: Props) {
+export function LabelPicker({ x, y, labels, applied, onApply, onClose, localOnly }: Props) {
   const [filter, setFilter] = useState('')
   const [state, setState] = useState<Record<string, boolean>>(
     () => Object.fromEntries(labels.map(l => [l, applied.has(l)])))
@@ -48,6 +50,11 @@ export function LabelPicker({ x, y, labels, applied, onApply, onClose }: Props) 
           {fresh && <div className="label-picker-new">Create “{filter.trim()}”</div>}
           {!shown.length && !fresh && <div className="muted small">No labels yet.</div>}
         </div>
+        {localOnly && (
+          <div className="muted small label-picker-note">
+            Labels stay in metomail; this server has none. Use Move to file into a server folder.
+          </div>
+        )}
         <div className="form-actions">
           <button className="btn-secondary" onClick={onClose}>Cancel</button>
           <button className="btn-primary" onClick={apply}>Apply</button>

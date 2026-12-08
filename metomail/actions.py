@@ -90,6 +90,8 @@ class Result:
     def __init__(self) -> None:
         self.done = 0
         self.skipped = 0  # left alone because the copy to act on was ambiguous
+        # Local folder each moved message was taken from, for an exact undo.
+        self.origins: dict[str, list[str]] = {}
 
 
 class Actions:
@@ -266,6 +268,13 @@ class Actions:
         """Queue a server move of the chosen copy of each message to ``dest``."""
         groups: dict[str, list[str]] = {}
         for mid, copies in self._copies(ids).items():
+            if source is not None and source not in copies:
+                # No file there yet: the move that takes it there may still be
+                # queued, or applied with mbsync yet to follow. An undo right
+                # after a trash found nothing and did nothing. As in _do_inbox,
+                # the server decides: it moves the copy in ``source`` or reports
+                # it absent.
+                copies = copies | {source}
             picked = self._pick(copies, source, {dest}, result)
             if picked:
                 groups.setdefault(picked, []).append(mid)
@@ -279,6 +288,7 @@ class Actions:
                 record_role=record_role,
             )
             result.done += len(group)
+            result.origins.setdefault(from_folder, []).extend(group)
 
     # --- flag actions (Maildir flags; mbsync pushes them) ------------------------
 

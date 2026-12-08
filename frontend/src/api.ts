@@ -440,10 +440,13 @@ export const rawMessageUrl = (account: string, messageId: string) =>
 
 /** `source` is the view the action was taken in ("inbox", "archive", "sent",
  * "drafts", "spam", "trash" or "folder:<name>"); only copies there move. */
+/** The folder a moved message was taken from (folder accounts), for an exact undo. */
+export interface Origin { folder: string; role: string | null; message_ids: string[] }
+export interface ActOutcome { ok: boolean; messages: number; skipped: number; origins?: Origin[] }
+
 export const act = (account: string, action: Action, selection: Selection, folder?: string,
                     source?: string | null) =>
-  post<{ ok: boolean; messages: number; skipped: number }>(`${acct(account)}/actions`,
-                                          { action, folder, source: source ?? null, ...selection })
+  post<ActOutcome>(`${acct(account)}/actions`, { action, folder, source: source ?? null, ...selection })
 
 export const applyLabels = (account: string, selection: Selection, add: string[], remove: string[]) =>
   post(`${acct(account)}/labels/apply`, { ...selection, add, remove })

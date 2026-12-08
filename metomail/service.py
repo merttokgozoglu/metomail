@@ -73,6 +73,7 @@ VIEWS: tuple[tuple[str, str, str, str, str | None, bool], ...] = (
 )
 
 SIZE_SCAN_FILES = 50_000
+BACKGROUND_COUNTS = 2  # slow thread counts running at once, per account
 
 
 class AccountService:
@@ -90,6 +91,7 @@ class AccountService:
         self._kick = kick
         self._counts: dict[str, tuple[float, int]] = {}
         self._counts_lock = threading.Lock()
+        self._counting: set[str] = set()  # background thread counts in flight
         self._folders: tuple[float, list[str]] | None = None
 
     # --- plumbing ------------------------------------------------------------
@@ -199,6 +201,9 @@ class AccountService:
                 exact = self.nm.count(query, threads=True, include_excluded=include_excluded)
             except NotmuchError:
                 return
+            finally:
+                with self._counts_lock:
+                    self._counting.discard(key)
             if exact == 0 and estimate > 0:
                 return  # counted against a database in flux; keep estimating
             with self._counts_lock:
@@ -207,7 +212,19 @@ class AccountService:
                     for k in sorted(self._counts, key=lambda k: self._counts[k][0])[:100]:
                         del self._counts[k]
 
-        threading.Thread(target=background, daemon=True).start()
+        # One count per query at a time, and only a few at once: every list
+        # load of a big mailbox started another slow notmuch process, without
+        # limit (robustness audit). A skipped count is asked for again later.
+        with self._counts_lock:
+            start = key not in self._counting and len(self._counting) < BACKGROUND_COUNTS
+            if start:
+                self._counting.add(key)
+        if start:
+            try:
+                threading.Thread(target=background, daemon=True).start()
+            except RuntimeError:  # no thread to be had: estimate, try again later
+                with self._counts_lock:
+                    self._counting.discard(key)
         if cached:
             return cached[1], True
         return estimate, False

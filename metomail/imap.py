@@ -479,6 +479,16 @@ def probe(server: Server, password: str | Credential) -> ProbeResult:
 # --- Gmail operations -------------------------------------------------------------
 
 
+_MESSAGE_ID = re.compile(rb"^message-id:[ \t]*(?:\r?\n[ \t]+)?<([^<>\s]+)>", re.I | re.M)
+
+
+def message_id_of(raw: bytes) -> str | None:
+    """The Message-ID in a message's header (folded or not), or None."""
+    head = re.split(rb"\r?\n\r?\n", raw, maxsplit=1)[0]
+    m = _MESSAGE_ID.search(head)
+    return m.group(1).decode("utf-8", errors="replace") if m else None
+
+
 def _quote_mailbox(name: str) -> str:
     return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
@@ -670,7 +680,16 @@ class WriteClient:
         return Outcome.DONE
 
     def append(self, folder: str, raw: bytes, flags: str = "(\\Seen)") -> None:
+        """Store ``raw`` in ``folder`` unless an earlier attempt already did.
+
+        A crash between the upload and finishing the queued change, or a reply
+        lost to a timeout after the server stored the message, ran the change
+        again and filed a second Sent copy (robustness audit)."""
         self.ensure(folder)
+        mid = message_id_of(raw)
+        if mid and self.select(folder) and self.find(mid):
+            log.info("%s already holds this message; not filing it twice", decode_mutf7(folder))
+            return
         with socket_timeout(self.conn.sock, upload_timeout(len(raw))):
             typ, data = self.conn.append(_quote_mailbox(folder), flags, None, raw)
         if typ != "OK":

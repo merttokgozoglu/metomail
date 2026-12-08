@@ -6,6 +6,24 @@ All notable changes to metomail are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Undo pressed right after a trash, spam or move in a folder view, before the
+  next sync, did nothing: the message stayed in Trash. It now always puts the
+  messages back. On non-Gmail accounts, Undo in a search returns each message
+  to the folder it came from instead of the Inbox.
+- A Sent copy is filed once, also when its upload ran again after a crash or
+  after a reply lost to a timeout (it was filed twice).
+- A sync in which some folders or messages failed now shows a warning next to
+  the account and in Settings; before, it showed nothing.
+- Conversation counts on big mailboxes run at most one per view and two at a
+  time in the background; every list load used to start another one.
+- The list toolbar offers Move to Inbox for conversations outside the Inbox
+  and Restore to Inbox in Trash, like the conversation view. Archive was the
+  only choice, and in Archive or a search it did nothing.
+- The label picker says that labels stay in metomail on servers that have no
+  labels (everything but Gmail), and the README no longer says they sync.
+
 ## [1.1.0] - 2026-12-08
 
 ### Added

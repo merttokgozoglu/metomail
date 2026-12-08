@@ -31,9 +31,10 @@ so archiving here archives on your phone too.
 - **Local and fast.** Every message lives on your disk as plain Maildir
   files, indexed by Xapian. Searches over a mailbox of several hundred
   thousand messages come back in tens of milliseconds, in Gmail's syntax.
-- **Two-way sync.** Read, star, archive, delete, move and label here; the
-  changes reach the server (and from there every other client) within
-  seconds. Changes made elsewhere come back the same way.
+- **Two-way sync.** Read, star, archive, delete and move here; the changes
+  reach the server (and from there every other client) within seconds.
+  Changes made elsewhere come back the same way. Gmail labels sync too; other
+  servers have no labels, so labels you add there stay in metomail.
 - **Private by default.** Remote images and tracking pixels are blocked until
   you allow a sender. Message HTML is rendered in a script-less sandbox. No
   analytics, no external calls, no account with us — there is no us.

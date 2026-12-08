@@ -97,6 +97,33 @@ describe('undoFor', () => {
   })
 })
 
+describe('undoFromOrigins', () => {
+  it('puts each message back in the folder the server took it from', async () => {
+    const { undoFromOrigins } = await import('./App')
+    const origins = [
+      { folder: 'INBOX', role: 'inbox', message_ids: ['a'] },
+      { folder: 'Archive', role: 'archive', message_ids: ['b'] },
+      { folder: 'Projects', role: null, message_ids: ['c', 'd'] },
+    ]
+    expect(undoFromOrigins('trash', undefined, origins)).toEqual([
+      { action: 'inbox', source: 'trash', message_ids: ['a'] },
+      { action: 'move', folder: 'Archive', source: 'trash', message_ids: ['b'] },
+      { action: 'move', folder: 'Projects', source: 'trash', message_ids: ['c', 'd'] },
+    ])
+    expect(undoFromOrigins('move', 'Later', [origins[2]])).toEqual([
+      { action: 'move', folder: 'Projects', source: 'folder:Later', message_ids: ['c', 'd'] },
+    ])
+  })
+  it('splits large undos into batches the API accepts, and skips non-moves', async () => {
+    const { undoFromOrigins } = await import('./App')
+    const ids = Array.from({ length: 2500 }, (_, i) => `m${i}`)
+    const steps = undoFromOrigins('archive', undefined, [{ folder: 'INBOX', role: 'inbox', message_ids: ids }])
+    expect(steps?.map(s => s.message_ids.length)).toEqual([1000, 1000, 500])
+    expect(undoFromOrigins('read', undefined, [{ folder: 'INBOX', role: 'inbox', message_ids: ['a'] }])).toBeNull()
+    expect(undoFromOrigins('trash', undefined, [])).toBeNull()
+  })
+})
+
 describe('linkify', () => {
   it('links http(s) and mailto, leaves the sentence its punctuation, and nothing else', async () => {
     const { linkify } = await import('./util')
