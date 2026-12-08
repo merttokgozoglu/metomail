@@ -175,3 +175,18 @@ def test_large_uploads_get_time_in_proportion_to_their_size() -> None:
         assert sock.gettimeout() == imap.upload_timeout(25 * 1024 * 1024)
     assert sock.gettimeout() == 20.0
     assert smtp.upload_timeout is imap.upload_timeout
+
+
+def test_the_log_says_which_kinds_were_applied(
+    tmp_path: Path, client: type[Client], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Only the kinds and counts: proof a path ran against the real server,
+    with nothing about the messages."""
+    svc = _service(tmp_path)
+    _moves(svc, 2)
+    svc.store.enqueue_op("a", "gmail_archive", {"ids": []})
+    with caplog.at_level("INFO", logger="metomail.actions"):
+        assert actions.run_pending(svc) == (3, 0)
+    lines = [r.getMessage() for r in caplog.records if "applied" in r.getMessage()]
+    assert lines == ["a: applied 3 queued changes (gmail_archive 1, move 2), 0 failed"]
+    assert "m0@x" not in caplog.text

@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import type { SyncStatus, Thread } from './api'
+import type { Account, SyncStatus, Thread, ThreadDetail } from './api'
 import { LabelPicker } from './LabelPicker'
 import { StatusDot } from './Sidebar'
+import { ThreadView } from './ThreadView'
 import { ThreadList } from './ThreadList'
 
 afterEach(cleanup)
@@ -113,5 +114,28 @@ describe('LabelPicker note', () => {
     render(<LabelPicker x={0} y={0} labels={['Work']} applied={new Set()}
                         onApply={() => {}} onClose={() => {}} />)
     expect(screen.queryByText(/Labels stay in metomail/)).toBeNull()
+  })
+})
+
+describe('ThreadView Move to Inbox', () => {
+  const sent: ThreadDetail = {
+    thread_id: 't', subject: 'Plan', tags: ['sent'],
+    messages: [{
+      id: 'm@x', sender: { name: 'Me', email: 'me@x.test' }, to_list: [], cc_list: [], reply_to_list: [],
+      from: 'Me <me@x.test>', to: 'bob@x.test', cc: '', reply_to: '', date: '', timestamp: 0,
+      subject: 'Plan', tags: ['sent'], body_html: '', body_text: 'Plan', has_attachment: false,
+    }],
+  }
+  const view = (canMoveToInbox?: boolean) => render(
+    <ThreadView account={{ id: 'a', topology: 'folders', roles: {} } as unknown as Account} thread={sent}
+                allowed={null} translation={null} position={1} total={1} folders={[]} hiddenLabels={new Set()}
+                canMoveToInbox={canMoveToInbox} onBack={() => {}} onPrev={() => {}} onNext={() => {}}
+                onAction={() => {}} onStar={() => {}} onLabels={() => {}} onAllowedChanged={() => {}} />)
+  it('is offered for mail outside the Inbox, but not from Sent or Drafts', () => {
+    view()
+    expect(screen.queryByTitle('Move to Inbox')).not.toBeNull()
+    cleanup()
+    view(false)
+    expect(screen.queryByTitle('Move to Inbox')).toBeNull()
   })
 })

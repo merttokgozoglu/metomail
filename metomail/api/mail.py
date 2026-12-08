@@ -202,7 +202,9 @@ def action(account_id: str, body: ActionBody, request: Request) -> dict[str, Any
         limit=MAX_SELECTION,
     )
     try:
-        result = Actions(svc).apply(body.action, ids, folder=body.folder, source=body.source)
+        result = Actions(svc).apply(
+            body.action, ids, folder=body.folder, source=body.source, named=body.message_ids
+        )
     except ActionError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     svc.invalidate_counts()

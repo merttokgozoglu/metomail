@@ -35,3 +35,9 @@ and the UI says which ones were.
 matching message files. On larger mailboxes, combine it with another term
 (`from:` or a date) for a complete answer; the result count is marked when
 the limit was reached.
+
+**Conversation order** and the date shown follow the newest message that
+matches the view. A reply you send sits in Sent, so it does not move an Inbox
+conversation up as it does in Gmail: ordering by whole conversations
+(`thread:{…}`) took 5–10 seconds per page instead of under 100 ms on a mailbox
+of a few hundred thousand messages.

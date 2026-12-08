@@ -582,6 +582,7 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
               onPrev={() => navigate(-1)}
               onNext={() => navigate(1)}
               onAction={a => perform(a)}
+              canMoveToInbox={view !== 'sent' && view !== 'drafts'}
               onStar={() => toggleStar()}
               onLabels={(x, y) => setPicker({ x, y, ids: [open.detail.thread_id] })}
               onMove={folderNames.length ? f => perform('move', targets(), f) : undefined}
@@ -608,10 +609,11 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
                     <>
                       {/* As in the conversation view: Archive for what is in the Inbox, Move
                           to Inbox for the rest. Archive used to be the only choice, and in
-                          Archive or a search it did nothing to mail outside the Inbox. */}
+                          Archive or a search it did nothing to mail outside the Inbox. Not in
+                          Sent or Drafts: it would move your own mail out of them. */}
                       {!inTrash && !inSpam && selectedInInbox &&
                         <ToolButton icon="archive" title="Archive (e)" onClick={() => perform('archive')} />}
-                      {!inTrash && !inSpam && selectedOutside &&
+                      {!inTrash && !inSpam && selectedOutside && view !== 'sent' && view !== 'drafts' &&
                         <ToolButton icon="move_to_inbox" title="Move to Inbox" onClick={() => perform('inbox')} />}
                       {inTrash && <ToolButton icon="restore_from_trash" title="Restore to Inbox" onClick={() => perform('inbox')} />}
                       {inSpam && <ToolButton icon="report_off" title="Not spam" onClick={() => perform('not_spam')} />}

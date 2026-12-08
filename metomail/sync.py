@@ -235,11 +235,7 @@ class AccountWorker:
 
     def _apply_pending(self) -> None:
         self.status.phase = "pending"
-        applied, failed = run_pending(self.svc)
-        if applied or failed:
-            log.info(
-                "%s: applied %d queued changes, %d failed", self.svc.account.id, applied, failed
-            )
+        run_pending(self.svc)  # logs what it applied
         self.status.pending = self.svc.store.count_pending_ops(self.svc.account.id)
 
     def _check_credential(self) -> None:

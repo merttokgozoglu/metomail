@@ -14,6 +14,8 @@ interface Props {
   total: number
   folders: string[]
   hiddenLabels: Set<string>
+  /** False in Sent and Drafts: Move to Inbox would take your own mail out of them. */
+  canMoveToInbox?: boolean
   onBack: () => void
   onPrev: () => void
   onNext: () => void
@@ -32,7 +34,7 @@ const SYSTEM = new Set(['unread', 'inbox', 'flagged', 'attachment', 'signed', 'e
 
 export function ThreadView(props: Props) {
   const { account, thread, position, total, onBack, onPrev, onNext, onAction, onStar, onLabels,
-          onMove, folders, hiddenLabels } = props
+          onMove, folders, hiddenLabels, canMoveToInbox = true } = props
   const [expanded, setExpanded] = useState<Record<string, boolean>>(() => {
     const last = thread.messages.length - 1
     return Object.fromEntries(thread.messages.map((m, i) =>
@@ -50,7 +52,7 @@ export function ThreadView(props: Props) {
       <div className="tv-toolbar">
         <Btn icon="arrow_back" title="Back to list (u)" onClick={onBack} />
         {inInbox && <Btn icon="archive" title="Archive (e)" onClick={() => onAction('archive')} />}
-        {!inInbox && !inTrash && !inSpam && (
+        {!inInbox && !inTrash && !inSpam && canMoveToInbox && (
           <Btn icon="move_to_inbox" title="Move to Inbox" onClick={() => onAction('inbox')} />
         )}
         {inSpam ? <Btn icon="report_off" title="Not spam" onClick={() => onAction('not_spam')} />

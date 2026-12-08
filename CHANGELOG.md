@@ -18,11 +18,22 @@ All notable changes to metomail are documented here. The format follows
   the account and in Settings; before, it showed nothing.
 - Conversation counts on big mailboxes run at most one per view and two at a
   time in the background; every list load used to start another one.
+- Undo right after archiving, on a server without an Archive folder, did
+  nothing until the folder metomail creates for it existed.
 - The list toolbar offers Move to Inbox for conversations outside the Inbox
   and Restore to Inbox in Trash, like the conversation view. Archive was the
-  only choice, and in Archive or a search it did nothing.
+  only choice, and in Archive or a search it did nothing. Neither offers Move
+  to Inbox in Sent or Drafts, where it moved your own mail out of them.
 - The label picker says that labels stay in metomail on servers that have no
   labels (everything but Gmail), and the README no longer says they sync.
+
+### Changed
+
+- The log line for changes applied on the server names their kinds and
+  counts (never the messages), so it shows which paths ran against the real
+  server.
+- docs/search.md explains why a reply you send does not move a conversation
+  up in the Inbox, as it does in Gmail.
 
 ## [1.1.0] - 2026-12-08
 

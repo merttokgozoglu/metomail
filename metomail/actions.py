@@ -34,6 +34,7 @@ import os
 import re
 import ssl
 import uuid
+from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -97,6 +98,9 @@ class Result:
 class Actions:
     def __init__(self, svc: AccountService):
         self.svc = svc
+        # Message ids the caller named one by one (Undo sends exactly the ones
+        # an action moved), as opposed to ids expanded from a conversation.
+        self._named: set[str] = set()
 
     @property
     def account(self) -> Account:
@@ -114,9 +118,12 @@ class Actions:
         message_ids: list[str],
         folder: str | None = None,
         source: str | None = None,
+        named: Iterable[str] = (),
     ) -> Result:
         """Apply an action. ``source`` is the view it was taken in ("inbox",
-        "archive", "sent", "drafts", "spam", "trash" or "folder:<name>")."""
+        "archive", "sent", "drafts", "spam", "trash" or "folder:<name>").
+        ``named`` are the ids the caller listed itself, not from a thread."""
+        self._named = set(named)
         if action not in ACTIONS:
             raise ActionError(f"Unknown action {action!r}")
         source_folder = self._source_folder(source)
@@ -200,7 +207,15 @@ class Actions:
             return name
         if source == "inbox":
             return self._inbox()
-        if source in ("archive", "sent", "drafts", "spam", "trash"):
+        if source in ("archive", "spam", "trash"):
+            # A server without the role's folder gets a fallback on the first
+            # move there, recorded as the role only once applied: an Undo
+            # before that found no source and did nothing (review, round 4).
+            found = self._folder(source)
+            if found is None and self.account.topology != "allmail":
+                found = self._destination(source)[0]
+            return found
+        if source in ("sent", "drafts"):
             return self._folder(source)
         return None
 
@@ -268,12 +283,15 @@ class Actions:
         """Queue a server move of the chosen copy of each message to ``dest``."""
         groups: dict[str, list[str]] = {}
         for mid, copies in self._copies(ids).items():
-            if source is not None and source not in copies:
+            if source is not None and source not in copies and mid in self._named:
                 # No file there yet: the move that takes it there may still be
                 # queued, or applied with mbsync yet to follow. An undo right
                 # after a trash found nothing and did nothing. As in _do_inbox,
                 # the server decides: it moves the copy in ``source`` or reports
-                # it absent.
+                # it absent. Only for ids named one by one (Undo names exactly
+                # what was moved): widened for a whole conversation, it counted,
+                # tagged and reported as moved messages that were never in the
+                # view, and Undo then moved their older copies (review, round 4).
                 copies = copies | {source}
             picked = self._pick(copies, source, {dest}, result)
             if picked:
@@ -361,7 +379,11 @@ class Actions:
             if source is not None and source != self._inbox():
                 sources = [self._server(source)]
             else:
-                sources = [roles[r] for r in ("archive", "trash", "spam") if roles.get(r)]
+                # The roles' folders, or the fallbacks a still-queued move
+                # will create.
+                sources = [
+                    self._server(self._destination(r)[0]) for r in ("archive", "trash", "spam")
+                ]
             self._queue("move", ids, sources=sources, dest=self._server(self._inbox()))
         result.done += len(ids)
 
@@ -419,6 +441,7 @@ def run_pending(svc: AccountService) -> tuple[int, int]:
     if not ops:
         return 0, 0
     applied = failed = 0
+    kinds: Counter[str] = Counter()
     client: WriteClient | None = None
     try:
         for op in ops:
@@ -436,6 +459,7 @@ def run_pending(svc: AccountService) -> tuple[int, int]:
                 _apply(client, svc, op)
                 store.finish_op(op["id"])
                 applied += 1
+                kinds[op["op"]] += 1
             except ImapError as exc:
                 if exc.kind in ("auth", "network", "tls"):
                     log.warning(
@@ -463,6 +487,17 @@ def run_pending(svc: AccountService) -> tuple[int, int]:
     finally:
         if client is not None:
             client.close()
+    if applied or failed:
+        # Which kinds went through, never what they touched: the evidence that
+        # a path (Gmail's especially) works against the real server.
+        done = ", ".join(f"{k} {n}" for k, n in sorted(kinds.items()))
+        log.info(
+            "%s: applied %d queued changes%s, %d failed",
+            account.id,
+            applied,
+            f" ({done})" if done else "",
+            failed,
+        )
     return applied, failed
 
 
