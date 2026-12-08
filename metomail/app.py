@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from metomail import __version__
+from metomail import __version__, smtp
 from metomail.api import accounts as accounts_api
 from metomail.api import auth as auth_api
 from metomail.api import mail as mail_api
@@ -54,7 +54,7 @@ class BodyLimit:
     """
 
     DEFAULT = 2 * 1024 * 1024
-    LIMITS = ((re.compile(r"^/api/accounts/[^/]+/send$"), 32 * 1024 * 1024),)
+    LIMITS = ((re.compile(r"^/api/accounts/[^/]+/send$"), smtp.MAX_REQUEST),)
 
     def __init__(self, app: ASGIApp):
         self.app = app

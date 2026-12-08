@@ -15,12 +15,13 @@ from __future__ import annotations
 
 import base64
 import email
+import email.header
 import email.policy
 import email.utils
 import html
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from email.message import EmailMessage
 from typing import Any, cast
@@ -73,8 +74,90 @@ def part_bytes(part: EmailMessage) -> bytes:
     Never decoded and re-encoded: a Latin-1 CSV must download as the Latin-1
     bytes it was, not as UTF-8 with replacement characters.
     """
+    if part.get_content_type() == "message/rfc822":
+        return _attached_message(part)
     payload = part.get_payload(decode=True)
     return payload if isinstance(payload, bytes) else b""
+
+
+def _attached_message(part: EmailMessage) -> bytes:
+    """An email attached to an email (message/rfc822), as a .eml file."""
+    inner = part.get_payload()
+    if not isinstance(inner, list) or not inner:
+        return b""
+    try:
+        # refold_source="none": headers come out as they came in, not re-wrapped.
+        return cast(EmailMessage, inner[0]).as_bytes(
+            policy=email.policy.default.clone(refold_source="none")
+        )
+    except RecursionError:
+        # The generator recurses per level; hundreds of nested emails are an
+        # attack, not mail anyone needs as a file.
+        log.warning("Not serialising an attached email nested too deeply")
+        return b""
+
+
+def _approximate_size(part: EmailMessage) -> int:
+    """The size of an attached email from its leaves, without serialising it:
+    re-serialising every nested email made listing quadratic (round-5 review)."""
+    total = 0
+    for _, leaf, _ in _parts(part):
+        if not leaf.is_multipart():
+            payload = leaf.get_payload()
+            total += len(payload) if isinstance(payload, (str, bytes)) else 0
+        # raw_items(): unparsed. Parsing them (items()) let a hostile To
+        # header crash or stall the listing (round-5 review).
+        total += sum(len(k) + len(v) + 4 for k, v in leaf.raw_items())
+    return total
+
+
+def attachment_name(part: EmailMessage) -> str:
+    name = part.get_filename()
+    if name:
+        return name
+    if part.get_content_type() == "message/rfc822":
+        inner = part.get_payload()
+        first = inner[0] if isinstance(inner, list) and inner else None
+        subject = _short_subject(first) if isinstance(first, EmailMessage) else ""
+        clean = " ".join(re.sub(r"[\\/:*?\"<>|\x00-\x1f]+", " ", subject).split())[:80]
+        return f"{clean or 'message'}.eml"
+    return "unnamed"
+
+
+def _short_subject(msg: EmailMessage) -> str:
+    """The start of a Subject, read raw and decoded only that far: parsing a
+    sender's whole Subject (thousands of encoded words) took gigabytes."""
+    raw = next((v for k, v in msg.raw_items() if k.lower() == "subject"), "")[:400]
+    try:
+        return str(email.header.make_header(email.header.decode_header(raw)))
+    except (ValueError, LookupError, UnicodeError):
+        return raw
+
+
+def _parts(raw: EmailMessage) -> Iterator[tuple[int, EmailMessage, bool]]:
+    """(index, part, inside an attached email) in ``raw.walk()`` order.
+
+    Iterative, so hostile nesting cannot overflow the stack. Parts of an email
+    attached to this one are its own attachments, flagged so that Forward
+    does not send them twice (the .eml already holds them). An email shown
+    inline is not listed as a file, so its parts are not flagged."""
+    stack: list[tuple[EmailMessage, bool]] = [(raw, False)]
+    index = 0
+    while stack:
+        part, inside = stack.pop()
+        yield index, part, inside
+        index += 1
+        if part.is_multipart():
+            nested = inside or (part is not raw and _is_attached_email(part))
+            children = part.get_payload()
+            if isinstance(children, list):
+                stack.extend((cast(EmailMessage, c), nested) for c in reversed(children))
+
+
+def _is_attached_email(part: EmailMessage) -> bool:
+    return (
+        part.get_content_type() == "message/rfc822" and part.get_content_disposition() != "inline"
+    )
 
 
 def part_text(part: EmailMessage) -> str:
@@ -128,29 +211,48 @@ def inline_cid_images(body: str, raw: EmailMessage | None, inline_url: Callable[
 
 def list_attachments(raw: EmailMessage) -> list[dict[str, Any]]:
     out = []
-    for index, part in enumerate(raw.walk()):
-        if part.is_multipart():
+    for index, part, nested in _parts(raw):
+        try:
+            entry = _attachment_entry(index, part, nested)
+        except RecursionError:
+            # Hundreds of nested comments in a part's headers: skip that part
+            # rather than fail the whole list and hide every other file.
+            log.warning("Skipping a part whose headers are nested too deeply")
             continue
-        disposition = part.get_content_disposition()
-        filename = part.get_filename()
-        if disposition == "attachment" or (disposition == "inline" and filename):
-            out.append(
-                {
-                    "index": index,
-                    "filename": filename or "unnamed",
-                    "content_type": part.get_content_type(),
-                    "size": len(part_bytes(part)),
-                    "inline": disposition == "inline",
-                    "content_id": str(part.get("Content-ID", "")).strip().strip("<>") or None,
-                }
-            )
+        if entry is not None:
+            out.append(entry)
     return out
 
 
+def _attachment_entry(index: int, part: EmailMessage, nested: bool) -> dict[str, Any] | None:
+    attached_email = index > 0 and _is_attached_email(part)
+    if part.is_multipart() and not attached_email:
+        return None
+    if attached_email and nested:
+        return None  # an email inside an attached email: that .eml holds it
+    disposition = part.get_content_disposition()
+    filename = part.get_filename()
+    if not (
+        attached_email or disposition == "attachment" or (disposition == "inline" and filename)
+    ):
+        return None
+    return {
+        "index": index,
+        "filename": attachment_name(part),
+        "content_type": part.get_content_type(),
+        "size": _approximate_size(part) if attached_email else len(part_bytes(part)),
+        "inline": disposition == "inline",
+        "content_id": str(part.get("Content-ID", "")).strip().strip("<>") or None,
+        "nested": nested,
+    }
+
+
 def get_part(raw: EmailMessage, index: int) -> EmailMessage | None:
-    for i, part in enumerate(raw.walk()):
+    for i, part, _ in _parts(raw):
         if i == index:
-            return None if part.is_multipart() else part
+            if part.is_multipart() and not (i > 0 and _is_attached_email(part)):
+                return None
+            return part
     return None
 
 

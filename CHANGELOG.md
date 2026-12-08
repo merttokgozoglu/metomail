@@ -8,6 +8,43 @@ All notable changes to metomail are documented here. The format follows
 
 ### Fixed
 
+- No attachment was ever sent: the upload check named the wrong class, so
+  every file (also the ones Forward attaches) was dropped while the message
+  went out and the UI said "Message sent". Present since 1.0.0.
+- One recipient whose name held an @, a comma or brackets (as recipient
+  suggestions wrote them, unquoted) made the server drop the whole Cc or Bcc
+  list and send anyway. Every entry is now read on its own and an unreadable
+  one is an error; suggestions quote such names.
+- Recipients the server refused while taking the others were reported as
+  sent; the confirmation now names them.
+- Replying to or forwarding an HTML-only message quoted nothing. Replies
+  carry the whole References chain (they had the parent alone), go to every
+  Reply-To address, and a reply to your own sent message goes to its
+  recipients instead of yourself.
+- Forward could send before the original's attachments had downloaded, and
+  left out the ones that failed without a word. Send now waits, and what
+  could not be attached is said.
+- An email attached to an email could not be seen, downloaded or forwarded,
+  and one you attached went out in an encoding RFC 2046 forbids. Files inside
+  an attached email are not forwarded a second time.
+- Ctrl+Enter during a send sent the message twice; Discard on a reply or
+  forward kept its draft; two forwards with the same subject shared a draft.
+- A reply or forward started while another message was open was mixed into
+  it (the new recipients and threading with the old text and files). One
+  message is written at a time now: the open one stays until it is sent or
+  closed, and closing keeps its draft.
+- A reply longer than 1 MB was refused; non-text values in the send request
+  and addresses with accented letters before the @ ended in a server error
+  instead of a message saying what is wrong. Message bodies go out 7-bit
+  (quoted-printable when needed) instead of undeclared 8-bit. Domains with
+  ß or ς, which the IDNA conversion available would send to a different
+  domain, are refused instead.
+- mbsync expunged, on the next sync and for good, every message another mail
+  client had only flagged as deleted (some clients delete that way and keep
+  the message recoverable until they expunge). metomail makes its own
+  deletions on the server, so mbsync now expunges only the local copy. Such a
+  message is hidden in metomail; undeleting it elsewhere does not bring it
+  back here yet, but it stays on the server.
 - Undo pressed right after a trash, spam or move in a folder view, before the
   next sync, did nothing: the message stayed in Trash. It now always puts the
   messages back. On non-Gmail accounts, Undo in a search returns each message
@@ -26,6 +63,15 @@ All notable changes to metomail are documented here. The format follows
   to Inbox in Sent or Drafts, where it moved your own mail out of them.
 - The label picker says that labels stay in metomail on servers that have no
   labels (everything but Gmail), and the README no longer says they sync.
+- On servers without MOVE and UIDPLUS, a move or deletion also expunged
+  every message another mail client had flagged as deleted in that folder.
+  Their flags are now set aside for the expunge and put back, also when
+  that fails halfway.
+- Phones can act on several conversations: a long press selects one, taps
+  then select or clear more, and the toolbar shows the actions and a way out.
+  The checkboxes were hidden on narrow screens with nothing in their place.
+  A selection also survives the list refresh after each sync and actions
+  that keep the conversations listed (mark as read, labels), as in Gmail.
 
 ### Changed
 

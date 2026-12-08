@@ -14,6 +14,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from email.parser import BytesHeaderParser
 from email.utils import getaddresses
 from typing import Any
 from urllib.parse import quote
@@ -485,6 +486,12 @@ class AccountService:
         if not events and raw is not None and needs_raw:
             events = mime.calendar_events_from_raw(raw)
 
+        body_text = "\n".join(p for p in text_parts if isinstance(p, str))
+        if not body_text.strip() and html_parts:
+            # HTML-only mail: replies and forwards quote body_text, and quoted
+            # nothing at all (compose audit).
+            source = "\n".join(p for p in html_parts if isinstance(p, str))
+            body_text = html_to_text(source[: QUOTABLE_TEXT * 4], lines=True)[:QUOTABLE_TEXT]
         date = headers.get("Date", "")
         sender = _addresses(headers.get("From", ""))
         out: dict[str, Any] = {
@@ -504,7 +511,7 @@ class AccountService:
             "subject": headers.get("Subject", ""),
             "tags": sorted(msg.get("tags", [])),
             "body_html": body_html,
-            "body_text": "\n".join(p for p in text_parts if isinstance(p, str)),
+            "body_text": body_text,
             "has_attachment": attachments,
         }
         if events:
@@ -517,6 +524,25 @@ class AccountService:
         validate_message_id(message_id)
         data = self.nm.raw(message_id)
         return mime.parse_raw(data) if data.strip() else None
+
+    def reply_references(self, message_id: str) -> str:
+        """The References header for a reply to ``message_id``: its own
+        References (or In-Reply-To) and then its Message-ID, valid ids only,
+        the first and the last kept when the chain is long (RFC 5322 3.6.4).
+        Replies carried the parent's id alone, which broke threading in
+        clients that follow References (compose audit)."""
+        validate_message_id(message_id)
+        if not _usable_id(message_id) or "<" in message_id or ">" in message_id:
+            return ""
+        own = f"<{message_id}>"
+        head = BytesHeaderParser().parsebytes(self.nm.raw(message_id))
+        chain = str(head.get("References") or head.get("In-Reply-To") or "")
+        found = (f"<{t}>" for t in _BRACKETED.findall(chain) if _usable_id(t))
+        ids = list(dict.fromkeys(i for i in found if i != own))
+        ids.append(own)
+        if len(ids) > MAX_REFERENCES:
+            ids = ids[:1] + ids[-(MAX_REFERENCES - 1) :]
+        return " ".join(ids)
 
     def raw_bytes(self, message_id: str) -> bytes:
         validate_message_id(message_id)
@@ -533,7 +559,10 @@ class AccountService:
         part = mime.get_part(raw, index)
         if part is None:
             return None
-        return mime.part_bytes(part), part.get_filename() or "attachment"
+        data = mime.part_bytes(part)
+        if not data and part.get_content_type() == "message/rfc822":
+            return None  # nested too deeply to serialise: say so, not an empty file
+        return data, mime.attachment_name(part)
 
     def inline_image(self, message_id: str, content_id: str) -> tuple[bytes, str] | None:
         raw = self._raw_message(message_id)
@@ -721,9 +750,33 @@ def _addresses(header: str) -> list[dict[str, str]]:
 # and a bound on work done on sender-controlled HTML.
 SNIPPET_SOURCE = 32_000
 _TAG_RE = re.compile(r"<[^<>]*>")  # linear: never backtracks across another "<"
+# Tags that end a line of text; one alternation over a tag name, so linear too.
+_BLOCK_RE = re.compile(
+    r"<(?:br|/?p|/?div|/li|/tr|/h[1-6]|/?blockquote|/?pre|hr|/table|/ul|/ol)\b[^<>]*>",
+    re.IGNORECASE,
+)
+QUOTABLE_TEXT = 500_000  # characters of an HTML-only body offered as text
+# Whatever sits between angle brackets: linear, as the class excludes both
+# brackets. An id pattern with "@" in the middle took quadratic time on a long
+# "<@@@..." header and froze the server for its length (round-5 review).
+_BRACKETED = re.compile(r"<([^<>]*)>")
+MAX_REFERENCES = 20
+MAX_ID_LENGTH = 250  # longer ones would put References lines past RFC 5322's 998
 
 
-def html_to_text(markup: str) -> str:
+def _usable_id(token: str) -> bool:
+    """A msg-id that sending accepts (text on both sides of an "@", no space),
+    checked with string methods: linear, and an id sending would refuse made
+    the whole reply unsendable."""
+    local, at, domain = token.rpartition("@")
+    return (
+        0 < len(token) <= MAX_ID_LENGTH
+        and bool(at and local and domain)
+        and not any(c.isspace() or c in "<>" for c in token)
+    )
+
+
+def html_to_text(markup: str, lines: bool = False) -> str:
     """The visible text of an HTML fragment, in time linear in its length.
 
     Style and script blocks are skipped with str.find rather than a lazy regex,
@@ -751,7 +804,13 @@ def html_to_text(markup: str) -> str:
             break  # unclosed: nothing after it is visible text
         gt = lower.find(">", end)
         i = len(markup) if gt < 0 else gt + 1
-    return html.unescape(_TAG_RE.sub(" ", " ".join(out)))
+    visible = " ".join(out)
+    if not lines:
+        return html.unescape(_TAG_RE.sub(" ", visible))
+    # Keep the lines (for a reply's quote): break at block tags, then tidy.
+    text = html.unescape(_TAG_RE.sub("", _BLOCK_RE.sub("\n", visible)))
+    rows = [" ".join(row.split()) for row in text.replace("\xa0", " ").splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(rows)).strip()
 
 
 def _snippet_text(parts: list[Any]) -> str:

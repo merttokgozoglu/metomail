@@ -5,7 +5,7 @@ import type { Account, SyncStatus, Thread, ThreadDetail } from './api'
 import { LabelPicker } from './LabelPicker'
 import { StatusDot } from './Sidebar'
 import { ThreadView } from './ThreadView'
-import { ThreadList } from './ThreadList'
+import { LONG_PRESS_MS, ThreadList } from './ThreadList'
 
 afterEach(cleanup)
 beforeAll(() => {
@@ -40,6 +40,95 @@ describe('ThreadList', () => {
     expect(onOpen).not.toHaveBeenCalled()
     fireEvent.click(screen.getByText('Subject a'))
     expect(onOpen).toHaveBeenCalledWith(0)
+  })
+
+  describe('on a phone', () => {
+    const phone = (matches: boolean) => {
+      window.matchMedia = ((q: string) => ({
+        matches, media: q, addEventListener: () => {}, removeEventListener: () => {},
+      })) as unknown as typeof window.matchMedia
+    }
+    afterEach(() => {
+      vi.useRealTimers()
+      delete (window as { matchMedia?: unknown }).matchMedia
+    })
+    const list = (checked: Set<string>, onOpen = vi.fn(), onCheck = vi.fn()) => {
+      render(<ThreadList threads={[thread('a', []), thread('b', [])]} cursor={0} checked={checked}
+                         snippets={{}} hiddenLabels={new Set()} onOpen={onOpen} onCursor={() => {}}
+                         onCheck={onCheck} onStar={() => {}} />)
+      return { onOpen, onCheck }
+    }
+
+    it('a long press selects the conversation without opening it', () => {
+      phone(true)
+      vi.useFakeTimers()
+      const { onOpen, onCheck } = list(new Set())
+      const row = screen.getByText('Subject a')
+      fireEvent.pointerDown(row, { pointerType: 'touch', isPrimary: true, clientX: 5, clientY: 5 })
+      vi.advanceTimersByTime(LONG_PRESS_MS)
+      fireEvent.pointerUp(row, { pointerType: 'touch', isPrimary: true })
+      fireEvent.click(row)
+      expect(onCheck).toHaveBeenCalledWith('a', true)
+      expect(onOpen).not.toHaveBeenCalled()
+    })
+
+    it('a finger that moves (a scroll) selects nothing', () => {
+      phone(true)
+      vi.useFakeTimers()
+      const { onCheck } = list(new Set())
+      const row = screen.getByText('Subject a')
+      fireEvent.pointerDown(row, { pointerType: 'touch', isPrimary: true, clientX: 5, clientY: 5 })
+      fireEvent.pointerMove(row, { pointerType: 'touch', isPrimary: true, clientX: 5, clientY: 40 })
+      vi.advanceTimersByTime(LONG_PRESS_MS)
+      expect(onCheck).not.toHaveBeenCalled()
+    })
+
+    it('while selecting, a tap selects or clears instead of opening', () => {
+      phone(true)
+      const { onOpen, onCheck } = list(new Set(['a']))
+      expect(document.querySelector('.thread-list.selecting')).not.toBeNull()
+      fireEvent.click(screen.getByText('Subject b'))
+      fireEvent.click(screen.getByText('Subject a'))
+      expect(onCheck.mock.calls).toEqual([['b', true], ['a', false]])
+      expect(onOpen).not.toHaveBeenCalled()
+    })
+
+    it('a second finger (a pinch) cancels the pending press', () => {
+      phone(true)
+      vi.useFakeTimers()
+      const { onCheck } = list(new Set())
+      const a = screen.getByText('Subject a'), b = screen.getByText('Subject b')
+      fireEvent.pointerDown(a, { pointerType: 'touch', isPrimary: true, pointerId: 1, clientX: 5, clientY: 5 })
+      fireEvent.pointerDown(b, { pointerType: 'touch', isPrimary: false, pointerId: 2, clientX: 5, clientY: 60 })
+      vi.advanceTimersByTime(LONG_PRESS_MS + 10)
+      expect(onCheck).not.toHaveBeenCalled()
+    })
+
+    it('after a long press with no click (Android), the next click still acts', () => {
+      phone(true)
+      vi.useFakeTimers()
+      const { onOpen, onCheck } = list(new Set())
+      const a = screen.getByText('Subject a')
+      fireEvent.pointerDown(a, { pointerType: 'touch', isPrimary: true, clientX: 5, clientY: 5 })
+      vi.advanceTimersByTime(LONG_PRESS_MS)
+      fireEvent.pointerCancel(a, { pointerType: 'touch', isPrimary: true })
+      expect(onCheck).toHaveBeenCalledWith('a', true)
+      vi.advanceTimersByTime(1000)
+      fireEvent.click(screen.getByText('Subject b'))  // a screen reader: no pointer events
+      expect(onOpen).toHaveBeenCalledWith(1)
+    })
+
+    it('on a wide screen a click still opens, and a mouse press selects nothing', () => {
+      phone(false)
+      vi.useFakeTimers()
+      const { onOpen, onCheck } = list(new Set(['a']))
+      const row = screen.getByText('Subject b')
+      fireEvent.pointerDown(row, { pointerType: 'mouse', isPrimary: true, clientX: 5, clientY: 5 })
+      vi.advanceTimersByTime(LONG_PRESS_MS)
+      fireEvent.click(row)
+      expect(onCheck).not.toHaveBeenCalled()
+      expect(onOpen).toHaveBeenCalledWith(1)
+    })
   })
 
   it('hides labels the user chose to hide', () => {

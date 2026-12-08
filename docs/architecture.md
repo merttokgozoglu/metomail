@@ -22,8 +22,14 @@ synchronisation and `notmuch` for indexing and search.
    worker (`UID MOVE`, `UID EXPUNGE`, `APPEND` — `metomail/imap.py:
    WriteClient`), before mbsync runs; mbsync then mirrors the result. A move
    is one server operation, so a server that refuses a copy (quota, size
-   limits) can never be left without the original. Network and login
-   failures keep changes queued without using up retries.
+   limits) can never be left without the original. Servers without `MOVE`
+   get a copy, a `\Deleted` flag and an expunge; without `UIDPLUS` that
+   expunge would take every flagged message in the folder, so other
+   messages' flags are lifted for it and put back. A retry copies again
+   rather than guess which copy is the message. Network and login
+   failures keep changes queued without using up retries. mbsync runs with
+   `Expunge Near`: it never expunges on the server, where another client
+   may have flagged a message `\Deleted` and still expects to undelete it.
 
 ## Folders are the source of truth
 

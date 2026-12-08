@@ -7,8 +7,9 @@ import os
 from typing import Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response, UploadFile
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
+from starlette.datastructures import UploadFile
 
 from metomail import smtp
 from metomail.actions import ACTIONS, ActionError, Actions
@@ -121,6 +122,16 @@ def message_raw(account_id: str, request: Request, id: str = Query(max_length=51
         media_type="message/rfc822",
         headers={"Content-Disposition": 'attachment; filename="message.eml"'},
     )
+
+
+@router.get("/accounts/{account_id}/message/references")
+def reply_references(
+    account_id: str, request: Request, id: str = Query(max_length=512)
+) -> dict[str, Any]:
+    try:
+        return {"references": service_of(request, account_id).reply_references(id)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid message id") from exc
 
 
 @router.get("/accounts/{account_id}/message/attachments")
@@ -251,19 +262,23 @@ def delete_label(account_id: str, body: LabelNameBody, request: Request) -> dict
 @router.post("/accounts/{account_id}/send")
 async def send(account_id: str, request: Request) -> dict[str, Any]:
     svc = service_of(request, account_id)
-    form = await request.form()
+    # The message itself is a form field: Starlette's 1 MB default for fields
+    # refused long replies. The whole request is capped at 32 MB (app.py).
+    form = await request.form(max_part_size=smtp.MAX_REQUEST)
     raw = form.get("data")
     if not isinstance(raw, str):
         raise HTTPException(status_code=400, detail="Missing message data")
     try:
         payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, RecursionError) as exc:
         raise HTTPException(status_code=400, detail="Invalid message data") from exc
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Invalid message data")
     files: list[tuple[str, bytes, str]] = []
     total = 0
     for key, value in form.multi_items():
+        # Starlette's UploadFile: FastAPI's is a subclass that request.form()
+        # never returns, and checking for it dropped every attachment.
         if key == "attachments" and isinstance(value, UploadFile):
             if total + (value.size or 0) > smtp.MAX_ATTACHMENTS:
                 raise HTTPException(status_code=413, detail="Attachments exceed 25 MB")
@@ -278,18 +293,18 @@ async def send(account_id: str, request: Request) -> dict[str, Any]:
                     value.content_type or "application/octet-stream",
                 )
             )
-    out = smtp.Outgoing(
-        to=smtp.parse_addresses(payload.get("to", [])),
-        cc=smtp.parse_addresses(payload.get("cc", [])),
-        bcc=smtp.parse_addresses(payload.get("bcc", [])),
-        subject=str(payload.get("subject", "")),
-        body=str(payload.get("body", "")),
-        in_reply_to=payload.get("in_reply_to") or None,
-        references=payload.get("references") or None,
-        attachments=files,
-    )
     try:
-        msg = await asyncio.to_thread(smtp.send, svc.account, svc.accounts, out)
+        out = smtp.Outgoing(
+            to=smtp.parse_addresses(payload.get("to", [])),
+            cc=smtp.parse_addresses(payload.get("cc", [])),
+            bcc=smtp.parse_addresses(payload.get("bcc", [])),
+            subject=_text(payload, "subject"),
+            body=_text(payload, "body"),
+            in_reply_to=_text(payload, "in_reply_to") or None,
+            references=_text(payload, "references") or None,
+            attachments=files,
+        )
+        msg, refused = await asyncio.to_thread(smtp.send, svc.account, svc.accounts, out)
     except smtp.SendError as exc:
         status = 400 if exc.kind == "input" else 502
         raise HTTPException(
@@ -311,7 +326,16 @@ async def send(account_id: str, request: Request) -> dict[str, Any]:
         except Exception as exc:
             log.warning("Sent, but could not mark the original as replied: %s", exc)
     svc.kick()
-    return {"ok": True, "message_id": msg["Message-ID"]}
+    return {"ok": True, "message_id": msg["Message-ID"], "refused": refused}
+
+
+def _text(payload: dict[str, Any], key: str) -> str:
+    value = payload.get(key)
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise smtp.SendError(f"Invalid {key.replace('_', '-')}", "input")
+    return value
 
 
 @router.post("/translate")

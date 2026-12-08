@@ -208,9 +208,16 @@ def test_send_through_smtp(
     msg, to = delivered[0]
     assert to == ["friend@example.org"]
     assert msg["From"] == f"Tester <{account['email']}>"
+    # The upload went out: until 1.1.x every attachment was dropped, and
+    # this test uploaded one without looking for it.
+    [att] = list(msg.iter_attachments())
+    assert att.get_filename() == "note.txt" and att.get_content() == "hello"
     sync(app_client, aid)
     conn = imap(account["email"])
     assert seed.folder_count(conn, "Sent") == seed.FOLDERS["Sent"] + 1
+    [uid] = seed.search(conn, "Sent", f'HEADER Message-ID "{r.json()["message_id"]}"')
+    typ, data = conn.fetch(uid, "(BODY.PEEK[])")
+    assert typ == "OK" and b'filename="note.txt"' in data[0][1], "no attachment in the Sent copy"
     conn.logout()
     assert threads(app_client, aid, f'id:"{reply_to}" is:replied')["total"] == 1
 

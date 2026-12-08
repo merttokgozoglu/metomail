@@ -489,6 +489,12 @@ def message_id_of(raw: bytes) -> str | None:
     return m.group(1).decode("utf-8", errors="replace") if m else None
 
 
+def _chunks(uids: list[str], size: int = 500) -> Iterator[str]:
+    """UID sets of at most ``size`` UIDs, short enough for any command line."""
+    for i in range(0, len(uids), size):
+        yield ",".join(uids[i : i + size])
+
+
 def _quote_mailbox(name: str) -> str:
     return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
@@ -639,9 +645,41 @@ class WriteClient:
         if "UIDPLUS" in self.caps:
             typ, _ = self.conn.uid("EXPUNGE", uid)
         else:
-            typ, _ = self.conn.expunge()
+            typ = self._expunge_only(uid)
         if typ != "OK":
             raise ImapError("The server refused to expunge the message", "protocol")
+
+    def _expunge_only(self, uid: str) -> str:
+        """A plain EXPUNGE that removes ``uid`` and nothing else.
+
+        Without UIDPLUS, EXPUNGE removes every message flagged \\Deleted in the
+        folder, also ones another client flagged and the user can still
+        undelete there. Their flags are lifted for the expunge and put back,
+        also when lifting fails halfway. What remains: if the connection
+        drops in between they stay lifted (back as ordinary mail, not lost),
+        and a message another client flags in that moment is expunged."""
+        typ, data = self.conn.uid("SEARCH", "DELETED")
+        if typ != "OK":
+            return typ
+        others = [u.decode() for u in (data[0] or b"").split() if u.decode() != uid]
+        lifted: list[str] = []
+        try:
+            for part in _chunks(others):
+                typ, _ = self.conn.uid("STORE", part, "-FLAGS.SILENT", "(\\Deleted)")
+                if typ != "OK":
+                    return typ
+                lifted.append(part)
+            typ, _ = self.conn.expunge()
+            return typ
+        finally:
+            for part in lifted:
+                restored, _ = self.conn.uid("STORE", part, "+FLAGS.SILENT", "(\\Deleted)")
+                if restored != "OK":
+                    log.warning(
+                        "Could not flag %d messages in %s as deleted again",
+                        part.count(",") + 1,
+                        decode_mutf7(self.selected or ""),
+                    )
 
     def move(self, sources: list[str], message_id: str, dest: str) -> str:
         """Move a message to ``dest`` from the first source folder holding it."""
@@ -656,10 +694,15 @@ class WriteClient:
         elif "MOVE" in self.caps:
             typ, _ = self.conn.uid("MOVE", uid, dest_q)
         else:
+            # A retry after a refused STORE or expunge copies again: a second
+            # copy can be deleted, a lost original cannot. (Recognising the
+            # earlier copy by Message-ID and size could take a sender's
+            # look-alike for it and expunge the original; round-5 review.)
             typ, _ = self.conn.uid("COPY", uid, dest_q)
             if typ == "OK":
-                self.conn.uid("STORE", uid, "+FLAGS.SILENT", "(\\Deleted)")
-                self._expunge(uid)
+                typ, _ = self.conn.uid("STORE", uid, "+FLAGS.SILENT", "(\\Deleted)")
+                if typ == "OK":
+                    self._expunge(uid)
         if typ != "OK":
             raise ImapError(
                 f"The server refused to move the message to {decode_mutf7(dest)}", "protocol"

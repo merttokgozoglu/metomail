@@ -4,6 +4,7 @@ import pytest
 
 from metomail.imap import (
     Folder,
+    _chunks,
     decode_mutf7,
     encode_mutf7,
     parse_list,
@@ -144,3 +145,11 @@ def test_login_failure_keeps_what_the_server_said() -> None:
         server_text(imaplib.IMAP4.error("x\x00\x1b[31my" + "z" * 500))
         == ("x [31my" + "z" * 500)[:200]
     )
+
+
+def test_uid_sets_are_split_for_long_command_lines() -> None:
+    uids = [str(n) for n in range(1, 1002)]
+    parts = list(_chunks(uids))
+    assert [p.count(",") + 1 for p in parts] == [500, 500, 1]
+    assert ",".join(parts).split(",") == uids
+    assert list(_chunks([])) == []

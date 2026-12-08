@@ -15,6 +15,7 @@ import smtplib
 import ssl
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from email import message_from_bytes, policy
 from email.message import EmailMessage
 from email.utils import formatdate, getaddresses, make_msgid
 
@@ -26,8 +27,13 @@ from metomail.oauth import OAuthError
 log = logging.getLogger("metomail.smtp")
 
 MAX_ATTACHMENTS = 25 * 1024 * 1024
+MAX_REQUEST = 32 * 1024 * 1024  # a whole send request (app.py's limit)
 _MSGID_RE = re.compile(r"^<[^\s<>]+@[^\s<>]+>$")
 _ADDR_RE = re.compile(r"^[^@\s<>\"(),;:]+@[^@\s<>\"(),;:]+\.[^@\s<>\"(),;:]+$")
+# "Name <address>" with no other angle brackets: one recipient, whatever the
+# name holds ("bob@x.com", "x@acme via Helpdesk", "Bob [Sales]").
+_ANGLE_RE = re.compile(r"^[^<>]*<([^<>]*)>\s*$")
+_IDNA_DEVIATIONS = frozenset("\u00df\u1e9e\u03c2\u200c\u200d")  # ß ẞ ς ZWNJ ZWJ
 
 
 class SendError(Exception):
@@ -50,12 +56,19 @@ class Outgoing:
     def validate(self) -> None:
         if not self.to:
             raise SendError("Add at least one recipient", "input")
-        for header in ("subject",):
-            if any(c in getattr(self, header) for c in "\r\n"):
-                raise SendError("The subject must be a single line", "input")
+        # Any line break the email package knows (also U+2028, NEL, a vertical
+        # tab, which a replied-to subject can carry unseen): it raised a
+        # ValueError while building, a 500 (round-5 review).
+        if self.subject and self.subject.splitlines() != [self.subject]:
+            raise SendError("The subject must be a single line", "input")
         for addr in self.to + self.cc + self.bcc:
             if not _ADDR_RE.match(addr) or len(addr) > 254:
                 raise SendError(f"Not a valid email address: {addr}", "input")
+            if not addr.isascii():
+                raise SendError(
+                    f"Addresses with accented letters before the @ are not supported yet: {addr}",
+                    "input",
+                )
         if self.in_reply_to and not _MSGID_RE.match(self.in_reply_to):
             raise SendError("Invalid In-Reply-To header", "input")
         if self.references and not all(_MSGID_RE.match(r) for r in self.references.split()):
@@ -64,9 +77,45 @@ class Outgoing:
             raise SendError("Attachments are larger than 25 MB in total", "input")
 
 
-def parse_addresses(value: str | list[str]) -> list[str]:
-    items = value if isinstance(value, list) else [value]
-    return [addr for _, addr in getaddresses(items) if addr]
+def parse_addresses(value: object) -> list[str]:
+    """The addresses in a recipient field: a list of entries, one per person.
+
+    An entry that cannot be read is an error, never skipped: a strict parser
+    used to return nothing for a whole Cc or Bcc list when one display name
+    held an @ or brackets, and the message went out without them."""
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise SendError("Recipients must be a list of addresses", "input")
+    out: list[str] = []
+    for entry in (v.strip() for v in value):
+        if not entry:
+            continue
+        angle = _ANGLE_RE.match(entry)
+        found = [angle.group(1).strip()] if angle else [a for _, a in getaddresses([entry])]
+        if not found or not all(found):
+            raise SendError(f"Not a valid email address: {entry[:120]}", "input")
+        out.extend(_ascii_domain(a) for a in found)
+    return out
+
+
+def _ascii_domain(addr: str) -> str:
+    """``addr`` with an internationalised domain in its ASCII (IDNA) form."""
+    local, at, domain = addr.rpartition("@")
+    if not at or domain.isascii():
+        return addr
+    # Python's codec is IDNA 2003. Where it and IDNA 2008 (what registries
+    # use) turn a valid name into another valid name is these: "ß" and "ς"
+    # are mapped away (straße.de would go to strasse.de, another domain) and
+    # the joiners dropped (UTS 46 "deviation" characters). Other differences
+    # (letters newer than Unicode 3.2, some right-to-left labels) give a
+    # refusal or a name nobody can register: a bounce, never a stranger.
+    if any(c in _IDNA_DEVIATIONS for c in domain):
+        raise SendError(f"Sending to this domain is not supported yet: {domain}", "input")
+    try:
+        return f"{local}@{domain.encode('idna').decode('ascii')}"
+    except UnicodeError as exc:
+        raise SendError(f"Not a valid email address: {addr}", "input") from exc
 
 
 def build(account: Account, out: Outgoing) -> EmailMessage:
@@ -83,17 +132,25 @@ def build(account: Account, out: Outgoing) -> EmailMessage:
     if out.references:
         msg["References"] = out.references
     msg["User-Agent"] = "metomail"
-    msg.set_content(out.body or "")
+    body = out.body or ""
+    # 7-bit on the wire: an 8-bit body needs BODY=8BITMIME, which smtplib
+    # declares only for SMTPUTF8 messages, and not every server offers.
+    msg.set_content(body, cte=None if body.isascii() else "quoted-printable")
     for filename, data, ctype in out.attachments:
+        name = os.path.basename(filename.replace("\\", "/")) or "attachment"
         maintype, _, subtype = (ctype or "").partition("/")
         if not maintype or not subtype or "\n" in ctype:
             maintype, subtype = "application", "octet-stream"
-        msg.add_attachment(
-            data,
-            maintype=maintype,
-            subtype=subtype,
-            filename=os.path.basename(filename) or "attachment",
-        )
+        if (maintype, subtype) == ("message", "rfc822"):
+            # RFC 2046 5.2.1: an attached email is never base64 or
+            # quoted-printable. Sent as itself when it is 7-bit; otherwise as a
+            # plain file, which every client still opens.
+            if data.isascii() and max(map(len, data.splitlines()), default=0) <= 998:
+                inner = message_from_bytes(data, policy=policy.default)
+                msg.add_attachment(inner, filename=name, cte="7bit")
+                continue
+            maintype, subtype = "application", "octet-stream"
+        msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=name)
     return msg
 
 
@@ -164,11 +221,22 @@ def check(server: Server, password: str | Credential) -> None:
         raise SendError(f"Cannot reach the SMTP server: {exc}", "network") from exc
 
 
-def send(account: Account, accounts: Accounts, out: Outgoing) -> EmailMessage:
+def send(account: Account, accounts: Accounts, out: Outgoing) -> tuple[EmailMessage, list[str]]:
+    """Send ``out``; returns the message and the recipients the server
+    refused while taking the rest (the message went to everyone else)."""
     out.validate()
     if account.smtp is None:
         raise SendError("This account has no SMTP server configured", "config")
-    msg = build(account, out)
+    try:
+        msg = build(account, out)
+        # Serialised once before connecting: an attached email whose headers
+        # the generator cannot write (hundreds of nested comments) is an input
+        # error, not a 500 halfway through the SMTP session.
+        size = len(msg.as_bytes())
+    except (ValueError, RecursionError) as exc:
+        raise SendError(
+            "The message could not be put together; an attachment may be malformed", "input"
+        ) from exc
     recipients = out.to + out.cc + out.bcc
     server = account.smtp
     try:
@@ -176,10 +244,11 @@ def send(account: Account, accounts: Accounts, out: Outgoing) -> EmailMessage:
     except OAuthError as exc:
         raise SendError(str(exc), "auth" if exc.kind == "auth" else "network") from exc
     try:
-        with session(server, credential) as conn:
-            size = len(msg.as_bytes())
-            with socket_timeout(getattr(conn, "sock", None), upload_timeout(size)):
-                conn.send_message(msg, from_addr=account.email, to_addrs=recipients)
+        with (
+            session(server, credential) as conn,
+            socket_timeout(getattr(conn, "sock", None), upload_timeout(size)),
+        ):
+            refused = conn.send_message(msg, from_addr=account.email, to_addrs=recipients)
     except smtplib.SMTPAuthenticationError as exc:
         raise SendError(_auth_message(credential), "auth") from exc
     except smtplib.SMTPNotSupportedError as exc:
@@ -192,5 +261,8 @@ def send(account: Account, accounts: Accounts, out: Outgoing) -> EmailMessage:
         raise SendError(f"TLS error talking to {server.host}: {exc.reason or exc}", "tls") from exc
     except (TimeoutError, smtplib.SMTPException, OSError) as exc:
         raise SendError(f"Could not send through {server.host}: {exc}", "network") from exc
-
-    return msg
+    if refused:
+        log.warning(
+            "%s: the server refused %d of %d recipients", account.id, len(refused), len(recipients)
+        )
+    return msg, sorted(refused or {})

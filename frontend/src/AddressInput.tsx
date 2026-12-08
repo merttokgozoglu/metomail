@@ -8,10 +8,19 @@ function tokenStart(value: string): number {
   return Math.max(value.lastIndexOf(','), value.lastIndexOf(';')) + 1
 }
 
+/** A display name as RFC 5322 allows it: quoted when it holds a comma, an @,
+ *  brackets or other specials. Unquoted, "Doe, John" split into two
+ *  recipients and "Bob [Sales]" made the server drop the whole field. */
+export function quotedName(name: string): string {
+  const clean = name.replace(/["\\]/g, '').trim()
+  return /[()<>[\]:;@,.]/.test(clean) ? `"${clean}"` : clean
+}
+
 /** ``value`` with the address being typed replaced by ``s``. */
 export function withSuggestion(value: string, s: Suggestion): string {
   const head = value.slice(0, tokenStart(value))
-  const entry = s.name ? `${s.name} <${s.address}>` : s.address
+  const name = s.name ? quotedName(s.name) : ''
+  const entry = name ? `${name} <${s.address}>` : s.address
   return `${head ? head.replace(/\s*$/, ' ') : ''}${entry}, `
 }
 

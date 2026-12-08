@@ -11,7 +11,7 @@ import { SyncBanner } from './SyncProgress'
 import { ThreadList } from './ThreadList'
 import { ThreadView } from './ThreadView'
 import { useTheme } from './useTheme'
-import { forwardBody, forwardSubject, quoteBody, replySubject } from './util'
+import { forwardBody, forwardSubject, quoteBody, replyRecipients, replySubject, usableMessageId } from './util'
 
 const ACCOUNT_KEY = 'metomail-account'
 const DEFAULT_QUERY = 'tag:inbox'
@@ -259,7 +259,10 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
       setList(data)
       setPage(p)
       if (!keepCursor) setCursor(0)
-      setChecked(new Set())
+      // A refresh of the same page (after each sync) keeps what is still
+      // listed selected: on a phone a selection is built tap by tap.
+      const listed = new Set(data.threads.map(t => t.thread_id))
+      setChecked(prev => keepCursor ? new Set([...prev].filter(id => listed.has(id))) : new Set())
       const ids = data.threads.map(t => t.thread_id).filter(id => /^[0-9a-f]{16}$/.test(id))
       api.snippets(aid, ids).then(setSnippets).catch(() => setSnippets({}))
     } catch (e) {
@@ -381,33 +384,69 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
     perform(starred ? 'unstar' : 'star', items)
   }
 
-  const reply = useCallback((msg: Message, all: boolean) => {
-    const to = (msg.reply_to_list[0] ?? msg.sender).email
-    const own = new Set([account.email.toLowerCase()])
-    const cc = all ? [...msg.to_list, ...msg.cc_list].map(a => a.email)
-      .filter((a, i, list) => !own.has(a) && a !== to && list.indexOf(a) === i) : []
+  // One message is written at a time. Opening a reply or forward over an open
+  // one used to hand it the new data (mixing the two), and replacing it
+  // instead raced with a send in flight and with its draft (round-5
+  // reviews). The open one stays; the user sends or closes it first, and
+  // closing keeps its draft.
+  const composeOpen = useRef(false)
+  useEffect(() => { composeOpen.current = compose !== null }, [compose])
+  // Each opening gets a number: a reply still loading its References is
+  // dropped when anything else was opened meanwhile.
+  const composeSeq = useRef(0)
+  const composeBusy = useCallback(() => {
+    if (!composeOpen.current) return false
+    notify({ text: 'Send or close the message you are writing first (closing keeps its draft)' })
+    return true
+  }, [notify])
+  const showCompose = useCallback((data: ComposeData, seq: number) => {
+    composeOpen.current = true
+    setCompose({ ...data, seq })
+  }, [])
+  const openCompose = useCallback((data: ComposeData) => {
+    if (composeBusy()) return
+    showCompose(data, ++composeSeq.current)
+  }, [composeBusy, showCompose])
+  const closeCompose = useCallback(() => {
+    composeOpen.current = false
+    setCompose(null)
+  }, [])
+
+  const reply = useCallback(async (msg: Message, all: boolean) => {
+    if (composeBusy()) return
+    const ticket = ++composeSeq.current
+    const { to, cc } = replyRecipients(msg, account.email, all)
     // Messages without a usable Message-ID get notmuch's synthetic id, which
-    // is not an RFC 5322 msg-id and cannot go into In-Reply-To.
-    const threading = msg.id.includes('@') && !msg.id.startsWith('notmuch-sha1-')
-    setCompose({
+    // is not an RFC 5322 msg-id and cannot go into In-Reply-To; nor can one
+    // with nothing on a side of its "@" (sending refused the reply).
+    const threading = usableMessageId(msg.id)
+    // The parent's own References and its id, so every client threads the
+    // reply; the id alone if the server cannot say.
+    const references = threading
+      ? await api.replyReferences(aid, msg.id).catch(() => '') || `<${msg.id}>`
+      : undefined
+    if (composeSeq.current !== ticket || composeBusy()) return
+    showCompose({
       mode: all ? 'reply-all' : 'reply',
-      to,
+      to: to.join(', '),
       cc: cc.join(', '),
       subject: replySubject(msg.subject),
       body: quoteBody(msg.from, msg.date, msg.body_text),
       in_reply_to: threading ? `<${msg.id}>` : undefined,
-      references: threading ? `<${msg.id}>` : undefined,
-    })
-  }, [account.email])
+      references,
+      original: msg.id,
+    }, ticket)
+  }, [aid, account.email, composeBusy, showCompose])
 
   const forward = useCallback((msg: Message) => {
-    setCompose({
+    openCompose({
       mode: 'forward',
       subject: forwardSubject(msg.subject),
       body: forwardBody(msg.from, msg.date, msg.subject, msg.to, msg.body_text),
       forwardFrom: msg.has_attachment ? msg.id : undefined,
+      original: msg.id,
     })
-  }, [])
+  }, [openCompose])
 
   const navigate = useCallback(async (delta: number) => {
     if (!open) return
@@ -461,7 +500,7 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
           el.closest('button, a, summary, [role="button"], [role="tab"], [role="link"]')) return
       if (k === '?') { handled(); setHelp(true); return }
       if (k === '/') { handled(); searchRef.current?.focus(); return }
-      if (k === 'c' && canSend) { handled(); setCompose({ mode: 'compose' }); return }
+      if (k === 'c' && canSend) { handled(); openCompose({ mode: 'compose' }); return }
       if (k === 'e') { handled(); perform('archive'); return }
       if (k === '#') { handled(); perform('trash'); return }
       if (k === '!') { handled(); perform('spam'); return }
@@ -561,7 +600,7 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
         <Sidebar
           accounts={accounts} current={account} statuses={statuses} data={sidebar}
           activeQuery={query} canCompose={canSend}
-          onCompose={() => { setDrawer(false); setCompose({ mode: 'compose' }) }}
+          onCompose={() => { setDrawer(false); openCompose({ mode: 'compose' }) }}
           onSetUpSending={() => { setDrawer(false); onOpenSettings('accounts') }}
           onSwitchAccount={onSwitchAccount} onAddAccount={onAddAccount}
           onOpen={(key, q) => { setDrawer(false); goTo(key, q) }}
@@ -595,8 +634,15 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
             />
           ) : (
             <>
-              <div className="thread-list-toolbar">
+              <div className={`thread-list-toolbar ${checked.size ? 'selecting' : ''}`}>
                 <div className="toolbar-actions">
+                  {checked.size > 0 && (
+                    // Phones only (styles.css): their rows have no checkboxes to clear.
+                    <button className="btn-icon clear-selection" title="Clear selection"
+                            aria-label="Clear selection" onClick={() => setChecked(new Set())}>
+                      <span aria-hidden="true" className="material-icons-outlined">close</span>
+                    </button>
+                  )}
                   <input type="checkbox" className="select-all" checked={allChecked}
                          aria-label="Select all"
                          onChange={() => setChecked(allChecked ? new Set()
@@ -710,9 +756,15 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
 
       {compose && (
         <ComposeDialog
-          account={account} data={compose}
-          onClose={() => setCompose(null)}
-          onSent={() => { setCompose(null); notify({ text: 'Message sent' }); refresh() }}
+          key={compose.seq} account={account} data={compose}
+          onClose={closeCompose}
+          onSent={refused => {
+            closeCompose()
+            notify({ text: refused.length
+              ? `Sent, but the server refused ${refused.join(', ')}`
+              : 'Message sent' })
+            refresh()
+          }}
         />
       )}
     </div>

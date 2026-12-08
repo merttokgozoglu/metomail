@@ -1,6 +1,15 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, type PointerEvent } from 'react'
 import type { Thread } from './api'
+import { useNarrow } from './useNarrow'
 import { formatListDate } from './util'
+
+/** How long a finger rests on a row before it is selected. */
+export const LONG_PRESS_MS = 450
+const MOVE_SLOP_PX = 10
+/** How soon after lifting the finger the click that ends a long press comes. */
+const CLICK_AFTER_PRESS_MS = 400
+
+interface Press { timer: number, x: number, y: number, fired: boolean }
 
 const HIDDEN_TAGS = new Set(['unread', 'signed', 'passed', 'replied', 'encrypted', 'new', 'inbox',
                              'flagged', 'attachment', 'sent', 'draft', 'archive'])
@@ -20,6 +29,46 @@ interface Props {
 export function ThreadList({ threads, cursor, checked, snippets, hiddenLabels, onOpen, onCursor,
                              onCheck, onStar }: Props) {
   const listRef = useRef<HTMLUListElement>(null)
+  // Phones hide the checkboxes: a long press selects a conversation, and while
+  // any is selected a tap selects or clears one instead of opening it. There
+  // was no way to act on several conversations on a phone.
+  const narrow = useNarrow()
+  const selecting = narrow && checked.size > 0
+  const press = useRef<Press | null>(null)
+  // Until when a click is the one that ends a long press (iOS sends it,
+  // Android does not), which must not also open or toggle the row.
+  const swallowClickUntil = useRef(0)
+
+  function cancelPress() {
+    if (press.current) window.clearTimeout(press.current.timer)
+    press.current = null
+  }
+
+  function startPress(e: PointerEvent, id: string) {
+    // Any new finger ends a pending press: a second one is a pinch or a scroll.
+    cancelPress()
+    if (!narrow || e.pointerType === 'mouse' || !e.isPrimary) return
+    if ((e.target as HTMLElement).closest('button, input')) return
+    const p: Press = { timer: 0, x: e.clientX, y: e.clientY, fired: false }
+    p.timer = window.setTimeout(() => {
+      p.fired = true
+      onCheck(id, true)
+      navigator.vibrate?.(10)
+    }, LONG_PRESS_MS)
+    press.current = p
+  }
+
+  function movePress(e: PointerEvent) {
+    const p = press.current
+    if (p && !p.fired && Math.hypot(e.clientX - p.x, e.clientY - p.y) > MOVE_SLOP_PX) cancelPress()
+  }
+
+  function endPress(e: PointerEvent, lifted: boolean) {
+    if (lifted && press.current?.fired) swallowClickUntil.current = e.timeStamp + CLICK_AFTER_PRESS_MS
+    cancelPress()
+  }
+
+  useEffect(() => cancelPress, [])
 
   useEffect(() => {
     const el = listRef.current?.children[cursor] as HTMLElement | undefined
@@ -27,7 +76,7 @@ export function ThreadList({ threads, cursor, checked, snippets, hiddenLabels, o
   }, [cursor])
 
   return (
-    <ul className="thread-list" ref={listRef} role="list">
+    <ul className={`thread-list ${selecting ? 'selecting' : ''}`} ref={listRef} role="list">
       {threads.map((t, i) => {
         const unread = t.tags.includes('unread')
         const starred = t.tags.includes('flagged')
@@ -37,7 +86,19 @@ export function ThreadList({ threads, cursor, checked, snippets, hiddenLabels, o
         return (
           <li key={t.thread_id}
               className={`thread-row ${i === cursor ? 'selected' : ''} ${unread ? 'unread' : ''} ${isChecked ? 'checked' : ''}`}
-              onClick={() => onOpen(i)}
+              onClick={e => {
+                if (e.timeStamp < swallowClickUntil.current) {
+                  swallowClickUntil.current = 0
+                  return
+                }
+                if (selecting) onCheck(t.thread_id, !isChecked)
+                else onOpen(i)
+              }}
+              onPointerDown={e => startPress(e, t.thread_id)}
+              onPointerMove={movePress}
+              onPointerUp={e => endPress(e, true)}
+              onPointerCancel={e => endPress(e, false)}
+              onContextMenu={e => { if (press.current) e.preventDefault() }}
               onMouseEnter={() => onCursor(i)}
               // Reachable by keyboard: Tab lands on the cursor row, j/k or the
               // arrows move it, Enter opens it (the shortcut handler).

@@ -1,5 +1,7 @@
 // Small, dependency-free helpers shared by the UI.
 
+import type { Address } from './api'
+
 export function emailOf(header: string): string {
   const m = header.match(/<([^>]+)>/)
   return (m ? m[1] : header).trim().toLowerCase()
@@ -49,12 +51,51 @@ export function shortRecipients(header: string): string {
 const REPLY_PREFIX = /^\s*((re|aw|sv|antw|ynt|odp|rif|vs)\s*:\s*)+/i
 const FORWARD_PREFIX = /^\s*((fwd?|wg|tr|rv|i̇lt|enc|doorst)\s*:\s*)+/i
 
+/** A subject on one line: a sender's U+2028, NEL or vertical tab is invisible
+ *  in the field and made sending fail. */
+function oneLine(subject: string): string {
+  // Exactly the line breaks of Python's str.splitlines, which the server refuses.
+  // eslint-disable-next-line no-control-regex
+  return subject.replace(/[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]+/g, ' ')
+}
+
 export function replySubject(subject: string): string {
-  return REPLY_PREFIX.test(subject) ? subject : `Re: ${subject}`
+  const s = oneLine(subject)
+  return REPLY_PREFIX.test(s) ? s : `Re: ${s}`
 }
 
 export function forwardSubject(subject: string): string {
-  return FORWARD_PREFIX.test(subject) ? subject : `Fwd: ${subject}`
+  const s = oneLine(subject)
+  return FORWARD_PREFIX.test(s) ? s : `Fwd: ${s}`
+}
+
+/** Whether a message id can go into In-Reply-To and References: the rule the
+ *  server applies (text on both sides of the last "@", no space or brackets). */
+export function usableMessageId(id: string): boolean {
+  const at = id.lastIndexOf('@')
+  return at > 0 && at < id.length - 1 && id.length <= 250 && !/[\s<>]/.test(id) &&
+    !id.startsWith('notmuch-sha1-')
+}
+
+interface Replied { sender: Address; to_list: Address[]; cc_list: Address[]; reply_to_list: Address[] }
+
+/** Who a reply goes to. To a message you sent: its recipients again, not
+ *  yourself. Otherwise every Reply-To address, or else the sender. Reply all
+ *  adds the other recipients. Never you, never twice (case-insensitive). */
+export function replyRecipients(msg: Replied, me: string, all: boolean): { to: string[]; cc: string[] } {
+  const seen = new Set([me.toLowerCase()])
+  const take = (list: Address[]) => list.map(a => a.email).filter(a => {
+    const key = a.toLowerCase()
+    if (!a || seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+  const fromMe = msg.sender.email.toLowerCase() === me.toLowerCase()
+  const primary = fromMe ? msg.to_list : msg.reply_to_list.length ? msg.reply_to_list : [msg.sender]
+  const to = take(primary)
+  const cc = all ? take(fromMe ? msg.cc_list : [...msg.to_list, ...msg.cc_list]) : []
+  // A note to yourself: back to yourself.
+  return { to: to.length ? to : [msg.sender.email], cc }
 }
 
 export function quoteBody(from: string, date: string, body: string): string {

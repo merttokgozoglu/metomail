@@ -196,7 +196,10 @@ def render(account: Account, accounts: Accounts, pipeline_depth: int = 10) -> st
             f"Near :{name}-local:",
             f"Patterns {' '.join(patterns)}",
             "Create Both",
-            "Expunge Both",
+            # Only the local side: metomail makes its own deletions on the
+            # server (WriteClient), and an expunge there would also take every
+            # message another client merely flagged \Deleted, for good.
+            "Expunge Near",
             "CopyArrivalDate yes",
             "SyncState *",
             "",

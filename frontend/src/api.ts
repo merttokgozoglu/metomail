@@ -145,6 +145,8 @@ export interface Attachment {
   size: number
   inline: boolean
   content_id: string | null
+  /** Inside an email attached to this one (the .eml already carries it). */
+  nested?: boolean
 }
 
 export interface AuthStatus {
@@ -429,6 +431,11 @@ export const addresses = (account: string, q: string) =>
   get<{ addresses: { name: string; address: string }[] }>(
     `${acct(account)}/addresses?q=${encodeURIComponent(q)}`).then(r => r.addresses)
 
+/** The References header for a reply: the message's own chain and its id. */
+export const replyReferences = (account: string, messageId: string) =>
+  get<{ references: string }>(`${acct(account)}/message/references?id=${encodeURIComponent(messageId)}`)
+    .then(r => r.references)
+
 export const attachments = (account: string, messageId: string) =>
   get<Attachment[]>(`${acct(account)}/message/attachments?id=${encodeURIComponent(messageId)}`)
 
@@ -470,7 +477,10 @@ export interface Outgoing {
   references?: string
 }
 
-export function send(account: string, data: Outgoing, files: File[]): Promise<{ message_id: string }> {
+/** ``refused``: recipients the server turned down while taking the rest. */
+export interface SendResult { message_id: string; refused?: string[] }
+
+export function send(account: string, data: Outgoing, files: File[]): Promise<SendResult> {
   const form = new FormData()
   form.append('data', JSON.stringify(data))
   for (const f of files) form.append('attachments', f)

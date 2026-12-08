@@ -13,13 +13,15 @@ export interface ComposeData {
   in_reply_to?: string
   references?: string
   forwardFrom?: string // message id whose attachments are forwarded
+  original?: string // the message replied to or forwarded: its draft is its own
+  seq?: number // which opening of the dialog: a new one starts from scratch
 }
 
 interface Props {
   account: Account
   data: ComposeData
   onClose: () => void
-  onSent: () => void
+  onSent: (refused: string[]) => void
 }
 
 const TITLES = { compose: 'New message', reply: 'Reply', 'reply-all': 'Reply all', forward: 'Forward' }
@@ -48,9 +50,11 @@ function loadDraft(key: string): Draft | null {
 export function ComposeDialog({ account, data, onClose, onSent }: Props) {
   // One draft per new message, and one per reply or forward of a message, so
   // closing a half-written reply (Escape, ×) keeps it like a new message.
+  // Keyed on the message itself: the subject made two forwards of different
+  // messages with one subject resume each other (compose audit).
   const draftKey = data.mode === 'compose'
     ? `metomail-draft-${account.id}`
-    : `metomail-draft-${account.id}-${data.mode}-${data.in_reply_to ?? data.forwardFrom ?? data.subject ?? ''}`
+    : `metomail-draft-${account.id}-${data.mode}-${data.in_reply_to ?? data.original ?? data.forwardFrom ?? data.subject ?? ''}`
   const signature = account.signature ? `\n\n-- \n${account.signature}` : ''
   // Resume a local draft, so a closed dialog or tab does not lose it.
   const [draft] = useState(() => loadDraft(draftKey))
@@ -67,8 +71,13 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
   const [showBcc, setShowBcc] = useState(!!draft?.bcc)
   const [files, setFiles] = useState<File[]>([])
   const [sending, setSending] = useState(false)
+  // Forward: the original's files are still downloading (Send waits for them).
+  const [fetching, setFetching] = useState(!!data.forwardFrom)
+  const [missing, setMissing] = useState('') // what could not be attached; stays shown
   const [error, setError] = useState('')
   const [minimized, setMinimized] = useState(false)
+  // Sent or discarded: nothing to keep when the dialog goes away.
+  const finished = useRef(false)
   const fileRef = useRef<HTMLInputElement>(null)
   const firstField = useRef<HTMLInputElement>(null)
   const bodyRef = useRef<HTMLTextAreaElement>(null)
@@ -87,6 +96,12 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
     return () => clearTimeout(t)
   }, [saveDraft])
 
+  // Replaced by another reply or forward while open: keep what was typed
+  // since the last autosave.
+  const latestSave = useRef(saveDraft)
+  useEffect(() => { latestSave.current = saveDraft }, [saveDraft])
+  useEffect(() => () => { if (!finished.current) latestSave.current() }, [])
+
   useEffect(() => {
     if (data.mode === 'compose' || data.mode === 'forward') firstField.current?.focus()
     else {
@@ -98,17 +113,33 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
   useEffect(() => {
     if (!data.forwardFrom) return
     const id = data.forwardFrom
+    let live = true
+    // Send waits for these, and any that fail are named: a forward used to
+    // go out without them, silently (compose audit).
     api.attachments(account.id, id).then(async list => {
       const out: File[] = []
-      for (const a of list.filter(x => !x.inline || !x.content_id)) {
-        const res = await fetch(api.attachmentUrl(account.id, id, a.index))
-        if (res.ok) out.push(new File([await res.blob()], a.filename, { type: a.content_type }))
+      const failed: string[] = []
+      for (const a of list.filter(x => (!x.inline || !x.content_id) && !x.nested)) {
+        try {
+          const res = await fetch(api.attachmentUrl(account.id, id, a.index))
+          if (!res.ok) throw new Error(String(res.status))
+          out.push(new File([await res.blob()], a.filename, { type: a.content_type }))
+        } catch {
+          failed.push(a.filename)
+        }
       }
+      if (!live) return
       setFiles(f => [...f, ...out])
-    }).catch(() => {})
+      if (failed.length) setMissing(`Not attached (could not be fetched): ${failed.join(', ')}`)
+    }).catch(() => {
+      if (live) setMissing('The original\'s attachments could not be fetched; none are attached')
+    }).finally(() => { if (live) setFetching(false) })
+    return () => { live = false }
   }, [account.id, data.forwardFrom])
 
   const send = async () => {
+    // Ctrl+Enter reaches here while a send is in flight; it sent twice.
+    if (sending || fetching) return
     const toList = parseList(to)
     const ccList = parseList(cc)
     const bccList = parseList(bcc)
@@ -119,12 +150,13 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
     setSending(true)
     setError('')
     try {
-      await api.send(account.id, {
+      const result = await api.send(account.id, {
         to: toList, cc: ccList, bcc: bccList, subject, body,
         in_reply_to: data.in_reply_to, references: data.references,
       }, files)
+      finished.current = true
       localStorage.removeItem(draftKey)
-      onSent()
+      onSent(result.refused ?? [])
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Sending failed')
     } finally {
@@ -149,7 +181,8 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
     <div className="compose-dialog" role="dialog" aria-label={TITLES[data.mode]}
          onKeyDown={e => {
            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); send() }
-           if (e.key === 'Escape') { e.preventDefault(); saveDraft(); onClose() }
+           // Not while sending: the dialog must be there to say how it went.
+           if (e.key === 'Escape' && !sending) { e.preventDefault(); saveDraft(); onClose() }
          }}>
       <div className="compose-header">
         <span className="compose-title">{TITLES[data.mode]}</span>
@@ -157,12 +190,14 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
           <button className="compose-header-btn" onClick={() => setMinimized(true)} aria-label="Minimize">
             <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 18 }}>minimize</span>
           </button>
-          <button className="compose-header-btn" onClick={() => { saveDraft(); onClose() }} aria-label="Close">
+          <button className="compose-header-btn" onClick={() => { saveDraft(); onClose() }} aria-label="Close"
+                  disabled={sending}>
             <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 18 }}>close</span>
           </button>
         </div>
       </div>
       {error && <div className="compose-error" role="alert">{error}</div>}
+      {missing && <div className="compose-error" role="alert">{missing}</div>}
       <div className="compose-fields">
         <div className="compose-field">
           <label>From</label>
@@ -209,8 +244,9 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
         </div>
       )}
       <div className="compose-actions">
-        <button className="compose-send" onClick={send} disabled={sending} title="Send (Ctrl+Enter)">
-          {sending ? 'Sending…' : 'Send'}
+        <button className="compose-send" onClick={send} disabled={sending || fetching}
+                title={fetching ? 'Attaching the original\'s files…' : 'Send (Ctrl+Enter)'}>
+          {sending ? 'Sending…' : fetching ? 'Attaching…' : 'Send'}
         </button>
         <button className="compose-action-btn" onClick={() => fileRef.current?.click()} title="Attach files">
           <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 20 }}>attach_file</span>
@@ -218,8 +254,8 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
         <input ref={fileRef} type="file" multiple hidden
                onChange={e => { const list = e.target.files; if (list) setFiles(f => [...f, ...Array.from(list)]); e.target.value = '' }} />
         <div style={{ flex: 1 }} />
-        <button className="compose-action-btn" title="Discard"
-                onClick={() => { if (data.mode === 'compose') localStorage.removeItem(draftKey); onClose() }}>
+        <button className="compose-action-btn" title="Discard" disabled={sending}
+                onClick={() => { finished.current = true; localStorage.removeItem(draftKey); onClose() }}>
           <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 20 }}>delete</span>
         </button>
       </div>
