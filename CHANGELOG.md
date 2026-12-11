@@ -6,6 +6,8 @@ All notable changes to metomail are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-12
+
 ### Fixed
 
 - No attachment was ever sent: the upload check named the wrong class, so
@@ -193,6 +195,7 @@ browser and work with any IMAP server.
 - One container image for amd64 and arm64; configuration by environment
   variables; all state in one data volume.
 
-[Unreleased]: https://github.com/merttokgozoglu/metomail/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/merttokgozoglu/metomail/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/merttokgozoglu/metomail/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/merttokgozoglu/metomail/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/merttokgozoglu/metomail/releases/tag/v1.0.0
