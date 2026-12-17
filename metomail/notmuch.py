@@ -146,7 +146,10 @@ class Notmuch:
         return self.run(*args, **kw).decode("utf-8", errors="replace")
 
     def json(self, *args: str, **kw: Any) -> Any:
-        out = self.run(*args, **kw)
+        # notmuch copies a text part with no declared charset into its JSON
+        # byte for byte: one Latin-1 attachment made json.loads refuse the
+        # whole thread (and the snippets of every thread on its page).
+        out = self.run(*args, **kw).decode("utf-8", errors="replace")
         if not out.strip():
             return []
         try:
@@ -253,7 +256,22 @@ class Notmuch:
         return flatten(self.json(*args, "--", query))
 
     def raw(self, message_id: str) -> bytes:
-        return self.run("show", "--format=raw", "--exclude=false", "--", id_query(message_id))
+        query = id_query(message_id)
+        out = self.run("show", "--format=raw", "--exclude=false", "--", query)
+        if out.strip():
+            return out
+        # Marking a message read renames its file (synchronize_flags), and so
+        # does mbsync when another client changes a flag. A read in that
+        # window found the old name gone, and the reading pane showed no
+        # attachments on the first open of an unread message. The file is
+        # still there under its new flags.
+        for name in self.text("search", "--output=files", "--exclude=false", "--", query).split(
+            "\n"
+        ):
+            found = _current_file(Path(name), self.mail_dir) if name else None
+            if found is not None:
+                return found.read_bytes()
+        return out
 
     def tags(self, query: str = "*") -> list[str]:
         return [
@@ -280,6 +298,28 @@ class Notmuch:
                 lines.append(" ".join(changes) + " -- " + query)
         if lines:
             self.run("tag", "--batch", stdin=("\n".join(lines) + "\n").encode(), check=True)
+
+
+def _current_file(path: Path, mail_dir: Path) -> Path | None:
+    """``path`` or, renamed since it was indexed, the same Maildir message
+    under other flags: same unique name, in ``cur`` or ``new``."""
+    try:
+        root = mail_dir.resolve()
+        folder = path.parent.resolve()
+        if not folder.is_relative_to(root) or folder.name not in ("cur", "new"):
+            return None
+        if path.is_file():
+            return path
+        unique = path.name.split(":2,")[0]
+        for where in (folder.parent / "cur", folder.parent / "new"):
+            for entry in os.scandir(where) if where.is_dir() else ():
+                if entry.is_file() and (
+                    entry.name == unique or entry.name.startswith(unique + ":2,")
+                ):
+                    return Path(entry.path)
+    except OSError:
+        return None
+    return None
 
 
 _DEEP = threading.Lock()

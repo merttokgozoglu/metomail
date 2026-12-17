@@ -5,11 +5,17 @@ reach them. Security reports are taken seriously and answered promptly.
 
 ## Reporting a vulnerability
 
-Please **do not open a public issue**. Use GitHub's private vulnerability
-reporting: *Security → Report a vulnerability* on the repository. Include the
-version, how to reproduce it, and what an attacker gains. You will get an
-acknowledgement within a few days, and credit in the release notes if you
-want it.
+Please **do not open a public issue**. Report it privately on whichever host
+you use:
+
+- **GitHub**: *Security → Report a vulnerability* on the repository
+  (private vulnerability reporting).
+- **GitLab**: a new issue with *This issue is confidential* ticked, so only
+  the maintainers can read it.
+
+Include the version, how to reproduce it, and what an attacker gains. You
+will get an acknowledgement within a few days, and credit in the release
+notes if you want it.
 
 Supported versions: the latest release.
 
@@ -22,10 +28,11 @@ controls, behind TLS when reachable from other devices.
 
 - *Hostile mail.* Anyone can send you a message. Message HTML is shown in a
   sandboxed frame with no scripts; remote content (images, fonts, CSS) is
-  blocked by a Content-Security-Policy until you allow the sender; sender-
-  declared MIME types are never used as a response type or put into markup,
-  and file names are sanitised before they reach a download header; Message-IDs, tags and folder names are quoted or validated before
-  they reach a notmuch query, and tag changes travel on stdin, never argv.
+  blocked by a Content-Security-Policy until you allow the sender;
+  sender-declared MIME types are never used as a response type or put into
+  markup, and file names are sanitised before they reach a download header;
+  Message-IDs, tags and folder names are quoted or validated before they
+  reach a notmuch query, and tag changes travel on stdin, never argv.
 - *Other websites in your browser.* Every state-changing request needs a
   CSRF token bound to the session and a same-origin `Origin`; the session
   cookie is `HttpOnly` and `SameSite=Strict`, and `Secure` behind HTTPS.

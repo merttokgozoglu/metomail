@@ -70,10 +70,24 @@ export function ThreadList({ threads, cursor, checked, snippets, hiddenLabels, o
 
   useEffect(() => cancelPress, [])
 
+  // The cursor row is kept in view when the keyboard moves it, not when the
+  // mouse does: hovering a row half under the toolbar or the window's edge
+  // scrolled the list under the pointer.
+  const byPointer = useRef(false)
   useEffect(() => {
+    if (byPointer.current) {
+      byPointer.current = false
+      return
+    }
     const el = listRef.current?.children[cursor] as HTMLElement | undefined
     el?.scrollIntoView({ block: 'nearest' })
   }, [cursor])
+
+  function pointTo(i: number) {
+    if (i === cursor) return
+    byPointer.current = true
+    onCursor(i)
+  }
 
   return (
     <ul className={`thread-list ${selecting ? 'selecting' : ''}`} ref={listRef} role="list">
@@ -99,7 +113,7 @@ export function ThreadList({ threads, cursor, checked, snippets, hiddenLabels, o
               onPointerUp={e => endPress(e, true)}
               onPointerCancel={e => endPress(e, false)}
               onContextMenu={e => { if (press.current) e.preventDefault() }}
-              onMouseEnter={() => onCursor(i)}
+              onMouseEnter={() => pointTo(i)}
               // Reachable by keyboard: Tab lands on the cursor row, j/k or the
               // arrows move it, Enter opens it (the shortcut handler).
               tabIndex={i === cursor ? 0 : -1}
@@ -116,7 +130,10 @@ export function ThreadList({ threads, cursor, checked, snippets, hiddenLabels, o
             </button>
             <span className="thread-authors">{t.authors}</span>
             <div className="thread-content">
-              {labels.slice(0, 3).map(tag => <span key={tag} className="tag">{tag}</span>)}
+              {labels.slice(0, 3).map(tag => <span key={tag} className="tag" title={tag}>{tag}</span>)}
+              {labels.length > 3 && (
+                <span className="tag more" title={labels.slice(3).join(', ')}>+{labels.length - 3}</span>
+              )}
               <span className="thread-subject">{t.subject}</span>
               {snippet && <span className="thread-snippet"> — {snippet}</span>}
             </div>

@@ -29,7 +29,8 @@ Usage: install.sh [options]
   --listen ADDR      address to listen on (default: 127.0.0.1; 0.0.0.0 exposes
                      plain HTTP to your network: put a TLS proxy in front)
   --name NAME        container name (default: metomail)
-  --volume NAME      data volume (default: metomail-data)
+  --volume NAME      data volume (default: the one it already uses, or
+                     metomail-data)
   --runtime R        docker or podman (default: whichever is installed)
   --yes              do not ask; install Podman if no container runtime exists
   --no-browser       do not open a browser
@@ -48,9 +49,12 @@ die() { printf 'metomail: %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 # Questions go to the terminal, not stdin: under `curl | sh` stdin is the script.
+# The probe runs in a subshell: a failed redirection on ':' (a special
+# built-in) ends a POSIX shell, so dash, BusyBox and bash --posix used to exit
+# here without a word when there was no terminal.
 ask() {
     [ "$YES" = 1 ] && return 0
-    if ! { : </dev/tty; } 2>/dev/null; then
+    if ! (: </dev/tty) 2>/dev/null; then
         warn "$1 — no terminal to ask on; run again with --yes to allow it."
         return 1
     fi
@@ -241,6 +245,18 @@ EOF
 
 label() { rt inspect -f "{{ index .Config.Labels \"io.metomail.$1\" }}" "$NAME" 2>/dev/null || true; }
 
+# Without --volume, keep using the volume the existing container has: an update
+# or --purge after `--volume other` must not switch to (or delete) the default.
+mounted_volume() {
+    rt inspect -f '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' \
+        "$NAME" 2>/dev/null || true
+}
+keep_volume() {
+    [ -z "$VOLUME" ] || return 0
+    VOLUME=$(mounted_volume)
+    case "$VOLUME" in ''|*[!A-Za-z0-9_.-]*) VOLUME=metomail-data ;; esac
+}
+
 choose_port() {
     if [ -n "$PORT" ]; then
         return
@@ -269,6 +285,7 @@ open_browser() {
 
 uninstall() {
     find_runtime
+    keep_volume
     if rt container inspect "$NAME" >/dev/null 2>&1; then
         step "Removing the container $NAME"
         rt rm -f "$NAME" >/dev/null
@@ -304,6 +321,7 @@ install() {
 
     existing=0
     rt container inspect "$NAME" >/dev/null 2>&1 && existing=1
+    keep_volume
     if [ "$existing" = 1 ] && [ -z "$PORT" ] && [ "$LISTEN" = 127.0.0.1 ]; then
         previous_listen=$(label listen)
         [ -n "$previous_listen" ] && LISTEN=$previous_listen
@@ -315,7 +333,8 @@ install() {
         new_image=$(rt image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || true)
         state=$(rt inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null || true)
         if [ -n "$new_image" ] && [ "$running_image" = "$new_image" ] && [ "$state" = true ] &&
-            [ "$(label port)" = "$PORT" ] && [ "$(label listen)" = "$LISTEN" ]; then
+            [ "$(label port)" = "$PORT" ] && [ "$(label listen)" = "$LISTEN" ] &&
+            [ "$(mounted_volume)" = "$VOLUME" ]; then
             say "metomail is already up to date."
         else
             step "Updating metomail (your data stays in $VOLUME)"
@@ -379,14 +398,21 @@ install() {
     say "  Update:      run this installer again"
     say "  Logs:        $show logs -f $NAME"
     say "  Password:    $show exec -it $NAME metomail set-password"
-    say "  Remove:      install.sh --uninstall   (keeps your data)"
+    # Under `curl | sh` there is no install.sh on disk to run again.
+    if [ -f "$0" ] && grep -q 'metomail installer' "$0" 2>/dev/null; then
+        again="sh $0"
+    else
+        again="curl -fsSL $SCRIPT_URL | sh -s --"
+    fi
+    say "  Remove:      $again --uninstall   (keeps your data)"
 }
 
 main() {
+    SCRIPT_URL=https://github.com/merttokgozoglu/metomail/releases/latest/download/install.sh
     VERSION=${METOMAIL_VERSION:-latest}
     IMAGE=${METOMAIL_IMAGE:-}
     NAME=${METOMAIL_NAME:-metomail}
-    VOLUME=${METOMAIL_VOLUME:-metomail-data}
+    VOLUME=${METOMAIL_VOLUME:-}   # default: the container's own, else metomail-data
     LISTEN=${METOMAIL_LISTEN:-127.0.0.1}
     PORT=${METOMAIL_PORT:-}
     RUNTIME=${METOMAIL_RUNTIME:-}

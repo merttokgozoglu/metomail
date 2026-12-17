@@ -1,0 +1,239 @@
+# GitLab CI: the checks of .github/workflows/ci.yml, and on a v* tag the
+# release of .github/workflows/release.yml (multi-arch image in this
+# project's container registry, a GitLab release with notes from
+# CHANGELOG.md and the installers attached).
+#
+# Needs a runner that can run Docker-in-Docker (privileged), as gitlab.com's
+# shared Linux runners can, and the project's container registry. The arm64
+# build runs under QEMU; set METOMAIL_SKIP_ARM64=1 on a runner that cannot
+# install binfmt handlers. Nothing here runs the installers on Windows: the
+# GitHub workflow does that, this one lints install.ps1.
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG =~ /^v/
+  auto_cancel:
+    on_new_commit: interruptible
+
+stages: [prepare, check, image, release]
+
+default:
+  interruptible: true
+
+variables:
+  DOCKER_VERSION: "28"
+  DOVECOT_IMAGE: $CI_REGISTRY_IMAGE/test-dovecot:$CI_COMMIT_REF_SLUG
+
+.docker:
+  image: docker:${DOCKER_VERSION}-cli
+  services:
+    - name: docker:${DOCKER_VERSION}-dind
+      alias: docker
+  variables:
+    # dind without TLS: the daemon is reachable only from this job.
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  before_script:
+    - until docker info >/dev/null 2>&1; do sleep 1; done
+
+# The integration tests' IMAP server, built from dev/dovecot and used as a
+# service by the Python jobs (services need an image in a registry).
+test-dovecot:
+  extends: .docker
+  stage: prepare
+  script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - docker build -t "$DOVECOT_IMAGE" dev/dovecot
+    - docker push "$DOVECOT_IMAGE"
+
+python:
+  stage: check
+  image: python:${PYTHON}-slim
+  parallel:
+    matrix:
+      # The oldest version pyproject.toml allows, and the image's.
+      - PYTHON: ["3.11", "3.15"]
+  services:
+    - name: $DOVECOT_IMAGE
+      alias: dovecot
+  variables:
+    METOMAIL_TEST_IMAP: dovecot:143
+    PIP_CACHE_DIR: $CI_PROJECT_DIR/.cache/pip
+  cache:
+    key: pip-$PYTHON
+    paths: [.cache/pip]
+  script:
+    - apt-get update && apt-get install -y --no-install-recommends notmuch isync libsasl2-modules-kdexoauth2
+    - pip install -r requirements.lock --require-hashes && pip install --no-deps -e . && pip install pytest pytest-cov httpx ruff mypy
+    - ruff check metomail tests && ruff format --check metomail tests
+    - mypy metomail
+    - for i in $(seq 1 30); do python -c 'import socket; socket.create_connection(("dovecot", 143), 2)' 2>/dev/null && break; sleep 1; done
+    - pytest --cov=metomail --cov-report=term-missing:skip-covered --cov-fail-under=80 --junitxml=report.xml
+  coverage: '/^TOTAL.*\s(\d+(?:\.\d+)?)%/'
+  artifacts:
+    when: always
+    reports:
+      junit: report.xml
+
+frontend:
+  stage: check
+  image: node:26-slim
+  needs: []
+  variables:
+    npm_config_cache: $CI_PROJECT_DIR/.cache/npm
+  cache:
+    key:
+      files: [frontend/package-lock.json]
+    paths: [.cache/npm]
+  script:
+    - cd frontend
+    - npm ci --ignore-scripts
+    - npm run lint
+    - npm test
+    - npm run build
+
+installers-lint:
+  stage: check
+  needs: []
+  image:
+    name: mcr.microsoft.com/powershell:latest
+    entrypoint: [""]
+  script:
+    - |
+      pwsh -NoProfile -Command '
+        $errs = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile("$PWD/install/install.ps1", [ref]$null, [ref]$errs)
+        if ($errs.Count) { $errs; exit 1 }
+        ./install/install.ps1 -Help
+        Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+        $r = Invoke-ScriptAnalyzer -Path install/install.ps1 -Severity Warning,Error -ExcludeRule PSAvoidUsingWriteHost
+        $r
+        if ($r) { exit 1 }'
+
+shellcheck:
+  stage: check
+  needs: []
+  image:
+    name: koalaman/shellcheck-alpine:stable
+  script:
+    - shellcheck --shell=sh install/install.sh
+
+build-image:
+  extends: .docker
+  stage: image
+  needs: [python, frontend, shellcheck]
+  script:
+    - docker buildx build --load -t metomail:ci .
+    # Smoke test. Published ports live in the dind service's network, so
+    # checks that need 127.0.0.1 run in a container on that network.
+    - docker run -d --name mm -p 127.0.0.1:9700:9700 metomail:ci
+    - inhost() { docker run --rm -i --network host -e DOCKER_HOST=tcp://127.0.0.1:2375 "docker:${DOCKER_VERSION}-cli" "$@"; }
+    - inhost sh -c 'for i in $(seq 1 30); do wget -qO /dev/null http://127.0.0.1:9700/api/health && exit 0; sleep 1; done; exit 1'
+    # Output goes to files first: grep -q in a pipe would cut the writer off
+    # mid-stream, which pipefail reports as a failure.
+    - inhost wget -qO- http://127.0.0.1:9700/ > index.html && grep -q '<div id="root">' index.html
+    - docker logs mm 2>&1 | grep -q 'setup code'
+    # The installer, for real, against this image. The smoke-test container
+    # holds port 9700, so it also has to find a free port.
+    - inhost sh -s -- --image metomail:ci --name mm-sh --volume mm-sh-data --no-browser < install/install.sh | tee sh.log
+    - grep -q 'Setup code:' sh.log && grep -q '127.0.0.1:9701' sh.log
+    - inhost sh -s -- --image metomail:ci --name mm-sh --volume mm-sh-data --no-browser < install/install.sh > again.log
+    - grep -q 'already up to date' again.log
+    - inhost sh -s -- --uninstall --purge --yes --name mm-sh --volume mm-sh-data < install/install.sh
+    - if docker volume inspect mm-sh-data >/dev/null 2>&1; then echo "purge left the volume"; exit 1; fi
+
+# The release builds arm64 under emulation; build it here too so a break
+# shows up before a tag does.
+build-image-arm64:
+  extends: .docker
+  stage: image
+  needs: [python, frontend]
+  rules:
+    - if: $METOMAIL_SKIP_ARM64
+      when: never
+    - when: on_success
+  script:
+    - docker run --privileged --rm tonistiigi/binfmt --install arm64
+    - docker buildx create --use --name multiarch
+    - docker buildx build --platform linux/arm64 -t metomail:ci-arm64 .
+
+release-image:
+  extends: .docker
+  stage: release
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/
+  script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - docker run --privileged --rm tonistiigi/binfmt --install arm64
+    - docker buildx create --use --name multiarch
+    - version="${CI_COMMIT_TAG#v}"
+    - tags="-t $CI_REGISTRY_IMAGE:$version"
+    # 1.2.0 is also 1.2 and latest; a pre-release (1.3.0-rc.1) is only itself.
+    - |
+      case "$version" in
+        *-*) ;;
+        *) tags="$tags -t $CI_REGISTRY_IMAGE:${version%.*} -t $CI_REGISTRY_IMAGE:latest" ;;
+      esac
+    - >
+      docker buildx build --push --platform linux/amd64,linux/arm64
+      $tags --provenance=true --sbom=true
+      --label org.opencontainers.image.source="$CI_PROJECT_URL"
+      --label org.opencontainers.image.revision="$CI_COMMIT_SHA"
+      --label org.opencontainers.image.version="$version"
+      --label org.opencontainers.image.licenses=AGPL-3.0-or-later
+      .
+
+# Installers and their checksums in the generic package registry, linked
+# from the release so that .../-/releases/permalink/latest/downloads/install.sh
+# always serves the newest one.
+release-files:
+  stage: release
+  image: alpine:3
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/
+  script:
+    - apk add --no-cache curl
+    - version="${CI_COMMIT_TAG#v}"
+    - awk -v v="$version" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md > notes.md
+    - test -s notes.md || echo "See CHANGELOG.md" > notes.md
+    - cp install/install.sh install/install.ps1 . && sha256sum install.sh install.ps1 > SHA256SUMS
+    - |
+      for f in install.sh install.ps1 SHA256SUMS; do
+        curl -fsS --header "JOB-TOKEN: $CI_JOB_TOKEN" --upload-file "$f" \
+          "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/metomail/$CI_COMMIT_TAG/$f"
+      done
+  artifacts:
+    paths: [notes.md]
+
+release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/cli:latest
+  needs: [release-image, release-files]
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/
+  variables:
+    FILES: $CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/metomail
+  script:
+    - echo "Releasing $CI_COMMIT_TAG"
+  release:
+    tag_name: $CI_COMMIT_TAG
+    name: $CI_COMMIT_TAG
+    description: ./notes.md
+    assets:
+      links:
+        - name: install.sh
+          url: $FILES/${CI_COMMIT_TAG}/install.sh
+          filepath: /install.sh
+          link_type: package
+        - name: install.ps1
+          url: $FILES/${CI_COMMIT_TAG}/install.ps1
+          filepath: /install.ps1
+          link_type: package
+        - name: SHA256SUMS
+          url: $FILES/${CI_COMMIT_TAG}/SHA256SUMS
+          filepath: /SHA256SUMS
+          link_type: package

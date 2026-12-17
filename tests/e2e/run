@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Browser end-to-end tests: a fresh metomail container, a Dovecot to sync
+# from, a Mailpit to send to, and Playwright driving the web UI.
+#
+#   tests/e2e/run                      # build nothing; use $E2E_IMAGE (default metomail:e2e)
+#   tests/e2e/run --build              # build the image from this checkout first
+#   tests/e2e/run --keep               # leave the containers running afterwards
+#   tests/e2e/run -- --project=desktop # anything after -- goes to `playwright test`
+#
+# The metomail container starts empty on every run (auth on, no accounts), so
+# the first-run test sees what a new user sees. Dovecot is reused when one
+# already listens on $E2E_SEED_IMAP_PORT (the dev stack's); otherwise one is
+# started from dev/dovecot. Every container this script starts is named
+# "$E2E_PREFIX..." and removed at the end unless --keep is given.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+
+PREFIX=${E2E_PREFIX:-mm-e}
+IMAGE=${E2E_IMAGE:-metomail:e2e}
+PORT=${E2E_PORT:-9815}
+NETWORK=${E2E_NETWORK:-metomail-dev_default}
+IMAP_PORT=${E2E_SEED_IMAP_PORT:-11143}
+MAILPIT_IMAGE=${E2E_MAILPIT_IMAGE:-axllent/mailpit:v1.35.1}
+
+build=0 keep=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --build) build=1 ;;
+    --keep) keep=1 ;;
+    --) shift; break ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    *) break ;;
+  esac
+  shift
+done
+
+log() { printf '\033[1m[e2e]\033[0m %s\n' "$*" >&2; }
+
+started=()
+made_network=0
+cleanup() {
+  local code=$?
+  if [ "$keep" = 1 ]; then
+    log "leaving ${started[*]+${started[*]}} running (--keep)"
+  else
+    if [ "$code" != 0 ] && docker inspect "$PREFIX" >/dev/null 2>&1; then
+      log "metomail log (last 40 lines):"
+      docker logs --tail 40 "$PREFIX" 2>&1 | sed 's/^/    /' >&2 || true
+    fi
+    for c in ${started[@]+"${started[@]}"}; do docker rm -f -v "$c" >/dev/null 2>&1 || true; done
+    [ "$made_network" = 1 ] && docker network rm "$NETWORK" >/dev/null 2>&1 || true
+  fi
+  exit "$code"
+}
+trap cleanup EXIT
+
+if [ "$build" = 1 ] || ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  log "building $IMAGE from $root"
+  docker build -t "$IMAGE" "$root"
+fi
+
+if ! docker network inspect "$NETWORK" >/dev/null 2>&1; then
+  log "creating network $NETWORK"
+  docker network create "$NETWORK" >/dev/null
+  made_network=1
+fi
+
+# An IMAP greeting, not just an open port: Docker's proxy accepts
+# connections before the server behind it is up.
+imap_ready() {
+  (exec 3<>"/dev/tcp/127.0.0.1/$1" && IFS= read -r -t 3 line <&3 && case "$line" in '* OK'*) ;; *) exit 1 ;; esac) 2>/dev/null
+}
+
+if imap_ready "$IMAP_PORT"; then
+  log "using the Dovecot already on 127.0.0.1:$IMAP_PORT (reachable as \"dovecot\" on $NETWORK)"
+else
+  log "starting Dovecot ($PREFIX-dovecot)"
+  docker image inspect metomail-e2e-dovecot >/dev/null 2>&1 ||
+    docker build -q -t metomail-e2e-dovecot "$root/dev/dovecot" >/dev/null
+  docker rm -f -v "$PREFIX-dovecot" >/dev/null 2>&1 || true
+  docker run -d --name "$PREFIX-dovecot" --network "$NETWORK" --network-alias dovecot \
+    -p "127.0.0.1:$IMAP_PORT:143" metomail-e2e-dovecot >/dev/null
+  started+=("$PREFIX-dovecot")
+  for i in $(seq 1 60); do
+    imap_ready "$IMAP_PORT" && break
+    [ "$i" = 60 ] && { log "Dovecot did not come up"; exit 1; }
+    sleep 0.5
+  done
+fi
+
+log "starting Mailpit ($PREFIX-mailpit)"
+docker rm -f -v "$PREFIX-mailpit" >/dev/null 2>&1 || true
+# No host port: the tests read its API through `docker exec`.
+docker run -d --name "$PREFIX-mailpit" --network "$NETWORK" \
+  -e MP_SMTP_AUTH_ACCEPT_ANY=1 -e MP_SMTP_AUTH_ALLOW_INSECURE=1 "$MAILPIT_IMAGE" >/dev/null
+started+=("$PREFIX-mailpit")
+
+log "starting metomail ($PREFIX from $IMAGE) on 127.0.0.1:$PORT"
+docker rm -f -v "$PREFIX" >/dev/null 2>&1 || true
+# The default sync interval (5 min) keeps background syncs out of the run;
+# the tests trigger the syncs they need.
+docker run -d --name "$PREFIX" --network "$NETWORK" -p "127.0.0.1:$PORT:9700" \
+  -e METOMAIL_LOG_LEVEL=info "$IMAGE" >/dev/null
+started+=("$PREFIX")
+for i in $(seq 1 60); do
+  curl -fsS "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1 && break
+  [ "$i" = 60 ] && { log "metomail did not come up"; exit 1; }
+  sleep 0.5
+done
+
+cd "$here"
+[ -d node_modules/@playwright/test ] || npm ci --ignore-scripts --no-audit --no-fund
+rm -rf .state
+
+export E2E_BASE_URL="http://127.0.0.1:$PORT" E2E_CONTAINER="$PREFIX" E2E_MAILPIT="$PREFIX-mailpit" \
+       E2E_SEED_IMAP_PORT="$IMAP_PORT" E2E_SMTP_HOST="$PREFIX-mailpit"
+start=$(date +%s)
+set +e
+npx playwright test "$@"
+code=$?
+set -e
+log "playwright finished in $(( $(date +%s) - start )) s (exit $code); report: tests/e2e/playwright-report"
+exit "$code"

@@ -133,3 +133,48 @@ jobs:
           $r = Invoke-ScriptAnalyzer -Path install/install.ps1 -Severity Warning,Error -ExcludeRule PSAvoidUsingWriteHost
           $r
           if ($r) { exit 1 }
+
+  e2e:
+    name: Browser end-to-end (Playwright)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: tests/e2e/package-lock.json
+      - uses: docker/setup-buildx-action@v4
+      # Both images through BuildKit with load: true. (A plain `docker build`
+      # on the docker-container builder set up above would leave its result
+      # in the build cache, not in `docker images`.)
+      - name: Build metomail
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: metomail:e2e
+          cache-from: type=gha
+      - name: Build the test Dovecot
+        uses: docker/build-push-action@v7
+        with:
+          context: dev/dovecot
+          load: true
+          tags: metomail-e2e-dovecot
+      - name: Install Playwright and Chromium
+        working-directory: tests/e2e
+        run: npm ci --ignore-scripts --no-audit --no-fund && npx playwright install --with-deps chromium
+      - name: Run
+        env:
+          E2E_IMAGE: metomail:e2e
+        run: tests/e2e/run
+      - name: Keep the report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-report
+          path: |
+            tests/e2e/playwright-report
+            tests/e2e/test-results
+          retention-days: 14

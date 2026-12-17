@@ -19,6 +19,11 @@ volumes:
   metomail-data:
 ```
 
+The image is `ghcr.io/merttokgozoglu/metomail`, for amd64 and arm64, tagged
+`latest`, `1.2` and `1.2.0` style. A copy hosted on GitLab publishes the same
+tags to its own container registry (`registry.gitlab.com/<group>/metomail`
+on gitlab.com); use that path instead if you prefer it.
+
 On first start metomail makes a one-time **setup code**; print it with:
 
 ```bash
@@ -32,6 +37,10 @@ chosen a password.)
 Only someone with that code can choose the password, so an instance that
 is briefly reachable before you finish setting it up cannot be claimed by a
 stranger.
+
+Wrong passwords are limited per client address (10 in 5 minutes) and for
+everyone together (30 in 5 minutes, which pauses new sign-ins and logs a
+warning). Sessions already signed in keep working.
 
 ## Behind a reverse proxy (TLS)
 

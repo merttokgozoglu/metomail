@@ -30,7 +30,7 @@ function Install-Metomail {
         [string]$Port = $env:METOMAIL_PORT,
         [string]$Listen = $(if ($env:METOMAIL_LISTEN) { $env:METOMAIL_LISTEN } else { '127.0.0.1' }),
         [string]$Name = $(if ($env:METOMAIL_NAME) { $env:METOMAIL_NAME } else { 'metomail' }),
-        [string]$Volume = $(if ($env:METOMAIL_VOLUME) { $env:METOMAIL_VOLUME } else { 'metomail-data' }),
+        [string]$Volume = $env:METOMAIL_VOLUME,
         [string]$Runtime = $env:METOMAIL_RUNTIME,
         [switch]$Yes = ($env:METOMAIL_YES -eq '1'),
         [switch]$NoBrowser,
@@ -53,7 +53,7 @@ Usage: install.ps1 [-Version TAG] [-Image REF] [-Port N] [-Listen ADDR] [-Name N
   -Port       port on this machine (default: 9700, or the next free one)
   -Listen     address to listen on (default: 127.0.0.1)
   -Name       container name (default: metomail)
-  -Volume     data volume (default: metomail-data)
+  -Volume     data volume (default: the one it already uses, or metomail-data)
   -Runtime    docker or podman (default: whichever is installed)
   -Yes        do not ask; install Podman if no container runtime exists
   -NoBrowser  do not open a browser
@@ -214,6 +214,22 @@ Run it again to update metomail to the newest version.
         return (($out | Select-Object -First 1) -as [string]).Trim()
     }
 
+    function MountedVolume {
+        $out = Rt @('inspect', '-f', '{{range .Mounts}}{{if eq .Destination `/data`}}{{.Name}}{{end}}{{end}}', $Name)
+        if ($st.Code -ne 0) { return '' }
+        return (($out | Select-Object -First 1) -as [string]).Trim()
+    }
+
+    # Without -Volume, keep using the volume the existing container has: an
+    # update or -Purge after `-Volume other` must not switch to (or delete) the
+    # default one.
+    function KeepVolume {
+        if ($Volume) { return $Volume }
+        $used = MountedVolume
+        if ($used -match '^[A-Za-z0-9_.-]+$') { return $used }
+        return 'metomail-data'
+    }
+
     function PortFree([int]$Number) {
         $client = New-Object System.Net.Sockets.TcpClient
         try {
@@ -277,6 +293,7 @@ Run it again to update metomail to the newest version.
 
     # --- uninstall ------------------------------------------------------------
     if ($Uninstall) {
+        $Volume = KeepVolume
         $null = Rt @('container', 'inspect', $Name)
         if ($st.Code -eq 0) {
             Step "Removing the container $Name"
@@ -310,6 +327,7 @@ Run it again to update metomail to the newest version.
 
     $null = Rt @('container', 'inspect', $Name)
     $existing = ($st.Code -eq 0)
+    $Volume = KeepVolume
     if ($existing -and -not $Port -and $Listen -eq '127.0.0.1') {
         $previousListen = Label 'listen'
         if ($previousListen) { $Listen = $previousListen }
@@ -331,7 +349,7 @@ Run it again to update metomail to the newest version.
         $latest = ((Rt @('image', 'inspect', '-f', '{{.Id}}', $Image)) | Select-Object -First 1)
         $state = ((Rt @('inspect', '-f', '{{.State.Running}}', $Name)) | Select-Object -First 1)
         if ($latest -and $running -eq $latest -and $state -eq 'true' -and
-            (Label 'port') -eq $Port -and (Label 'listen') -eq $Listen) {
+            (Label 'port') -eq $Port -and (Label 'listen') -eq $Listen -and (MountedVolume) -eq $Volume) {
             Say 'metomail is already up to date.'
         } else {
             Step "Updating metomail (your data stays in $Volume)"
@@ -387,7 +405,13 @@ Run it again to update metomail to the newest version.
     Say '  Update:      run this installer again'
     Say "  Logs:        $($st.Rt) logs -f $Name"
     Say "  Password:    $($st.Rt) exec -it $Name metomail set-password"
-    Say '  Remove:      install.ps1 -Uninstall   (keeps your data)'
+    # Under `irm | iex` there is no install.ps1 on disk to run again.
+    if ($PSCommandPath) {
+        $again = "& '$PSCommandPath'"
+    } else {
+        $again = '& ([scriptblock]::Create((irm https://github.com/merttokgozoglu/metomail/releases/latest/download/install.ps1)))'
+    }
+    Say "  Remove:      $again -Uninstall   (keeps your data)"
 }
 
 Install-Metomail @args

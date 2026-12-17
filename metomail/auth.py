@@ -21,6 +21,7 @@ import base64
 import hashlib
 import hmac
 import logging
+import math
 import secrets
 import threading
 import time
@@ -100,8 +101,11 @@ class Auth:
         self.store = store
         self.enabled = enabled
         self._attempts: dict[str, list[float]] = defaultdict(list)
+        # Every counted attempt, from any client: (time, client).
+        self._all_attempts: list[tuple[float, str]] = []
         self._attempts_lock = threading.Lock()
         self._hash_slots = threading.BoundedSemaphore(4)
+        self._warned = False
 
     # --- password -----------------------------------------------------------
 
@@ -188,6 +192,11 @@ class Auth:
 
     WINDOW = 300
     MAX_FAILURES = 10
+    # For all clients together. The address a client is counted under can come
+    # from X-Forwarded-For, which a trusted proxy may set, and in the container
+    # every direct connection arrives from the trusted Docker gateway: a new
+    # forwarded address per guess made the per-client limit unlimited.
+    MAX_FAILURES_ALL = 30
 
     def is_locked_out(self, client: str) -> bool:
         now = time.time()
@@ -208,21 +217,52 @@ class Auth:
         now = time.time()
         with self._attempts_lock:
             recent = [t for t in self._attempts.get(client, []) if now - t < self.WINDOW]
-            if len(recent) >= self.MAX_FAILURES:
-                self._attempts[client] = recent
+            self._all_attempts = [a for a in self._all_attempts if now - a[0] < self.WINDOW]
+            if len(recent) >= self.MAX_FAILURES or len(self._all_attempts) >= self.MAX_FAILURES_ALL:
+                if len(self._all_attempts) >= self.MAX_FAILURES_ALL and not self._warned:
+                    log.warning(
+                        "%d failed sign-ins in %d minutes: signing in is paused for everyone",
+                        len(self._all_attempts),
+                        self.WINDOW // 60,
+                    )
+                    self._warned = True
+                if recent:
+                    self._attempts[client] = recent
+                else:  # refused before it counted: keep no entry per guessed address
+                    self._attempts.pop(client, None)
                 return False
+            self._warned = False
             recent.append(now)
             self._attempts[client] = recent
+            self._all_attempts.append((now, client))
+            self._prune(now)
             return True
+
+    def retry_after(self, client: str) -> int:
+        """Seconds until ``client`` may try again (0 when it may now)."""
+        now = time.time()
+        with self._attempts_lock:
+            waits = [0.0]
+            mine = sorted(t for t in self._attempts.get(client, []) if now - t < self.WINDOW)
+            if len(mine) >= self.MAX_FAILURES:
+                waits.append(mine[-self.MAX_FAILURES] + self.WINDOW - now)
+            every = sorted(t for t, _ in self._all_attempts if now - t < self.WINDOW)
+            if len(every) >= self.MAX_FAILURES_ALL:
+                waits.append(every[-self.MAX_FAILURES_ALL] + self.WINDOW - now)
+            return math.ceil(max(waits))
 
     def succeeded(self, client: str) -> None:
         with self._attempts_lock:
             self._attempts.pop(client, None)
+            self._all_attempts = [a for a in self._all_attempts if a[1] != client]
 
     def record_failure(self, client: str) -> None:
         with self._attempts_lock:
             self._attempts[client].append(time.time())
-            if len(self._attempts) > 10_000:
-                cutoff = time.time() - self.WINDOW
-                for key in [k for k, v in self._attempts.items() if not v or v[-1] < cutoff]:
-                    del self._attempts[key]
+            self._prune(time.time())
+
+    def _prune(self, now: float) -> None:
+        if len(self._attempts) > 10_000:
+            cutoff = now - self.WINDOW
+            for key in [k for k, v in self._attempts.items() if not v or v[-1] < cutoff]:
+                del self._attempts[key]

@@ -1,0 +1,43 @@
+From: ShopRight <deals@shopright.example>
+To: E2E Corpus <e-corpus@metomail.test>
+Subject: [c04] Flash sale ends tonight (fixed header and footer)
+Date: Mon, 14 Dec 2026 19:00:00 +0000
+Message-ID: <c04@e2e.metomail.test>
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+ boundary="===============5371537545631522629=="
+
+--===============5371537545631522629==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+(HTML message c04)
+
+--===============5371537545631522629==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<html><body style=3D"margin:0;font-family:Arial,sans-serif">
+<div style=3D"position:fixed;top:0;left:0;right:0;background:#202124;color:#f=
+ff;padding:8px 16px;z-index:10">Flash sale: 40% off everything</div>
+<div style=3D"padding:56px 16px 72px;position:relative">
+  <span style=3D"position:absolute;top:44px;right:16px;background:#d93025;col=
+or:#fff;padding:2px 8px;border-radius:10px">NEW</span>
+  <h2>Last chance</h2>
+  <p>Lorem ipsum dolor sit amet, consectetur adipiscing elit. Integer posuere=
+ erat a ante venenatis dapibus posuere velit aliquet. Cras mattis consectetur=
+ purus sit amet fermentum.</p><p>Lorem ipsum dolor sit amet, consectetur adip=
+iscing elit. Integer posuere erat a ante venenatis dapibus posuere velit aliq=
+uet. Cras mattis consectetur purus sit amet fermentum.</p><p>Lorem ipsum dolo=
+r sit amet, consectetur adipiscing elit. Integer posuere erat a ante venenati=
+s dapibus posuere velit aliquet. Cras mattis consectetur purus sit amet ferme=
+ntum.</p>
+  <p id=3D"e2e-end" style=3D"margin:16px 0 0">End of message c04.</p>
+</div>
+<div style=3D"position:fixed;bottom:0;left:0;right:0;background:#f1f3f4;paddi=
+ng:8px 16px;font-size:12px">You received this because you shop with us. <a hr=
+ef=3D"https://shopright.example/unsubscribe">Unsubscribe</a></div>
+</body></html>
+
+--===============5371537545631522629==--

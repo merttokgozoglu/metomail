@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+# Regenerate docs/images/*.png from a build of this checkout, using the
+# fictional mailbox in scripts/demo-seed.
+#
+#   docker compose -f docker-compose.dev.yml up -d dovecot
+#   PLAYWRIGHT_CORE=/path/to/node_modules/playwright-core scripts/screenshots
+#
+# Needs docker (with buildx), python3, node 20+ and Google Chrome, which
+# playwright-core drives headless (`npm i --prefix /some/dir playwright-core`;
+# point PLAYWRIGHT_CORE at the installed package, or put it where Node finds
+# it). Steps: build the image, run it next to the dev Dovecot with the login
+# turned off plus a tiny SMTP stub (so Compose is offered), seed a fresh
+# mailbox, add it as an account, label a few conversations, take the
+# pictures, and remove the containers it started.
+#
+# Options:
+#   --image REF     use this image instead of building one
+#   --name PREFIX   container name prefix (default metomail-shots)
+#   --port N        host port for metomail (default 9790)
+#   --user NAME     IMAP login on the dev Dovecot (default <prefix>-<time>@metomail.test)
+#   --network NET   the dev stack's network (default metomail-dev_default)
+#   --out DIR       where the PNGs go (default docs/images)
+#   --keep          leave the containers running afterwards
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+image="" name=metomail-shots port=9790 user="" network=metomail-dev_default out=docs/images keep=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --image) image=$2; shift 2 ;;
+    --name) name=$2; shift 2 ;;
+    --port) port=$2; shift 2 ;;
+    --user) user=$2; shift 2 ;;
+    --network) network=$2; shift 2 ;;
+    --out) out=$2; shift 2 ;;
+    --keep) keep=1; shift ;;
+    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+user=${user:-$name-$(date +%s)@metomail.test}
+
+if ! python3 -c 'import socket; socket.create_connection(("127.0.0.1", 11143), 2)' 2>/dev/null; then
+  echo "The dev Dovecot is not reachable on 127.0.0.1:11143. Start it with:" >&2
+  echo "  docker compose -f docker-compose.dev.yml up -d dovecot" >&2
+  exit 1
+fi
+
+if [ -z "$image" ]; then
+  image=metomail:screenshots
+  docker buildx build --load -t "$image" .
+fi
+
+cleanup() {
+  if [ "$keep" = 0 ]; then docker rm -f -v "$name" "$name-smtp" >/dev/null 2>&1 || true; fi
+}
+trap cleanup EXIT
+docker rm -f -v "$name" "$name-smtp" >/dev/null 2>&1 || true
+
+# An SMTP server that accepts any login and swallows any message. metomail
+# checks the SMTP login when an account is added, and offers Compose only
+# for accounts that can send.
+docker run -d --name "$name-smtp" --network "$network" --entrypoint python "$image" -c '
+import asyncio
+async def serve(r, w):
+    w.write(b"220 stub\r\n")
+    data = False
+    while line := await r.readline():
+        if data:
+            if line in (b".\r\n", b".\n"):
+                data = False
+                w.write(b"250 ok\r\n")
+            continue
+        verb = line[:4].upper()
+        if verb == b"EHLO":
+            w.write(b"250-stub\r\n250 AUTH PLAIN LOGIN\r\n")
+        elif verb == b"AUTH":
+            w.write(b"235 ok\r\n")
+        elif verb == b"DATA":
+            data = True
+            w.write(b"354 go\r\n")
+        elif verb == b"QUIT":
+            w.write(b"221 bye\r\n")
+            break
+        else:
+            w.write(b"250 ok\r\n")
+        await w.drain()
+    w.close()
+async def main():
+    async with await asyncio.start_server(serve, "0.0.0.0", 2525) as s:
+        await s.serve_forever()
+asyncio.run(main())
+' >/dev/null
+
+docker run -d --name "$name" --network "$network" -p "127.0.0.1:$port:9700" \
+  -e METOMAIL_AUTH=false "$image" >/dev/null
+
+# Pictures taken at 2 a.m. look like it. Use the UTC offset at which it is
+# about 14:00 now, kept between -6 and +3 so the invitation (15:00 UTC) is in
+# office hours too; for the seed (weekday names) and the browser alike.
+offset=$(( (14 - 10#$(date -u +%H) + 36) % 24 - 12 ))
+if [ "$offset" -lt -6 ]; then offset=-6; elif [ "$offset" -gt 3 ]; then offset=3; fi
+if [ "$offset" -gt 0 ]; then zone="Etc/GMT-$offset"
+elif [ "$offset" -lt 0 ]; then zone="Etc/GMT+${offset#-}"
+else zone=Etc/GMT; fi
+
+# The demo mailbox, addressed to demo@metomail.test whatever the login is.
+TZ=$zone python3 - "$user" <<'PY'
+import imaplib, importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader("demo_seed", "scripts/demo-seed")
+spec = importlib.util.spec_from_loader("demo_seed", loader)
+seed = importlib.util.module_from_spec(spec)
+loader.exec_module(seed)
+conn = imaplib.IMAP4("127.0.0.1", 11143)
+conn.login(sys.argv[1], "devpassword")
+for folder, raw, flags in seed.corpus("demo@metomail.test"):
+    typ, data = conn.append(f'"{folder}"', f"({flags})" if flags else None, None, raw)
+    if typ != "OK":
+        sys.exit(f"APPEND to {folder} failed: {data}")
+conn.logout()
+PY
+
+for _ in $(seq 1 60); do
+  curl -fsS "http://127.0.0.1:$port/api/health" >/dev/null 2>&1 && break
+  sleep 1
+done
+
+URL="http://localhost:$port" OUT="$out" IMAP_USER="$user" SMTP_HOST="$name-smtp" ZONE="$zone" \
+  node --input-type=module - <<'JS'
+import { createRequire } from 'node:module'
+import { mkdirSync } from 'node:fs'
+
+const require = createRequire(process.cwd() + '/')
+let chromium
+try {
+  ;({ chromium } = require(process.env.PLAYWRIGHT_CORE || 'playwright-core'))
+} catch {
+  console.error('playwright-core not found: npm i --prefix /tmp/pw playwright-core, then\n' +
+                'PLAYWRIGHT_CORE=/tmp/pw/node_modules/playwright-core scripts/screenshots')
+  process.exit(1)
+}
+
+const { URL: base, OUT: out, IMAP_USER: user, SMTP_HOST: smtpHost, ZONE: timezoneId } = process.env
+mkdirSync(out, { recursive: true })
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+
+// The API from inside the page: same origin, so no CSRF or Origin fuss.
+const api = (page, method, path, body) => page.evaluate(async ([method, path, body]) => {
+  const r = await fetch('/api' + path, {
+    method, headers: body ? { 'Content-Type': 'application/json' } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  })
+  const text = await r.text()
+  if (!r.ok) throw new Error(`${method} ${path}: ${r.status} ${text}`)
+  return text ? JSON.parse(text) : null
+}, [method, path, body])
+
+const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || 'chrome', headless: true })
+try {
+  const desktop = { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, locale: 'en-US', timezoneId }
+  const ctx = await browser.newContext(desktop)
+  const page = await ctx.newPage()
+  await page.goto(base)
+
+  let account = (await api(page, 'GET', '/accounts')).accounts.find(a => a.email === 'demo@metomail.test')
+  if (!account) {
+    account = await api(page, 'POST', '/accounts', {
+      email: 'demo@metomail.test', name: 'Demo User',
+      imap: { host: 'dovecot', port: 143, security: 'none', username: user },
+      smtp: { host: smtpHost, port: 2525, security: 'none', username: user },
+      password: 'devpassword',
+    })
+  }
+  const id = account.id
+  for (let i = 0; ; i++) {
+    const list = await api(page, 'GET', `/accounts/${id}/threads?q=${encodeURIComponent('in:inbox')}`)
+    if ((list.threads || []).length >= 11) break
+    if (i > 90) throw new Error('the demo mailbox did not sync within 3 minutes')
+    await sleep(2000)
+  }
+
+  // Labels, as someone using it would have them.
+  const labels = {
+    Work: ['launch-1', 'launch-2', 'tokens', 'ci-1', 'ci-2', 'loadtest', 'q1'],
+    Newsletters: ['paperboat-112', 'paperboat-111'],
+    Travel: ['trip'],
+    Receipts: ['bank', 'invoice'],
+  }
+  for (const [label, ids] of Object.entries(labels)) {
+    const query = ids.map(m => `rfc822msgid:${m}@demo.invalid`).join(' OR ')
+    await api(page, 'POST', `/accounts/${id}/labels/apply`, { query, add: [label] })
+  }
+
+  const idle = async p => {
+    await p.waitForFunction(() => !document.body.innerText.includes('Syncing'), null, { timeout: 120000 })
+    await sleep(800)
+  }
+  const theme = async (p, t) => {
+    await p.evaluate(t => localStorage.setItem('metomail-theme', t), t)
+    await p.reload()
+    await p.getByText('Launch review on', { exact: false }).first().waitFor()
+    await idle(p)
+  }
+  // The conversation with the calendar invitation, its first message open
+  // (once read, earlier messages are shown collapsed, as in Gmail).
+  const openLaunch = async p => {
+    await p.getByText('Launch review on', { exact: false }).first().click()
+    const card = p.getByText('Studio B', { exact: false }).first()
+    try {
+      await card.waitFor({ timeout: 3000 })
+    } catch {
+      await p.getByText("Hi! I've put the launch review", { exact: false }).first().click()
+      await card.waitFor()
+    }
+    await sleep(500)
+  }
+  // The list and the sidebar end well above 900 px; keep what has content.
+  const clip = { x: 0, y: 0, width: 1440, height: 640 }
+  const shot = async (p, file, opts = {}) => {
+    await p.screenshot({ path: `${out}/${file}`, ...opts })
+    console.log(`${out}/${file}`)
+  }
+
+  // Both lists first: opening a conversation marks it read.
+  for (const t of ['light', 'dark']) {
+    await theme(page, t)
+    await page.mouse.move(1439, 899)
+    await shot(page, `inbox-${t}.png`, { clip })
+  }
+  for (const t of ['light', 'dark']) {
+    await theme(page, t)
+    await openLaunch(page)
+    await page.mouse.move(1439, 899)
+    await shot(page, `thread-${t}.png`, { clip: { ...clip, height: 720 } })
+  }
+
+  // Compose: a reply in progress, over the conversation.
+  await theme(page, 'light')
+  await openLaunch(page)
+  await page.keyboard.press('r')
+  const body = page.locator('textarea.compose-body')
+  await body.waitFor()
+  await body.evaluate(el => { el.focus(); el.setSelectionRange(0, 0) })
+  await page.keyboard.type('Thanks, Maya. I added two items to the checklist: the rollback plan and ' +
+                           'the support rota for launch week.\n\nSee you there.')
+  await sleep(500)
+  await shot(page, 'compose.png')
+  await ctx.close()
+
+  // Phone: the list and a conversation.
+  const phone = await browser.newContext({
+    viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true,
+    locale: 'en-US', timezoneId,
+  })
+  const mp = await phone.newPage()
+  await mp.goto(base)
+  await theme(mp, 'light')
+  await shot(mp, 'mobile-inbox.png')
+  await openLaunch(mp)
+  await shot(mp, 'mobile-thread.png')
+  await phone.close()
+} finally {
+  await browser.close()
+}
+JS

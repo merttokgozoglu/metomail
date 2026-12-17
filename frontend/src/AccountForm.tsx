@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { ApiError, createAccount, detectAccount, googleConfig, type Account, type OAuthClientConfig,
          type Security, type Server, type Suggestion } from './api'
 import { GoogleClientSetup, GoogleSignInButton } from './GoogleSignIn'
@@ -15,6 +15,17 @@ const HINTS: Record<string, string> = {
   tls: 'The secure connection failed. Check the security setting and port.',
 }
 
+/** Bring a message into view when it appears: the form is taller than most
+ *  windows, and an error shown at its top while the person is at the Connect
+ *  button looked like nothing happened. */
+export function useRevealed<T extends HTMLElement>(message: unknown) {
+  const ref = useRef<T>(null)
+  useEffect(() => {
+    if (message) ref.current?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+  }, [message])
+  return ref
+}
+
 export function AccountForm({ onCreated, onCancel, first }: Props) {
   const [step, setStep] = useState<'email' | 'details'>('email')
   const [email, setEmail] = useState('')
@@ -28,6 +39,7 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
   const [advanced, setAdvanced] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<{ message: string; kind: string } | null>(null)
+  const errorRef = useRevealed<HTMLDivElement>(error)
   const [google, setGoogle] = useState<OAuthClientConfig | null>(null)
   // 'google' = sign in with Google, 'password' = an (app) password.
   const [method, setMethod] = useState<'google' | 'password' | null>(null)
@@ -70,8 +82,11 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
       })
       onCreated(account)
     } catch (err) {
-      if (err instanceof ApiError) setError({ message: err.message, kind: err.kind })
-      else setError({ message: 'Something went wrong', kind: '' })
+      if (err instanceof ApiError) {
+        setError({ message: err.message, kind: err.kind })
+        // The settings to change are under "Server settings": show them.
+        if (err.kind in HINTS) setAdvanced(true)
+      } else setError({ message: 'Something went wrong', kind: '' })
     } finally {
       setBusy(false)
     }
@@ -93,7 +108,7 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
         </div>
 
         {error && (
-          <div className="form-error" role="alert">
+          <div className="form-error" role="alert" ref={errorRef}>
             <strong>{error.message}</strong>
             {chosen === 'password' && HINTS[error.kind] && <div>{HINTS[error.kind]}</div>}
           </div>

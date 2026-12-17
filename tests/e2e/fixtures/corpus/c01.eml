@@ -1,0 +1,45 @@
+From: Acme Cloud <hello@acme.example>
+To: E2E Corpus <e-corpus@metomail.test>
+Subject: [c01] Your workspace is ready (body height:100vh)
+Date: Mon, 14 Dec 2026 22:00:00 +0000
+Message-ID: <c01@e2e.metomail.test>
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+ boundary="===============3643631487126618173=="
+
+--===============3643631487126618173==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+(HTML message c01)
+
+--===============3643631487126618173==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<!DOCTYPE html>
+<html><head><meta charset=3D"utf-8"><meta name=3D"viewport" content=3D"width=
+=3Ddevice-width, initial-scale=3D1">
+<style>
+  html, body { margin: 0; padding: 0; height: 100vh; }
+  .wrap { max-width: 600px; margin: 0 auto; background: #ffffff; padding: 24p=
+x; font-family: Arial, sans-serif; }
+</style></head>
+<body style=3D"height:100vh;background:#f4f4f4">
+<div class=3D"wrap">
+  <h1 style=3D"font-size:24px">Welcome aboard</h1>
+  <p>Lorem ipsum dolor sit amet, consectetur adipiscing elit. Integer posuere=
+ erat a ante venenatis dapibus posuere velit aliquet. Cras mattis consectetur=
+ purus sit amet fermentum.</p>
+  <p><a href=3D"https://acme.example/app" style=3D"background:#1a73e8;color:#=
+fff;padding:10px 16px;border-radius:4px;text-decoration:none">Open your works=
+pace</a></p>
+  <p>Lorem ipsum dolor sit amet, consectetur adipiscing elit. Integer posuere=
+ erat a ante venenatis dapibus posuere velit aliquet. Cras mattis consectetur=
+ purus sit amet fermentum.</p>
+  <p id=3D"e2e-end" style=3D"margin:16px 0 0">End of message c01.</p>
+</div>
+</body></html>
+
+--===============3643631487126618173==--

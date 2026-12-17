@@ -83,18 +83,16 @@ def _probe(server: Server, credential: str | Credential) -> dict[str, Any]:
     try:
         return probe(server, credential).to_dict()
     except ImapError as exc:
-        raise HTTPException(
-            status_code=422, detail={"message": str(exc), "kind": exc.kind}
-        ) from exc
+        message, kind = providers.explain(server, "imap", exc) or (str(exc), exc.kind)
+        raise HTTPException(status_code=422, detail={"message": message, "kind": kind}) from exc
 
 
 def _check_smtp(server: Server, credential: str | Credential) -> None:
     try:
         smtp.check(server, credential)
     except smtp.SendError as exc:
-        raise HTTPException(
-            status_code=422, detail={"message": str(exc), "kind": exc.kind}
-        ) from exc
+        message, kind = providers.explain(server, "smtp", exc) or (str(exc), exc.kind)
+        raise HTTPException(status_code=422, detail={"message": message, "kind": kind}) from exc
 
 
 @router.get("/accounts")

@@ -385,3 +385,183 @@ describe('Threading headers', () => {
     expect(m.replyReferences).not.toHaveBeenCalled()
   })
 })
+
+// --- browser round with realistic mail (December 2026) ----------------------------------------
+
+/** Pick files the way a browser does: input.files is live, and clearing the
+ *  input (so the same file can be picked again) empties it. */
+function pick(names: string[]) {
+  const input = document.querySelector('input[type="file"]') as HTMLInputElement
+  const picked = names.map(n => new File(['data'], n, { type: 'application/octet-stream' }))
+  Object.defineProperty(input, 'files', { configurable: true, get: () => picked })
+  Object.defineProperty(input, 'value', {
+    configurable: true, get: () => '', set: (v: string) => { if (v === '') picked.length = 0 },
+  })
+  fireEvent.change(input)
+}
+const chips = () => [...document.querySelectorAll('.compose-file-name')].map(e => e.textContent)
+
+describe('Attaching files', () => {
+  it('keeps files picked after something was typed', () => {
+    render(<ComposeDialog account={ACCOUNT} data={{ mode: 'compose' }} onClose={() => {}} onSent={() => {}} />)
+    fireEvent.change(toField(), { target: { value: 'bob@example.org' } })
+    fireEvent.change(body(), { target: { value: 'The report is attached.' } })
+    pick(['report.pdf', 'notes.txt'])
+    expect(chips()).toEqual(['report.pdf', 'notes.txt'])
+    pick(['notes.txt'])
+    expect(chips()).toEqual(['report.pdf', 'notes.txt', 'notes.txt'])
+  })
+})
+
+describe('Pasted recipient lists', () => {
+  const sendTo = async (value: string) => {
+    render(<ComposeDialog account={ACCOUNT} onClose={() => {}} onSent={() => {}}
+                          data={{ mode: 'compose', subject: 'Agenda' }} />)
+    fireEvent.change(toField(), { target: { value } })
+    fireEvent.click(screen.getByText('Send'))
+    await act(async () => {})
+  }
+
+  it('split on semicolons, as Outlook copies them', async () => {
+    await sendTo('"Doe, John" <john@acme.example>; Grace Hopper <grace@navy.example>;zoe@acme.example')
+    expect(m.send.mock.calls[0][1].to).toEqual(
+      ['"Doe, John" <john@acme.example>', 'Grace Hopper <grace@navy.example>', 'zoe@acme.example'])
+  })
+
+  it('split where a pasted line ended (the field turns line breaks into spaces)', async () => {
+    await sendTo('Grace Hopper <grace@navy.example> "O\'Brien, Pat" <pat@acme.example> a@x.org b@y.org')
+    expect(m.send.mock.calls[0][1].to).toEqual(
+      ['Grace Hopper <grace@navy.example>', '"O\'Brien, Pat" <pat@acme.example>', 'a@x.org', 'b@y.org'])
+  })
+
+  it('an entry that is not one address is named here, not sent to the server', async () => {
+    await sendTo('Grace Hopper grace@navy.example')
+    expect(m.send).not.toHaveBeenCalled()
+    expect(screen.getByRole('alert').textContent).toContain('Grace Hopper grace@navy.example')
+  })
+})
+
+describe('A message being sent', () => {
+  it('cannot be closed from its minimized bar either', async () => {
+    m.send.mockReturnValue(new Promise(() => {}))
+    const onClose = vi.fn()
+    render(<ComposeDialog account={ACCOUNT} onClose={onClose} onSent={() => {}}
+                          data={{ mode: 'compose', to: 'bob@example.org', subject: 'Contract' }} />)
+    fireEvent.click(screen.getByText('Send'))
+    await act(async () => {})
+    fireEvent.click(screen.getByLabelText('Minimize'))
+    fireEvent.click(screen.getByLabelText('Close'))
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('that lost its connection says it may have been sent', async () => {
+    m.send.mockRejectedValue(new api.ApiError('Gateway Timeout', 504))
+    render(<ComposeDialog account={ACCOUNT} onClose={() => {}} onSent={() => {}}
+                          data={{ mode: 'compose', to: 'bob@example.org', subject: 'Contract' }} />)
+    fireEvent.click(screen.getByText('Send'))
+    await act(async () => {})
+    expect(screen.getByRole('alert').textContent).toContain('may have been sent')
+  })
+
+  it('over 25 MB of attachments is refused before the upload', async () => {
+    render(<ComposeDialog account={ACCOUNT} onClose={() => {}} onSent={() => {}}
+                          data={{ mode: 'compose', to: 'bob@example.org', subject: 'Scans' }} />)
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement
+    const big = new File(['x'], 'scans.zip')
+    Object.defineProperty(big, 'size', { value: 26 * 1024 * 1024 })
+    Object.defineProperty(input, 'files', { configurable: true, get: () => [big] })
+    fireEvent.change(input)
+    expect(chips()).toEqual(['scans.zip'])
+    fireEvent.click(screen.getByText('Send'))
+    await act(async () => {})
+    expect(m.send).not.toHaveBeenCalled()
+    expect(screen.getByRole('alert').textContent).toContain('25 MB')
+  })
+})
+
+describe('Sending waits for the server', () => {
+  it('past the 60 s other requests get', async () => {
+    vi.useFakeTimers()
+    let signal: AbortSignal | undefined
+    vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) => {
+      signal = init.signal ?? undefined
+      return new Promise(() => {})
+    }))
+    const actual = await vi.importActual<typeof import('./api')>('./api')
+    actual.send('ada', { to: ['b@x.org'], subject: 's', body: 'b' }, []).catch(() => {})
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    expect(signal?.aborted).toBe(false)
+  })
+})
+
+describe('Forwarding', () => {
+  it('carries images shown inside the message (a pasted screenshot)', async () => {
+    m.attachments.mockResolvedValue([
+      { index: 4, filename: 'image001.png', content_type: 'image/png', size: 70, inline: true,
+        content_id: 'image001.png@01DB', nested: false },
+    ])
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('png', { status: 200 })))
+    render(<ComposeDialog account={ACCOUNT} onClose={() => {}} onSent={() => {}}
+                          data={{ mode: 'forward', subject: 'Fwd: Screenshot of the error', body: '[cid:image001.png@01DB]',
+                                  forwardFrom: 'shot@motors.example' }} />)
+    fireEvent.change(toField(), { target: { value: 'it@motors.example' } })
+    await waitFor(() => expect(sendButton().disabled).toBe(false))
+    fireEvent.click(screen.getByText('Send'))
+    await waitFor(() => expect(m.send).toHaveBeenCalled())
+    expect(m.send.mock.calls[0][2].map(f => f.name)).toEqual(['image001.png'])
+  })
+})
+
+describe('A closed draft with files', () => {
+  it('names the files to attach again when it is opened', () => {
+    vi.useFakeTimers()
+    render(<ComposeDialog account={ACCOUNT} data={{ mode: 'compose' }} onClose={() => {}} onSent={() => {}} />)
+    pick(['contract.pdf'])
+    fireEvent.change(body(), { target: { value: 'Signed copy attached.' } })
+    act(() => { vi.advanceTimersByTime(2000) })
+    fireEvent.click(screen.getByLabelText('Close'))
+    cleanup()
+    render(<ComposeDialog account={ACCOUNT} data={{ mode: 'compose' }} onClose={() => {}} onSent={() => {}} />)
+    expect(body().value).toBe('Signed copy attached.')
+    expect(screen.getByRole('alert').textContent).toContain('contract.pdf')
+    pick(['contract.pdf'])
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('a file alone is worth keeping a draft for', () => {
+    vi.useFakeTimers()
+    render(<ComposeDialog account={ACCOUNT} data={{ mode: 'compose' }} onClose={() => {}} onSent={() => {}} />)
+    pick(['scan.png'])
+    act(() => { vi.advanceTimersByTime(2000) })
+    fireEvent.click(screen.getByLabelText('Close'))
+    cleanup()
+    render(<ComposeDialog account={ACCOUNT} data={{ mode: 'compose' }} onClose={() => {}} onSent={() => {}} />)
+    expect(screen.getByRole('alert').textContent).toContain('scan.png')
+  })
+
+  it("a forward's own files are fetched again, not listed", async () => {
+    m.attachments.mockResolvedValue([PDF])
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('pdf', { status: 200 })))
+    const data = { mode: 'forward' as const, subject: 'Fwd: Contract', body: 'fwd', forwardFrom: 'orig@x', original: 'orig@x' }
+    render(<ComposeDialog account={ACCOUNT} data={data} onClose={() => {}} onSent={() => {}} />)
+    await waitFor(() => expect(chips()).toEqual(['contract.pdf']))
+    fireEvent.change(toField(), { target: { value: 'lawyer@example.org' } })
+    fireEvent.click(screen.getByLabelText('Close'))
+    cleanup()
+    render(<ComposeDialog account={ACCOUNT} data={data} onClose={() => {}} onSent={() => {}} />)
+    await waitFor(() => expect(chips()).toEqual(['contract.pdf']))
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+})
+
+describe('Signatures', () => {
+  it('written with their own "-- " line get one separator', () => {
+    for (const signature of ['-- \nDee', '--\nDee', ' -- \r\nDee']) {
+      render(<ComposeDialog account={{ ...ACCOUNT, signature }} data={{ mode: 'compose' }}
+                            onClose={() => {}} onSent={() => {}} />)
+      expect(body().value.replace(/\r/g, '')).toBe('\n\n-- \nDee')
+      cleanup()
+      localStorage.clear()
+    }
+  })
+})

@@ -1,0 +1,57 @@
+From: The Weekly <news@weekly.example>
+To: E2E Corpus <e-corpus@metomail.test>
+Subject: [c02] Weekly digest (Mailchimp-style 100% height table)
+Date: Mon, 14 Dec 2026 21:00:00 +0000
+Message-ID: <c02@e2e.metomail.test>
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+ boundary="===============1164060345293251584=="
+
+--===============1164060345293251584==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+(HTML message c02)
+
+--===============1164060345293251584==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<!doctype html>
+<html><head><meta charset=3D"UTF-8"><meta name=3D"viewport" content=3D"width=
+=3Ddevice-width, initial-scale=3D1">
+<style type=3D"text/css">
+  body,#bodyTable,#bodyCell{height:100% !important;margin:0;padding:0;width:1=
+00% !important;}
+  table{border-collapse:collapse;}
+  #templateContainer{border:1px solid #dddddd;}
+  h1{color:#202020;font-family:Helvetica;font-size:26px;}
+</style></head>
+<body leftmargin=3D"0" marginwidth=3D"0" topmargin=3D"0" marginheight=3D"0" o=
+ffset=3D"0">
+<center>
+<table align=3D"center" border=3D"0" cellpadding=3D"0" cellspacing=3D"0" heig=
+ht=3D"100%" width=3D"100%" id=3D"bodyTable">
+  <tr><td align=3D"center" valign=3D"top" id=3D"bodyCell">
+    <table border=3D"0" cellpadding=3D"0" cellspacing=3D"0" width=3D"600" id=
+=3D"templateContainer" style=3D"max-width:600px;width:100%">
+      <tr><td valign=3D"top" style=3D"padding:18px"><h1>This week</h1><p>Lore=
+m ipsum dolor sit amet, consectetur adipiscing elit. Integer posuere erat a a=
+nte venenatis dapibus posuere velit aliquet. Cras mattis consectetur purus si=
+t amet fermentum.</p></td></tr>
+      <tr><td valign=3D"top" style=3D"padding:18px"><p>Lorem ipsum dolor sit =
+amet, consectetur adipiscing elit. Integer posuere erat a ante venenatis dapi=
+bus posuere velit aliquet. Cras mattis consectetur purus sit amet fermentum.<=
+/p><p>Lorem ipsum dolor sit amet, consectetur adipiscing elit. Integer posuer=
+e erat a ante venenatis dapibus posuere velit aliquet. Cras mattis consectetu=
+r purus sit amet fermentum.</p></td></tr>
+      <tr><td valign=3D"top" style=3D"padding:18px"><p id=3D"e2e-end" style=
+=3D"margin:16px 0 0">End of message c02.</p></td></tr>
+    </table>
+  </td></tr>
+</table>
+</center>
+</body></html>
+
+--===============1164060345293251584==--

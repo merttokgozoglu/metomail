@@ -200,6 +200,17 @@ export function formatListDate(timestamp: number, now: Date = new Date(), locale
   return d.toLocaleDateString(locale, { year: 'numeric', month: 'short', day: 'numeric' })
 }
 
+// Inputs that take no typed text: a key pressed on them is a shortcut.
+const NOT_TYPED = new Set(['checkbox', 'radio', 'button', 'submit', 'reset', 'range', 'color', 'file', 'image'])
+
+/** Whether keys pressed on ``el`` are typing. Any input used to count, so
+ *  after ticking a conversation's checkbox, e or # did nothing. */
+export function takesText(el: EventTarget | null): boolean {
+  if (!(el instanceof HTMLElement)) return false
+  if (el.isContentEditable || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') return true
+  return el instanceof HTMLInputElement && !NOT_TYPED.has(el.type)
+}
+
 const LINK = /\b(?:https?:\/\/|mailto:)[^\s<>"']+/gi
 // A link's last characters are usually the sentence's, not the URL's.
 const TRAILING = /[.,;:!?)\]}'"]+$/

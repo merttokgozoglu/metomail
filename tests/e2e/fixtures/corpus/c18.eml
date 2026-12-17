@@ -1,0 +1,187 @@
+From: CI <ci@build.example>
+To: E2E Corpus <e-corpus@metomail.test>
+Subject: [c18] Build failed (wide <pre> log)
+Date: Mon, 14 Dec 2026 01:00:00 +0000
+Message-ID: <c18@e2e.metomail.test>
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+ boundary="===============7297288417263286811=="
+
+--===============7297288417263286811==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+(HTML message c18)
+
+--===============7297288417263286811==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<html><body>
+<h3 style=3D"color:#d93025;font-family:Arial">Build #1234 failed</h3>
+<pre style=3D"white-space:pre;font-family:Menlo,monospace;font-size:12px;back=
+ground:#f8f9fa;padding:8px">2026-12-14T10:00:00Z [worker-0] step 0: compiling=
+ module_0 compiling module_0 compiling module_0 compiling module_0 compiling =
+module_0 compiling module_0 compiling module_0 compiling module_0 compiling m=
+odule_0 compiling module_0 compiling module_0 compiling module_0=20
+2026-12-14T10:01:00Z [worker-1] step 1: compiling module_1 compiling module_1=
+ compiling module_1 compiling module_1 compiling module_1 compiling module_1 =
+compiling module_1 compiling module_1 compiling module_1 compiling module_1 c=
+ompiling module_1 compiling module_1=20
+2026-12-14T10:02:00Z [worker-2] step 2: compiling module_2 compiling module_2=
+ compiling module_2 compiling module_2 compiling module_2 compiling module_2 =
+compiling module_2 compiling module_2 compiling module_2 compiling module_2 c=
+ompiling module_2 compiling module_2=20
+2026-12-14T10:03:00Z [worker-3] step 3: compiling module_3 compiling module_3=
+ compiling module_3 compiling module_3 compiling module_3 compiling module_3 =
+compiling module_3 compiling module_3 compiling module_3 compiling module_3 c=
+ompiling module_3 compiling module_3=20
+2026-12-14T10:04:00Z [worker-0] step 4: compiling module_4 compiling module_4=
+ compiling module_4 compiling module_4 compiling module_4 compiling module_4 =
+compiling module_4 compiling module_4 compiling module_4 compiling module_4 c=
+ompiling module_4 compiling module_4=20
+2026-12-14T10:05:00Z [worker-1] step 5: compiling module_5 compiling module_5=
+ compiling module_5 compiling module_5 compiling module_5 compiling module_5 =
+compiling module_5 compiling module_5 compiling module_5 compiling module_5 c=
+ompiling module_5 compiling module_5=20
+2026-12-14T10:06:00Z [worker-2] step 6: compiling module_6 compiling module_6=
+ compiling module_6 compiling module_6 compiling module_6 compiling module_6 =
+compiling module_6 compiling module_6 compiling module_6 compiling module_6 c=
+ompiling module_6 compiling module_6=20
+2026-12-14T10:07:00Z [worker-3] step 7: compiling module_7 compiling module_7=
+ compiling module_7 compiling module_7 compiling module_7 compiling module_7 =
+compiling module_7 compiling module_7 compiling module_7 compiling module_7 c=
+ompiling module_7 compiling module_7=20
+2026-12-14T10:08:00Z [worker-0] step 8: compiling module_8 compiling module_8=
+ compiling module_8 compiling module_8 compiling module_8 compiling module_8 =
+compiling module_8 compiling module_8 compiling module_8 compiling module_8 c=
+ompiling module_8 compiling module_8=20
+2026-12-14T10:09:00Z [worker-1] step 9: compiling module_9 compiling module_9=
+ compiling module_9 compiling module_9 compiling module_9 compiling module_9 =
+compiling module_9 compiling module_9 compiling module_9 compiling module_9 c=
+ompiling module_9 compiling module_9=20
+2026-12-14T10:10:00Z [worker-2] step 10: compiling module_10 compiling module=
+_10 compiling module_10 compiling module_10 compiling module_10 compiling mod=
+ule_10 compiling module_10 compiling module_10 compiling module_10 compiling =
+module_10 compiling module_10 compiling module_10=20
+2026-12-14T10:11:00Z [worker-3] step 11: compiling module_11 compiling module=
+_11 compiling module_11 compiling module_11 compiling module_11 compiling mod=
+ule_11 compiling module_11 compiling module_11 compiling module_11 compiling =
+module_11 compiling module_11 compiling module_11=20
+2026-12-14T10:12:00Z [worker-0] step 12: compiling module_12 compiling module=
+_12 compiling module_12 compiling module_12 compiling module_12 compiling mod=
+ule_12 compiling module_12 compiling module_12 compiling module_12 compiling =
+module_12 compiling module_12 compiling module_12=20
+2026-12-14T10:13:00Z [worker-1] step 13: compiling module_13 compiling module=
+_13 compiling module_13 compiling module_13 compiling module_13 compiling mod=
+ule_13 compiling module_13 compiling module_13 compiling module_13 compiling =
+module_13 compiling module_13 compiling module_13=20
+2026-12-14T10:14:00Z [worker-2] step 14: compiling module_14 compiling module=
+_14 compiling module_14 compiling module_14 compiling module_14 compiling mod=
+ule_14 compiling module_14 compiling module_14 compiling module_14 compiling =
+module_14 compiling module_14 compiling module_14=20
+2026-12-14T10:15:00Z [worker-3] step 15: compiling module_15 compiling module=
+_15 compiling module_15 compiling module_15 compiling module_15 compiling mod=
+ule_15 compiling module_15 compiling module_15 compiling module_15 compiling =
+module_15 compiling module_15 compiling module_15=20
+2026-12-14T10:16:00Z [worker-0] step 16: compiling module_16 compiling module=
+_16 compiling module_16 compiling module_16 compiling module_16 compiling mod=
+ule_16 compiling module_16 compiling module_16 compiling module_16 compiling =
+module_16 compiling module_16 compiling module_16=20
+2026-12-14T10:17:00Z [worker-1] step 17: compiling module_17 compiling module=
+_17 compiling module_17 compiling module_17 compiling module_17 compiling mod=
+ule_17 compiling module_17 compiling module_17 compiling module_17 compiling =
+module_17 compiling module_17 compiling module_17=20
+2026-12-14T10:18:00Z [worker-2] step 18: compiling module_18 compiling module=
+_18 compiling module_18 compiling module_18 compiling module_18 compiling mod=
+ule_18 compiling module_18 compiling module_18 compiling module_18 compiling =
+module_18 compiling module_18 compiling module_18=20
+2026-12-14T10:19:00Z [worker-3] step 19: compiling module_19 compiling module=
+_19 compiling module_19 compiling module_19 compiling module_19 compiling mod=
+ule_19 compiling module_19 compiling module_19 compiling module_19 compiling =
+module_19 compiling module_19 compiling module_19=20
+2026-12-14T10:20:00Z [worker-0] step 20: compiling module_20 compiling module=
+_20 compiling module_20 compiling module_20 compiling module_20 compiling mod=
+ule_20 compiling module_20 compiling module_20 compiling module_20 compiling =
+module_20 compiling module_20 compiling module_20=20
+2026-12-14T10:21:00Z [worker-1] step 21: compiling module_21 compiling module=
+_21 compiling module_21 compiling module_21 compiling module_21 compiling mod=
+ule_21 compiling module_21 compiling module_21 compiling module_21 compiling =
+module_21 compiling module_21 compiling module_21=20
+2026-12-14T10:22:00Z [worker-2] step 22: compiling module_22 compiling module=
+_22 compiling module_22 compiling module_22 compiling module_22 compiling mod=
+ule_22 compiling module_22 compiling module_22 compiling module_22 compiling =
+module_22 compiling module_22 compiling module_22=20
+2026-12-14T10:23:00Z [worker-3] step 23: compiling module_23 compiling module=
+_23 compiling module_23 compiling module_23 compiling module_23 compiling mod=
+ule_23 compiling module_23 compiling module_23 compiling module_23 compiling =
+module_23 compiling module_23 compiling module_23=20
+2026-12-14T10:24:00Z [worker-0] step 24: compiling module_24 compiling module=
+_24 compiling module_24 compiling module_24 compiling module_24 compiling mod=
+ule_24 compiling module_24 compiling module_24 compiling module_24 compiling =
+module_24 compiling module_24 compiling module_24=20
+2026-12-14T10:25:00Z [worker-1] step 25: compiling module_25 compiling module=
+_25 compiling module_25 compiling module_25 compiling module_25 compiling mod=
+ule_25 compiling module_25 compiling module_25 compiling module_25 compiling =
+module_25 compiling module_25 compiling module_25=20
+2026-12-14T10:26:00Z [worker-2] step 26: compiling module_26 compiling module=
+_26 compiling module_26 compiling module_26 compiling module_26 compiling mod=
+ule_26 compiling module_26 compiling module_26 compiling module_26 compiling =
+module_26 compiling module_26 compiling module_26=20
+2026-12-14T10:27:00Z [worker-3] step 27: compiling module_27 compiling module=
+_27 compiling module_27 compiling module_27 compiling module_27 compiling mod=
+ule_27 compiling module_27 compiling module_27 compiling module_27 compiling =
+module_27 compiling module_27 compiling module_27=20
+2026-12-14T10:28:00Z [worker-0] step 28: compiling module_28 compiling module=
+_28 compiling module_28 compiling module_28 compiling module_28 compiling mod=
+ule_28 compiling module_28 compiling module_28 compiling module_28 compiling =
+module_28 compiling module_28 compiling module_28=20
+2026-12-14T10:29:00Z [worker-1] step 29: compiling module_29 compiling module=
+_29 compiling module_29 compiling module_29 compiling module_29 compiling mod=
+ule_29 compiling module_29 compiling module_29 compiling module_29 compiling =
+module_29 compiling module_29 compiling module_29=20
+2026-12-14T10:30:00Z [worker-2] step 30: compiling module_30 compiling module=
+_30 compiling module_30 compiling module_30 compiling module_30 compiling mod=
+ule_30 compiling module_30 compiling module_30 compiling module_30 compiling =
+module_30 compiling module_30 compiling module_30=20
+2026-12-14T10:31:00Z [worker-3] step 31: compiling module_31 compiling module=
+_31 compiling module_31 compiling module_31 compiling module_31 compiling mod=
+ule_31 compiling module_31 compiling module_31 compiling module_31 compiling =
+module_31 compiling module_31 compiling module_31=20
+2026-12-14T10:32:00Z [worker-0] step 32: compiling module_32 compiling module=
+_32 compiling module_32 compiling module_32 compiling module_32 compiling mod=
+ule_32 compiling module_32 compiling module_32 compiling module_32 compiling =
+module_32 compiling module_32 compiling module_32=20
+2026-12-14T10:33:00Z [worker-1] step 33: compiling module_33 compiling module=
+_33 compiling module_33 compiling module_33 compiling module_33 compiling mod=
+ule_33 compiling module_33 compiling module_33 compiling module_33 compiling =
+module_33 compiling module_33 compiling module_33=20
+2026-12-14T10:34:00Z [worker-2] step 34: compiling module_34 compiling module=
+_34 compiling module_34 compiling module_34 compiling module_34 compiling mod=
+ule_34 compiling module_34 compiling module_34 compiling module_34 compiling =
+module_34 compiling module_34 compiling module_34=20
+2026-12-14T10:35:00Z [worker-3] step 35: compiling module_35 compiling module=
+_35 compiling module_35 compiling module_35 compiling module_35 compiling mod=
+ule_35 compiling module_35 compiling module_35 compiling module_35 compiling =
+module_35 compiling module_35 compiling module_35=20
+2026-12-14T10:36:00Z [worker-0] step 36: compiling module_36 compiling module=
+_36 compiling module_36 compiling module_36 compiling module_36 compiling mod=
+ule_36 compiling module_36 compiling module_36 compiling module_36 compiling =
+module_36 compiling module_36 compiling module_36=20
+2026-12-14T10:37:00Z [worker-1] step 37: compiling module_37 compiling module=
+_37 compiling module_37 compiling module_37 compiling module_37 compiling mod=
+ule_37 compiling module_37 compiling module_37 compiling module_37 compiling =
+module_37 compiling module_37 compiling module_37=20
+2026-12-14T10:38:00Z [worker-2] step 38: compiling module_38 compiling module=
+_38 compiling module_38 compiling module_38 compiling module_38 compiling mod=
+ule_38 compiling module_38 compiling module_38 compiling module_38 compiling =
+module_38 compiling module_38 compiling module_38=20
+2026-12-14T10:39:00Z [worker-3] step 39: compiling module_39 compiling module=
+_39 compiling module_39 compiling module_39 compiling module_39 compiling mod=
+ule_39 compiling module_39 compiling module_39 compiling module_39 compiling =
+module_39 compiling module_39 compiling module_39 </pre>
+<p id=3D"e2e-end" style=3D"margin:16px 0 0">End of message c18.</p>
+</body></html>
+
+--===============7297288417263286811==--

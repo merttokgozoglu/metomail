@@ -1,0 +1,20 @@
+From: Burak Ozturk <burak@corp.example>
+To: E2E Corpus <e-corpus@metomail.test>
+Subject: Re: [c14] Q4 numbers (quoted reply chain)
+Date: Mon, 14 Dec 2026 08:00:00 +0000
+Message-ID: <c14-2@e2e.metomail.test>
+In-Reply-To: <c14-1@e2e.metomail.test>
+References: <c14-1@e2e.metomail.test>
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Thanks. Can you split them by region?
+
+On Mon, 14 Dec 2026, Selin Arslan <selin@corp.example> wrote:
+> Here are the Q4 numbers. Revenue is up 12%.
+>
+>
+> E2E-END c14-1
+
+E2E-END c14-2

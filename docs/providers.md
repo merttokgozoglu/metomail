@@ -3,7 +3,7 @@
 metomail works with any IMAP server. Large providers need a few settings on
 their side first. If yours is missing here, the generic guess (`imap.<your
 domain>`, port 993) plus the connection test usually gets you there; please
-[report what worked](https://github.com/merttokgozoglu/metomail/issues/new?template=provider.yml).
+report what worked in an issue ([CONTRIBUTING.md](../CONTRIBUTING.md#ways-to-help)).
 
 | Provider | IMAP | SMTP | What to do first |
 |---|---|---|---|

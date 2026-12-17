@@ -1,0 +1,189 @@
+From: Newsroom <daily@newsroom.example>
+To: E2E Corpus <e-corpus@metomail.test>
+Subject: [c05] Newsroom daily (table newsletter, cid logo, remote images)
+Date: Mon, 14 Dec 2026 18:00:00 +0000
+Message-ID: <c05@e2e.metomail.test>
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+ boundary="===============2194386678451135957=="
+
+--===============2194386678451135957==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+Newsroom daily. View this email in your browser.
+
+--===============2194386678451135957==
+MIME-Version: 1.0
+Content-Type: multipart/related;
+ boundary="===============5414301970587422096=="
+
+--===============5414301970587422096==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3=
+.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns=3D"http://www.w3.org/1999/xhtml"><head><meta http-equiv=3D"Conten=
+t-Type" content=3D"text/html; charset=3DUTF-8">
+<style>@media only screen and (max-width:620px){ .container{width:100% !impor=
+tant} }</style></head>
+<body bgcolor=3D"#eceff1" style=3D"margin:0;padding:0">
+<table role=3D"presentation" width=3D"100%" bgcolor=3D"#eceff1" cellpadding=
+=3D"0" cellspacing=3D"0"><tr><td align=3D"center" style=3D"padding:24px 0">
+  <table role=3D"presentation" class=3D"container" width=3D"600" bgcolor=3D"#=
+ffffff" cellpadding=3D"0" cellspacing=3D"0" style=3D"width:600px">
+    <tr><td style=3D"padding:24px"><img src=3D"cid:logo@e2e" width=3D"120" he=
+ight=3D"40" alt=3D"Newsroom" style=3D"display:block"></td></tr>
+    <tr><td style=3D"padding:0 24px"><img src=3D"https://img.newsroom.example=
+/hero.jpg" width=3D"552" height=3D"240" alt=3D"Today's top story" style=3D"di=
+splay:block;width:100%;height:auto"></td></tr>
+   =20
+  <tr><td style=3D"padding:16px 24px;border-top:1px solid #eeeeee">
+    <table role=3D"presentation" width=3D"100%" cellpadding=3D"0" cellspacing=
+=3D"0"><tr>
+      <td width=3D"160" valign=3D"top"><img src=3D"https://img.newsroom.examp=
+le/story1.jpg" width=3D"160" height=3D"100" alt=3D"Story 1" style=3D"display:=
+block;border:0"></td>
+      <td valign=3D"top" style=3D"padding-left:16px;font-family:Arial,sans-se=
+rif;font-size:14px;color:#333333">
+        <h3 style=3D"margin:0 0 8px;font-size:18px">Story number 1</h3>
+        <p style=3D"margin:0">Lorem ipsum dolor sit amet, consectetur adipisc=
+ing elit. Integer posuere erat a ante venenatis dapibus posuere velit aliquet=
+. Cras mattis consectetur purus sit amet fermentum.</p>
+        <p style=3D"margin:8px 0 0"><a href=3D"https://newsroom.example/story=
+/1" style=3D"color:#1a73e8">Read more</a></p>
+      </td></tr></table>
+  </td></tr>
+  <tr><td style=3D"padding:16px 24px;border-top:1px solid #eeeeee">
+    <table role=3D"presentation" width=3D"100%" cellpadding=3D"0" cellspacing=
+=3D"0"><tr>
+      <td width=3D"160" valign=3D"top"><img src=3D"https://img.newsroom.examp=
+le/story2.jpg" width=3D"160" height=3D"100" alt=3D"Story 2" style=3D"display:=
+block;border:0"></td>
+      <td valign=3D"top" style=3D"padding-left:16px;font-family:Arial,sans-se=
+rif;font-size:14px;color:#333333">
+        <h3 style=3D"margin:0 0 8px;font-size:18px">Story number 2</h3>
+        <p style=3D"margin:0">Lorem ipsum dolor sit amet, consectetur adipisc=
+ing elit. Integer posuere erat a ante venenatis dapibus posuere velit aliquet=
+. Cras mattis consectetur purus sit amet fermentum.</p>
+        <p style=3D"margin:8px 0 0"><a href=3D"https://newsroom.example/story=
+/2" style=3D"color:#1a73e8">Read more</a></p>
+      </td></tr></table>
+  </td></tr>
+  <tr><td style=3D"padding:16px 24px;border-top:1px solid #eeeeee">
+    <table role=3D"presentation" width=3D"100%" cellpadding=3D"0" cellspacing=
+=3D"0"><tr>
+      <td width=3D"160" valign=3D"top"><img src=3D"https://img.newsroom.examp=
+le/story3.jpg" width=3D"160" height=3D"100" alt=3D"Story 3" style=3D"display:=
+block;border:0"></td>
+      <td valign=3D"top" style=3D"padding-left:16px;font-family:Arial,sans-se=
+rif;font-size:14px;color:#333333">
+        <h3 style=3D"margin:0 0 8px;font-size:18px">Story number 3</h3>
+        <p style=3D"margin:0">Lorem ipsum dolor sit amet, consectetur adipisc=
+ing elit. Integer posuere erat a ante venenatis dapibus posuere velit aliquet=
+. Cras mattis consectetur purus sit amet fermentum.</p>
+        <p style=3D"margin:8px 0 0"><a href=3D"https://newsroom.example/story=
+/3" style=3D"color:#1a73e8">Read more</a></p>
+      </td></tr></table>
+  </td></tr>
+  <tr><td style=3D"padding:16px 24px;border-top:1px solid #eeeeee">
+    <table role=3D"presentation" width=3D"100%" cellpadding=3D"0" cellspacing=
+=3D"0"><tr>
+      <td width=3D"160" valign=3D"top"><img src=3D"https://img.newsroom.examp=
+le/story4.jpg" width=3D"160" height=3D"100" alt=3D"Story 4" style=3D"display:=
+block;border:0"></td>
+      <td valign=3D"top" style=3D"padding-left:16px;font-family:Arial,sans-se=
+rif;font-size:14px;color:#333333">
+        <h3 style=3D"margin:0 0 8px;font-size:18px">Story number 4</h3>
+        <p style=3D"margin:0">Lorem ipsum dolor sit amet, consectetur adipisc=
+ing elit. Integer posuere erat a ante venenatis dapibus posuere velit aliquet=
+. Cras mattis consectetur purus sit amet fermentum.</p>
+        <p style=3D"margin:8px 0 0"><a href=3D"https://newsroom.example/story=
+/4" style=3D"color:#1a73e8">Read more</a></p>
+      </td></tr></table>
+  </td></tr>
+  <tr><td style=3D"padding:16px 24px;border-top:1px solid #eeeeee">
+    <table role=3D"presentation" width=3D"100%" cellpadding=3D"0" cellspacing=
+=3D"0"><tr>
+      <td width=3D"160" valign=3D"top"><img src=3D"https://img.newsroom.examp=
+le/story5.jpg" width=3D"160" height=3D"100" alt=3D"Story 5" style=3D"display:=
+block;border:0"></td>
+      <td valign=3D"top" style=3D"padding-left:16px;font-family:Arial,sans-se=
+rif;font-size:14px;color:#333333">
+        <h3 style=3D"margin:0 0 8px;font-size:18px">Story number 5</h3>
+        <p style=3D"margin:0">Lorem ipsum dolor sit amet, consectetur adipisc=
+ing elit. Integer posuere erat a ante venenatis dapibus posuere velit aliquet=
+. Cras mattis consectetur purus sit amet fermentum.</p>
+        <p style=3D"margin:8px 0 0"><a href=3D"https://newsroom.example/story=
+/5" style=3D"color:#1a73e8">Read more</a></p>
+      </td></tr></table>
+  </td></tr>
+  <tr><td style=3D"padding:16px 24px;border-top:1px solid #eeeeee">
+    <table role=3D"presentation" width=3D"100%" cellpadding=3D"0" cellspacing=
+=3D"0"><tr>
+      <td width=3D"160" valign=3D"top"><img src=3D"https://img.newsroom.examp=
+le/story6.jpg" width=3D"160" height=3D"100" alt=3D"Story 6" style=3D"display:=
+block;border:0"></td>
+      <td valign=3D"top" style=3D"padding-left:16px;font-family:Arial,sans-se=
+rif;font-size:14px;color:#333333">
+        <h3 style=3D"margin:0 0 8px;font-size:18px">Story number 6</h3>
+        <p style=3D"margin:0">Lorem ipsum dolor sit amet, consectetur adipisc=
+ing elit. Integer posuere erat a ante venenatis dapibus posuere velit aliquet=
+. Cras mattis consectetur purus sit amet fermentum.</p>
+        <p style=3D"margin:8px 0 0"><a href=3D"https://newsroom.example/story=
+/6" style=3D"color:#1a73e8">Read more</a></p>
+      </td></tr></table>
+  </td></tr>
+  <tr><td style=3D"padding:16px 24px;border-top:1px solid #eeeeee">
+    <table role=3D"presentation" width=3D"100%" cellpadding=3D"0" cellspacing=
+=3D"0"><tr>
+      <td width=3D"160" valign=3D"top"><img src=3D"https://img.newsroom.examp=
+le/story7.jpg" width=3D"160" height=3D"100" alt=3D"Story 7" style=3D"display:=
+block;border:0"></td>
+      <td valign=3D"top" style=3D"padding-left:16px;font-family:Arial,sans-se=
+rif;font-size:14px;color:#333333">
+        <h3 style=3D"margin:0 0 8px;font-size:18px">Story number 7</h3>
+        <p style=3D"margin:0">Lorem ipsum dolor sit amet, consectetur adipisc=
+ing elit. Integer posuere erat a ante venenatis dapibus posuere velit aliquet=
+. Cras mattis consectetur purus sit amet fermentum.</p>
+        <p style=3D"margin:8px 0 0"><a href=3D"https://newsroom.example/story=
+/7" style=3D"color:#1a73e8">Read more</a></p>
+      </td></tr></table>
+  </td></tr>
+  <tr><td style=3D"padding:16px 24px;border-top:1px solid #eeeeee">
+    <table role=3D"presentation" width=3D"100%" cellpadding=3D"0" cellspacing=
+=3D"0"><tr>
+      <td width=3D"160" valign=3D"top"><img src=3D"https://img.newsroom.examp=
+le/story8.jpg" width=3D"160" height=3D"100" alt=3D"Story 8" style=3D"display:=
+block;border:0"></td>
+      <td valign=3D"top" style=3D"padding-left:16px;font-family:Arial,sans-se=
+rif;font-size:14px;color:#333333">
+        <h3 style=3D"margin:0 0 8px;font-size:18px">Story number 8</h3>
+        <p style=3D"margin:0">Lorem ipsum dolor sit amet, consectetur adipisc=
+ing elit. Integer posuere erat a ante venenatis dapibus posuere velit aliquet=
+. Cras mattis consectetur purus sit amet fermentum.</p>
+        <p style=3D"margin:8px 0 0"><a href=3D"https://newsroom.example/story=
+/8" style=3D"color:#1a73e8">Read more</a></p>
+      </td></tr></table>
+  </td></tr>
+    <tr><td style=3D"padding:16px 24px;font-size:12px;color:#777777"><p id=3D=
+"e2e-end" style=3D"margin:16px 0 0">End of message c05.</p></td></tr>
+  </table>
+</td></tr></table>
+</body></html>
+
+--===============5414301970587422096==
+Content-Type: image/png
+Content-Transfer-Encoding: base64
+Content-Disposition: inline; filename="logo.png"
+Content-ID: <logo@e2e>
+MIME-Version: 1.0
+
+iVBORw0KGgoAAAANSUhEUgAAAHgAAAAoCAMAAAACNM4XAAAABlBMVEUac+j///+qLU3oAAAANElE
+QVR42u3YsQ0AMAgEsWf/pbMBJUjBt4D7Sy0V8BE4s4HBYDAYDAaDwWAwGNzBjsDP8AN4vAVQG9aM
+AAAAAABJRU5ErkJggg==
+
+--===============5414301970587422096==--
+
+--===============2194386678451135957==--

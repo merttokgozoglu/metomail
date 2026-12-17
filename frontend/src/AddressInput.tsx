@@ -16,6 +16,53 @@ export function quotedName(name: string): string {
   return /[()<>[\]:;@,.]/.test(clean) ? `"${clean}"` : clean
 }
 
+/** The recipients in a field, one entry per person. Commas, semicolons (how
+ *  Outlook copies a list) and line breaks separate them, outside quotes and
+ *  angle brackets; so does the end of a "Name <address>". A pasted column
+ *  arrives with its line breaks turned into spaces, so a run of bare
+ *  addresses separated by spaces is split too. */
+export function splitRecipients(value: string): string[] {
+  const out: string[] = []
+  let current = ''
+  let quoted = false
+  let angle = false
+  const push = () => {
+    const entry = current.trim()
+    current = ''
+    if (!entry) return
+    const words = entry.split(/\s+/)
+    if (!/["<]/.test(entry) && words.length > 1 && words.every(w => w.includes('@'))) out.push(...words)
+    else out.push(entry)
+  }
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i]
+    if (quoted) {
+      current += ch
+      if (ch === '\\' && i + 1 < value.length) current += value[++i]
+      else if (ch === '"') quoted = false
+    } else if (angle) {
+      current += ch
+      if (ch === '>') { angle = false; push() }
+    } else if (ch === ',' || ch === ';' || ch === '\n' || ch === '\r') {
+      push()
+    } else {
+      current += ch
+      if (ch === '"') quoted = true
+      else if (ch === '<') angle = true
+    }
+  }
+  push()
+  return out
+}
+
+/** The address of one entry: inside its angle brackets, or the entry itself.
+ *  Brackets inside a quoted name do not count. */
+export function addressOf(entry: string): string {
+  const unquoted = entry.replace(/"(?:[^"\\]|\\.)*"/g, '""').trim()
+  const m = unquoted.match(/^[^<>]*<([^<>]*)>$/)
+  return (m ? m[1] : unquoted).trim()
+}
+
 /** ``value`` with the address being typed replaced by ``s``. */
 export function withSuggestion(value: string, s: Suggestion): string {
   const head = value.slice(0, tokenStart(value))

@@ -19,6 +19,11 @@ irm https://github.com/merttokgozoglu/metomail/releases/latest/download/install.
 Then choose your password in the browser and add your mail account. That is
 all.
 
+These addresses are the GitHub releases. Releases made on GitLab carry the
+same files: replace the start of the address with the project's
+`https://<gitlab host>/<group>/metomail/-/releases/permalink/latest/downloads/`
+and pass `--image` with that project's registry path (see below).
+
 ## What the installer does
 
 1. **Finds a container runtime.** Docker (Docker Desktop, OrbStack, Colima,
@@ -28,7 +33,8 @@ all.
    asks before doing so (`--yes` / `-Yes` skips the question). Docker Desktop
    and Podman on Windows both need WSL 2; the installer tells you if it is
    missing.
-2. **Runs metomail**: pulls `ghcr.io/merttokgozoglu/metomail`, starts it with
+2. **Runs metomail**: pulls `ghcr.io/merttokgozoglu/metomail` (or the
+   image given with `--image`), starts it with
    your data in a volume (`metomail-data`), a restart policy, and the port
    bound to `127.0.0.1` only — port 9700, or the next free one.
 3. **Keeps it running**: the container restarts with the runtime. With Podman
@@ -68,7 +74,7 @@ curl -fsSL .../install.sh | sh -s -- --port 9800 --yes
 | `--port N` | `-Port N` | port on this machine (default 9700, or the next free one) |
 | `--listen ADDR` | `-Listen ADDR` | listen address (default `127.0.0.1`). Anything else serves plain HTTP to your network: put a [TLS proxy](deployment.md#behind-a-reverse-proxy-tls) in front. |
 | `--name NAME` | `-Name NAME` | container name (default `metomail`) |
-| `--volume NAME` | `-Volume NAME` | data volume (default `metomail-data`) |
+| `--volume NAME` | `-Volume NAME` | data volume (default: the one the container already uses, else `metomail-data`) |
 | `--runtime R` | `-Runtime R` | `docker` or `podman` |
 | `--yes` | `-Yes` | never ask; install Podman when no runtime exists |
 | `--no-browser` | `-NoBrowser` | print the address instead of opening it |
@@ -78,12 +84,14 @@ curl -fsSL .../install.sh | sh -s -- --port 9800 --yes
 ## Updating and removing
 
 Run the installer again: it pulls the newest image and replaces the container,
-keeping your data, port and listen address. If nothing changed it says so and
-leaves metomail running.
+keeping your data volume, port and listen address. If nothing changed it says
+so and leaves metomail running.
 
 `--uninstall` removes the container and the login item; the volume with your
 mail and settings stays until you add `--purge`, which asks before deleting it
-(and refuses without a terminal unless `--yes` is given).
+(and refuses without a terminal unless `--yes` is given). When you ran the
+installer through a pipe, pass the options the same way:
+`curl -fsSL …/install.sh | sh -s -- --uninstall`.
 
 ## Checking the script first
 
@@ -108,7 +116,8 @@ installer is a convenience on top of the same image and volume.
 
 - macOS with Docker Desktop: install, run again (no change), update to
   another image, the setup code surviving two container replacements,
-  setup with that code, uninstall, purge (refused without a terminal), a busy
+  setup with that code, uninstall, purge (refused without a terminal, also
+  under dash and BusyBox), a busy
   port 9700.
 - Alpine Linux with BusyBox `sh` and only `wget` (Docker in Docker).
 - Debian 13 without any container runtime: the installer installed Podman

@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import * as api from './api'
 import type { Account, ImagePolicy, OAuthClientConfig, Preferences, ServerConfig } from './api'
-import { ServerFields } from './AccountForm'
+import { ServerFields, useRevealed } from './AccountForm'
 import { GoogleClientSetup, GoogleSignInButton } from './GoogleSignIn'
 import { LANGUAGE_CODES, languageName } from './util'
 
@@ -179,6 +179,7 @@ function AccountEditor({ account, google, onChanged }: {
   const [signature, setSignature] = useState(account.signature)
   const [password, setPassword] = useState('')
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null)
+  const messageRef = useRevealed<HTMLDivElement>(message)
   const [busy, setBusy] = useState(false)
 
   const save = async (update: api.AccountUpdate, done = 'Saved') => {
@@ -199,7 +200,8 @@ function AccountEditor({ account, google, onChanged }: {
 
   return (
     <form className="account-editor" onSubmit={submit}>
-      {message && <div className={message.ok ? 'form-ok' : 'form-error'}>{message.text}</div>}
+      {message && <div className={message.ok ? 'form-ok' : 'form-error'} ref={messageRef}
+                       role={message.ok ? 'status' : 'alert'}>{message.text}</div>}
       <label className="field"><span>Name shown to recipients</span>
         <input value={name} onChange={e => setName(e.target.value)} /></label>
       <label className="field"><span>Signature</span>
@@ -347,15 +349,16 @@ function Images({ onChanged }: { onChanged: () => void }) {
   const [error, setError] = useState('')
   useEffect(() => { api.getImagePolicy().then(setPolicy).catch(() => {}) }, [])
   const change = async (c: api.ImagePolicyChange) => {
-    try { setPolicy(await api.updateImagePolicy(c)); onChanged(); setError('') }
-    catch (e) { setError(e instanceof Error ? e.message : 'Could not save') }
+    try { setPolicy(await api.updateImagePolicy(c)); onChanged(); setError(''); return true }
+    catch (e) { setError(e instanceof Error ? e.message : 'Could not save'); return false }
   }
   if (!policy) return <div className="settings-loading">Loading…</div>
   const add = (e: FormEvent) => {
     e.preventDefault()
     const items = entry.split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean)
+    // Keep what was typed when it is refused, so it can be corrected.
     change({ add_senders: items.filter(i => i.includes('@')), add_domains: items.filter(i => !i.includes('@')) })
-    setEntry('')
+      .then(ok => { if (ok) setEntry('') })
   }
   return (
     <div className="settings-section">

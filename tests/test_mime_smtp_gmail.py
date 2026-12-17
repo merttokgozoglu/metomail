@@ -162,7 +162,7 @@ def test_send_uses_tls(monkeypatch: pytest.MonkeyPatch, account: tuple[Account, 
         def login(self, user, password):
             sent["login"] = (user, password)
 
-        def send_message(self, msg, from_addr, to_addrs):
+        def sendmail(self, from_addr, to_addrs, msg):
             sent["to"] = to_addrs
 
         def quit(self):

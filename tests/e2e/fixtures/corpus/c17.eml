@@ -1,0 +1,27 @@
+From: Ada Lovelace <ada@example.org>
+To: E2E Corpus <e-corpus@metomail.test>
+Subject: [c17] Meeting notes (simple HTML)
+Date: Mon, 14 Dec 2026 02:00:00 +0000
+Message-ID: <c17@e2e.metomail.test>
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+ boundary="===============9159212614565690366=="
+
+--===============9159212614565690366==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+(HTML message c17)
+
+--===============9159212614565690366==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<div dir=3D"ltr">Hi team,<br><br>Notes from today:<ul><li>Ship the e2e suite<=
+/li><li>Fix the reading pane</li></ul>
+<b>Bold</b>, <i>italic</i> and a <a href=3D"https://example.org/notes">link</=
+a>.<br><br>Ada
+<p id=3D"e2e-end" style=3D"margin:16px 0 0">End of message c17.</p></div>
+
+--===============9159212614565690366==--

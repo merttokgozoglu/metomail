@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel
 
 from metomail.api import client_address, ctx_of
-from metomail.auth import SESSION_COOKIE, SESSION_MAX_AGE
+from metomail.auth import SESSION_COOKIE, SESSION_MAX_AGE, Auth
 
 router = APIRouter(tags=["auth"])
 
@@ -23,6 +23,16 @@ class SetupBody(BaseModel):
 class PasswordBody(BaseModel):
     current: str
     new: str
+
+
+def _too_many(auth: Auth, client: str) -> HTTPException:
+    wait = auth.retry_after(client)
+    minutes = max(1, -(-wait // 60))
+    return HTTPException(
+        status_code=429,
+        detail=f"Too many attempts. Try again in {minutes} minute{'s' if minutes > 1 else ''}.",
+        headers={"Retry-After": str(max(1, wait))},
+    )
 
 
 def _start_session(request: Request, response: Response) -> dict[str, object]:
@@ -66,7 +76,7 @@ async def setup(body: SetupBody, request: Request, response: Response) -> dict[s
     if ctx.auth.has_password:
         raise HTTPException(status_code=409, detail="Already set up")
     if not ctx.auth.begin_attempt(client):
-        raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
+        raise _too_many(ctx.auth, client)
     if not ctx.auth.check_setup_token(body.token.strip()):
         raise HTTPException(
             status_code=403,
@@ -82,7 +92,7 @@ async def login(body: LoginBody, request: Request, response: Response) -> dict[s
     ctx = ctx_of(request)
     client = client_address(request)
     if not ctx.auth.begin_attempt(client):
-        raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
+        raise _too_many(ctx.auth, client)
     if not await asyncio.to_thread(ctx.auth.check_password, body.password):
         raise HTTPException(status_code=401, detail="Wrong password")
     ctx.auth.succeeded(client)
@@ -105,7 +115,7 @@ async def change_password(
     ctx = ctx_of(request)
     client = client_address(request)
     if not ctx.auth.begin_attempt(client):
-        raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
+        raise _too_many(ctx.auth, client)
     if not await asyncio.to_thread(ctx.auth.check_password, body.current):
         raise HTTPException(status_code=403, detail="The current password is wrong")
     ctx.auth.succeeded(client)

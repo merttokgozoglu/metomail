@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { AddressInput } from './AddressInput'
+import { AddressInput, addressOf, splitRecipients } from './AddressInput'
 import * as api from './api'
 import type { Account } from './api'
-import { splitAddresses } from './util'
+import { formatSize } from './util'
 
 export interface ComposeData {
   mode: 'compose' | 'reply' | 'reply-all' | 'forward'
@@ -26,17 +26,9 @@ interface Props {
 
 const TITLES = { compose: 'New message', reply: 'Reply', 'reply-all': 'Reply all', forward: 'Forward' }
 const ADDRESS = /^[^@\s<>",;:]+@[^@\s<>",;:]+\.[^@\s<>",;:]+$/
+const MAX_ATTACHMENTS = 25 * 1024 * 1024 // the server's limit (smtp.MAX_ATTACHMENTS)
 
-function parseList(value: string): string[] {
-  return splitAddresses(value).map(a => a.trim()).filter(Boolean)
-}
-
-function bare(address: string): string {
-  const m = address.match(/<([^>]+)>/)
-  return (m ? m[1] : address).trim()
-}
-
-interface Draft { to: string; cc: string; bcc: string; subject: string; body: string }
+interface Draft { to: string; cc: string; bcc: string; subject: string; body: string; files?: string[] }
 
 function loadDraft(key: string): Draft | null {
   try {
@@ -55,7 +47,9 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
   const draftKey = data.mode === 'compose'
     ? `metomail-draft-${account.id}`
     : `metomail-draft-${account.id}-${data.mode}-${data.in_reply_to ?? data.original ?? data.forwardFrom ?? data.subject ?? ''}`
-  const signature = account.signature ? `\n\n-- \n${account.signature}` : ''
+  // A signature typed with its own "-- " line got the separator twice.
+  const own = (account.signature ?? '').replace(/^[ \t]*--[ \t]*(\r?\n|$)/, '')
+  const signature = own.trim() ? `\n\n-- \n${own}` : ''
   // Resume a local draft, so a closed dialog or tab does not lose it.
   const [draft] = useState(() => loadDraft(draftKey))
   const [initial] = useState(() => ({
@@ -70,6 +64,12 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
   const [showCc, setShowCc] = useState(!!(draft?.cc || data.cc))
   const [showBcc, setShowBcc] = useState(!!draft?.bcc)
   const [files, setFiles] = useState<File[]>([])
+  // Files cannot be kept with a closed draft: the ones it had are named, so
+  // it does not go out without them (the text came back, the files did not).
+  const [reattach, setReattach] = useState<string[]>(() =>
+    Array.isArray(draft?.files) ? draft.files.filter(n => typeof n === 'string') : [])
+  // A forward's own files, which it fetches again when it is opened.
+  const forwarded = useRef(new WeakSet<File>())
   const [sending, setSending] = useState(false)
   // Forward: the original's files are still downloading (Send waits for them).
   const [fetching, setFetching] = useState(!!data.forwardFrom)
@@ -83,13 +83,14 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
   const bodyRef = useRef<HTMLTextAreaElement>(null)
 
   const saveDraft = useCallback(() => {
+    const names = [...reattach, ...files.filter(f => !forwarded.current.has(f)).map(f => f.name)]
     const changed = to !== initial.to || cc !== initial.cc || bcc !== '' ||
-      subject !== initial.subject || body.trim() !== initial.body.trim()
+      subject !== initial.subject || body.trim() !== initial.body.trim() || names.length > 0
     try {
-      if (changed) localStorage.setItem(draftKey, JSON.stringify({ to, cc, bcc, subject, body }))
+      if (changed) localStorage.setItem(draftKey, JSON.stringify({ to, cc, bcc, subject, body, files: names }))
       else localStorage.removeItem(draftKey)
     } catch { /* storage full or disabled: the draft lives as long as the dialog */ }
-  }, [draftKey, initial, to, cc, bcc, subject, body])
+  }, [draftKey, initial, to, cc, bcc, subject, body, files, reattach])
 
   useEffect(() => {
     const t = setTimeout(saveDraft, 1500)
@@ -119,7 +120,9 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
     api.attachments(account.id, id).then(async list => {
       const out: File[] = []
       const failed: string[] = []
-      for (const a of list.filter(x => (!x.inline || !x.content_id) && !x.nested)) {
+      // Images shown inside the message too: what is written here is plain text, and a
+      // forwarded screenshot arrived as "[cid:image001.png@01DB]" alone.
+      for (const a of list.filter(x => !x.nested)) {
         try {
           const res = await fetch(api.attachmentUrl(account.id, id, a.index))
           if (!res.ok) throw new Error(String(res.status))
@@ -129,6 +132,7 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
         }
       }
       if (!live) return
+      out.forEach(f => forwarded.current.add(f))
       setFiles(f => [...f, ...out])
       if (failed.length) setMissing(`Not attached (could not be fetched): ${failed.join(', ')}`)
     }).catch(() => {
@@ -140,12 +144,18 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
   const send = async () => {
     // Ctrl+Enter reaches here while a send is in flight; it sent twice.
     if (sending || fetching) return
-    const toList = parseList(to)
-    const ccList = parseList(cc)
-    const bccList = parseList(bcc)
+    const toList = splitRecipients(to)
+    const ccList = splitRecipients(cc)
+    const bccList = splitRecipients(bcc)
     if (!toList.length) return setError('Add at least one recipient.')
-    const invalid = [...toList, ...ccList, ...bccList].find(a => !ADDRESS.test(bare(a)))
+    // Each entry must be one address: the first bracketed address of a
+    // longer one passed here and the server refused the whole field.
+    const invalid = [...toList, ...ccList, ...bccList].find(a => !ADDRESS.test(addressOf(a)))
     if (invalid) return setError(`Not a valid address: ${invalid}`)
+    const total = files.reduce((n, f) => n + f.size, 0)
+    if (total > MAX_ATTACHMENTS) {
+      return setError(`Attachments can be 25 MB in total; these are ${formatSize(total)}.`)
+    }
     if (!subject.trim() && !confirm('Send without a subject?')) return
     setSending(true)
     setError('')
@@ -158,7 +168,13 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
       localStorage.removeItem(draftKey)
       onSent(result.refused ?? [])
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Sending failed')
+      // No answer, or a proxy's error page instead of metomail's: the server
+      // may have sent the message all the same, and Send again would repeat it.
+      const lost = e instanceof api.ApiError && e.kind === '' && (e.status === 0 || e.status >= 500)
+      setError(lost
+        ? 'The connection broke while sending, so the message may have been sent. ' +
+          'Check with a recipient before sending it again.'
+        : e instanceof Error ? e.message : 'Sending failed')
     } finally {
       setSending(false)
     }
@@ -169,7 +185,7 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
       <div className="compose-minimized" onClick={() => setMinimized(false)}>
         <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 18 }}>edit</span>
         <span className="compose-minimized-title">{subject || TITLES[data.mode]}</span>
-        <button className="compose-header-btn" aria-label="Close"
+        <button className="compose-header-btn" aria-label="Close" disabled={sending}
                 onClick={e => { e.stopPropagation(); saveDraft(); onClose() }}>
           <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 18 }}>close</span>
         </button>
@@ -198,6 +214,11 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
       </div>
       {error && <div className="compose-error" role="alert">{error}</div>}
       {missing && <div className="compose-error" role="alert">{missing}</div>}
+      {reattach.length > 0 && (
+        <div className="compose-error" role="alert">
+          Attach again (a closed draft keeps no files): {reattach.join(', ')}
+        </div>
+      )}
       <div className="compose-fields">
         <div className="compose-field">
           <label>From</label>
@@ -234,7 +255,8 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
           {files.map((f, i) => (
             <div key={i} className="compose-file-chip">
               <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 14 }}>attach_file</span>
-              <span className="compose-file-name">{f.name}</span>
+              <span className="compose-file-name" title={f.name}>{f.name}</span>
+              <span className="compose-file-size">{formatSize(f.size)}</span>
               <button className="compose-file-remove" aria-label={`Remove ${f.name}`}
                       onClick={() => setFiles(list => list.filter((_, j) => j !== i))}>
                 <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 14 }}>close</span>
@@ -252,7 +274,15 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
           <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 20 }}>attach_file</span>
         </button>
         <input ref={fileRef} type="file" multiple hidden
-               onChange={e => { const list = e.target.files; if (list) setFiles(f => [...f, ...Array.from(list)]); e.target.value = '' }} />
+               onChange={e => {
+                 // Copied first: the FileList is live, and clearing the input
+                 // (so the same file can be picked again) empties it before
+                 // React runs the update; files picked after typing vanished.
+                 const picked = Array.from(e.target.files ?? [])
+                 e.target.value = ''
+                 setFiles(f => [...f, ...picked])
+                 setReattach(r => r.filter(n => !picked.some(f => f.name === n)))
+               }} />
         <div style={{ flex: 1 }} />
         <button className="compose-action-btn" title="Discard" disabled={sending}
                 onClick={() => { finished.current = true; localStorage.removeItem(draftKey); onClose() }}>

@@ -6,6 +6,69 @@ All notable changes to metomail are documented here. The format follows
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-18
+
+This release comes from a round of testing in a real browser with real-world
+HTML mail. Until now the tests ran the backend against a real IMAP server and
+the UI in a simulated DOM, so layout bugs went unseen.
+
+### Security
+
+- The sign-in lockout could be bypassed by sending a new X-Forwarded-For with
+  each guess: the Docker gateway is a trusted proxy, so every direct client
+  arrived from it. Failed sign-ins are now also capped for all clients
+  together (30 in 5 minutes, logged); signed-in sessions keep working.
+
+### Fixed
+
+- Opening a message could make the page grow forever: the message frame was
+  sized to its content plus 4 px and every resize measured again, and mail
+  using `100vh` or `height:100%` grew about 1000 px a second. Frames are now
+  measured once per message and pane width; long and full-screen HTML mail
+  shows in full without an inner scrollbar.
+- Dark theme: mail with its own dark-mode styles turned white on the white
+  message frame, and links in plain-text mail were dark blue on dark grey.
+- The attachment list was sometimes empty on the first open of an unread
+  message (marking it read renamed the file while it was read). Threads with
+  a Latin-1 part failed to open, emails forwarded inline were invisible, and
+  wide newsletters are scaled to fit a phone.
+- `e` could archive the conversation above the open one when new mail had
+  arrived, because the open conversation was found by its list position.
+- Paging after an action skipped as many conversations as the action had
+  removed. The list now keeps its scroll position and its toolbar, Back
+  returns to the previous view instead of leaving the app, shortcuts work
+  after ticking a checkbox, labels can be set from the message view, long
+  label chips no longer squeeze the subject, and the list fills in during the
+  first sync.
+- A slow SMTP server could receive a message twice: metomail gave up after
+  20 seconds (RFC 5321 allows 10 minutes), the server delivered anyway and a
+  retry delivered again. Sending now waits, and an unanswered send says it
+  may have gone out.
+- Files picked after typing in a reply were not attached; lines starting with
+  "From " arrived as ">From"; display names were dropped on the wire and in
+  Sent; forwards lost their inline images; pasted address lists with
+  semicolons or line breaks were refused; a signature got a second "-- "
+  line; Send could end up off screen in short windows.
+- The installer stopped without a word when it had a question and no
+  terminal, and an update or `--purge` without `--volume` used
+  `metomail-data` instead of the container's own volume.
+- Adding an account names the server and the setting to change after a TLS,
+  port or DNS mistake, and the error scrolls into view.
+
+### Added
+
+- Settings and Sign out on the screen shown before the first account.
+- A browser end-to-end suite (`tests/e2e`, Playwright) that runs the main
+  flows and checks 21 real-world HTML mail shapes at phone and desktop width
+  for unbounded growth, sideways overflow, clipped content and console
+  errors. CI runs it on every push.
+- GitLab CI (`.gitlab-ci.yml`) with the same checks and a tag-triggered
+  release to the GitLab container registry. Not yet run on a GitLab instance.
+
+### Changed
+
+- The README and docs are rewritten and host-neutral; new screenshots.
+
 ## [1.2.0] - 2026-12-12
 
 ### Fixed
@@ -195,7 +258,8 @@ browser and work with any IMAP server.
 - One container image for amd64 and arm64; configuration by environment
   variables; all state in one data volume.
 
-[Unreleased]: https://github.com/merttokgozoglu/metomail/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/merttokgozoglu/metomail/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/merttokgozoglu/metomail/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/merttokgozoglu/metomail/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/merttokgozoglu/metomail/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/merttokgozoglu/metomail/releases/tag/v1.0.0

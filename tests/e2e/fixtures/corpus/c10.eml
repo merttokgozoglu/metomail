@@ -1,0 +1,56 @@
+From: Paylite <receipts@paylite.example>
+To: E2E Corpus <e-corpus@metomail.test>
+Subject: [c10] Your receipt (dark-mode email CSS)
+Date: Mon, 14 Dec 2026 13:00:00 +0000
+Message-ID: <c10@e2e.metomail.test>
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+ boundary="===============4269603091096114945=="
+
+--===============4269603091096114945==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+(HTML message c10)
+
+--===============4269603091096114945==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<!DOCTYPE html>
+<html lang=3D"en"><head>
+<meta name=3D"color-scheme" content=3D"light dark"><meta name=3D"supported-co=
+lor-schemes" content=3D"light dark">
+<style>
+  :root { color-scheme: light dark; supported-color-schemes: light dark; }
+  .body-bg { background: #ffffff; }
+  .text { color: #202124; }
+  @media (prefers-color-scheme: dark) {
+    .body-bg { background: #1e1e1e !important; }
+    .text { color: #f1f1f1 !important; }
+    .logo-light { display: none !important; }
+    .logo-dark { display: block !important; }
+  }
+  [data-ogsc] .text { color: #f1f1f1 !important; }
+  [data-ogsb] .body-bg { background: #1e1e1e !important; }
+</style></head>
+<body class=3D"body-bg" style=3D"margin:0;padding:16px">
+<table role=3D"presentation" class=3D"body-bg" width=3D"100%" cellpadding=3D"=
+0" cellspacing=3D"0"><tr><td class=3D"text" style=3D"font-family:Arial,sans-s=
+erif;font-size:15px">
+  <div class=3D"logo-light" style=3D"font-weight:bold;color:#1a73e8">Paylite<=
+/div>
+  <div class=3D"logo-dark" style=3D"display:none;font-weight:bold;color:#8ab4=
+f8">Paylite</div>
+  <h2 class=3D"text">Thanks for your payment</h2>
+  <p class=3D"text" id=3D"e2e-dark-text">We received 42.00 EUR on 14 December=
+ 2026. Lorem ipsum dolor sit amet, consectetur adipiscing elit. Integer posue=
+re erat a ante venenatis dapibus posuere velit aliquet. Cras mattis consectet=
+ur purus sit amet fermentum.</p>
+  <p class=3D"text"><p id=3D"e2e-end" style=3D"margin:16px 0 0">End of messag=
+e c10.</p></p>
+</td></tr></table>
+</body></html>
+
+--===============4269603091096114945==--

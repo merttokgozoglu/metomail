@@ -1,0 +1,50 @@
+From: Deniz Kaya <deniz@example.org>
+To: E2E Corpus <e-corpus@metomail.test>
+Subject: [c12] Fwd: Your reservation is confirmed (attached message/rfc822)
+Date: Mon, 14 Dec 2026 11:00:00 +0000
+Message-ID: <c12@e2e.metomail.test>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="===============3235862567758097572=="
+
+--===============3235862567758097572==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+Forwarding the hotel confirmation, see the attached message.
+
+E2E-END c12
+
+--===============3235862567758097572==
+Content-Type: message/rfc822
+Content-Transfer-Encoding: 8bit
+Content-Disposition: attachment; filename="reservation.eml"
+MIME-Version: 1.0
+
+From: Booking <booking@hotel.example>
+To: Deniz Kaya <deniz@example.org>
+Subject: Your reservation is confirmed
+Date: Fri, 11 Dec 2026 08:00:00 +0000
+Message-ID: <c12-inner@e2e.metomail.test>
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+ boundary="===============3747747163788580056=="
+
+--===============3747747163788580056==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+Reservation 4711 is confirmed for 2 nights.
+
+--===============3747747163788580056==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<html><body><h2>Reservation confirmed</h2><p>Reservation 4711 is confirmed fo=
+r 2 nights.</p><p>Lorem ipsum dolor sit amet, consectetur adipiscing elit. In=
+teger posuere erat a ante venenatis dapibus posuere velit aliquet. Cras matti=
+s consectetur purus sit amet fermentum.</p></body></html>
+
+--===============3747747163788580056==--
+
+--===============3235862567758097572==--

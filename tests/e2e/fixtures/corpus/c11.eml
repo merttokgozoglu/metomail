@@ -1,0 +1,59 @@
+From: Ayse Demir <ayse@law.example>
+To: E2E Corpus <e-corpus@metomail.test>
+Subject: [c11] Signed contract (cid inline images)
+Date: Mon, 14 Dec 2026 12:00:00 +0000
+Message-ID: <c11@e2e.metomail.test>
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+ boundary="===============1922015171052597601=="
+
+--===============1922015171052597601==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+Please find the signed contract attached.
+
+Ayse Demir
+
+--===============1922015171052597601==
+MIME-Version: 1.0
+Content-Type: multipart/related;
+ boundary="===============1330762047661797333=="
+
+--===============1330762047661797333==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+
+<div style=3D"font-family:Calibri,sans-serif">
+<p>Please find the signed contract attached.</p>
+<p><img src=3D"cid:logo@e2e" alt=3D"Firm logo"></p>
+<p>Best regards,<br>Ayse Demir<br><img src=3D"cid:sig@e2e" alt=3D"Signature" =
+width=3D"64" height=3D"64"></p>
+<p id=3D"e2e-end" style=3D"margin:16px 0 0">End of message c11.</p></div>
+
+--===============1330762047661797333==
+Content-Type: image/png
+Content-Transfer-Encoding: base64
+Content-Disposition: inline; filename="logo.png"
+Content-ID: <logo@e2e>
+MIME-Version: 1.0
+
+iVBORw0KGgoAAAANSUhEUgAAAHgAAAAoCAMAAAACNM4XAAAABlBMVEUac+j///+qLU3oAAAANElE
+QVR42u3YsQ0AMAgEsWf/pbMBJUjBt4D7Sy0V8BE4s4HBYDAYDAaDwWAwGNzBjsDP8AN4vAVQG9aM
+AAAAAABJRU5ErkJggg==
+
+--===============1330762047661797333==
+Content-Type: image/png
+Content-Transfer-Encoding: base64
+Content-Disposition: inline; filename="signature.png"
+Content-ID: <sig@e2e>
+MIME-Version: 1.0
+
+iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAMAAACdt4HsAAAABlBMVEU0qFP///+j3a59AAAAk0lE
+QVR42u3XQQrAIBBD0d/7X7qLUlrFgpMMZRBnn7fUhMM8CgO0FwQY3TTA900BEBEIxQcE0XwvEI33
+BEK+EVDybwEp/xLQ8o+QB4AmoOZvIQsAVUDPX0IRAHShBgCGsIENbKASsMCLtMK/4P+NBb53v6EU
+KFl+T/Sbqt+V/bbu74WExeJvpoTV5u/GjOX64/g+AVWvBQhU8d3yAAAAAElFTkSuQmCC
+
+--===============1330762047661797333==--
+
+--===============1922015171052597601==--

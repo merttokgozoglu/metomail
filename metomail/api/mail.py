@@ -294,10 +294,12 @@ async def send(account_id: str, request: Request) -> dict[str, Any]:
                 )
             )
     try:
+        to, cc, bcc = (smtp.parse_recipients(payload.get(k, [])) for k in ("to", "cc", "bcc"))
         out = smtp.Outgoing(
-            to=smtp.parse_addresses(payload.get("to", [])),
-            cc=smtp.parse_addresses(payload.get("cc", [])),
-            bcc=smtp.parse_addresses(payload.get("bcc", [])),
+            to=[a for _, a in to],
+            cc=[a for _, a in cc],
+            bcc=[a for _, a in bcc],
+            names={a.lower(): n for n, a in to + cc + bcc if n},
             subject=_text(payload, "subject"),
             body=_text(payload, "body"),
             in_reply_to=_text(payload, "in_reply_to") or None,
@@ -314,7 +316,7 @@ async def send(account_id: str, request: Request) -> dict[str, Any]:
         # The message has left; filing it must not turn into an error either.
         try:
             if out.bcc:
-                msg["Bcc"] = ", ".join(out.bcc)  # kept only in your own copy
+                msg["Bcc"] = out.header(out.bcc)  # kept only in your own copy
             Actions(svc).queue_append("sent", msg.as_bytes())
         except Exception as exc:
             log.warning("Sent, but could not queue the Sent copy: %s", exc)

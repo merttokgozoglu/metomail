@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import * as api from './api'
 import type { Account, Action, AllowedImages, Message, Preferences, ServerConfig, Sidebar as SidebarData,
               SidebarLabel, SyncStatus, Thread, ThreadDetail } from './api'
@@ -11,10 +11,13 @@ import { SyncBanner } from './SyncProgress'
 import { ThreadList } from './ThreadList'
 import { ThreadView } from './ThreadView'
 import { useTheme } from './useTheme'
-import { forwardBody, forwardSubject, quoteBody, replyRecipients, replySubject, usableMessageId } from './util'
+import { forwardBody, forwardSubject, quoteBody, replyRecipients, replySubject, takesText,
+         usableMessageId } from './util'
 
 const ACCOUNT_KEY = 'metomail-account'
 const DEFAULT_QUERY = 'tag:inbox'
+/** How often a list still filling during a sync looks for new mail. */
+export const FILL_EVERY_MS = 8000
 
 interface Toast { text: string; undo?: () => Promise<unknown> }
 
@@ -68,6 +71,16 @@ export function undoFromOrigins(action: Action, folder: string | undefined, orig
   }
   return steps
 }
+/** What a browser history entry shows: a view (sidebar entry or search) of
+ *  an account, and whether the phone's drawer is open over it. Back used to
+ *  leave the app from any view, and from an open drawer. */
+export interface Place { metomail: 'view' | 'thread'; aid: string; key: string | null; q: string; drawer?: boolean }
+export function placeOf(state: unknown, aid: string): { key: string | null; q: string } {
+  const s = state as Partial<Place> | null
+  return s?.metomail && s.aid === aid && typeof s.q === 'string' ? { key: s.key ?? null, q: s.q }
+                                                                 : { key: 'inbox', q: DEFAULT_QUERY }
+}
+
 const DONE: Partial<Record<Action, string>> = {
   archive: 'Archived', trash: 'Moved to Trash', spam: 'Marked as spam', inbox: 'Moved to Inbox',
   not_spam: 'Not spam', delete_forever: 'Deleted forever', move: 'Moved',
@@ -142,10 +155,36 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
       : <span aria-hidden="true" className="material-icons-outlined spin" style={{ fontSize: 32 }}>sync</span>}</div>
   }
 
+  const signOut = async () => { await api.logout(); onSignedOut() }
+  const settings = settingsTab && (
+    <Settings
+      initialTab={settingsTab}
+      accounts={accounts}
+      config={config}
+      prefs={prefs}
+      onPrefs={setPrefs}
+      onAccountsChanged={reloadAccounts}
+      onAllowedChanged={() => api.allowedImages().then(setAllowed).catch(() => {})}
+      onAddAccount={() => { setSettingsTab(null); setAdding(true) }}
+      onSignOut={signOut}
+      onClose={() => setSettingsTab(null)}
+    />
+  )
+
   if (!current || adding) {
     return (
       <>
       {noticeBanner}
+      {!current && (
+        // Before the first account there was no way to Settings or to sign out.
+        <div className="first-run-actions">
+          <button className="btn-icon" onClick={() => setSettingsTab('general')} title="Settings"
+                  aria-label="Settings">
+            <span aria-hidden="true" className="material-icons-outlined">settings</span>
+          </button>
+          {config?.auth_enabled && <button className="btn-secondary" onClick={signOut}>Sign out</button>}
+        </div>
+      )}
       <AccountForm
         first={!current}
         onCancel={current ? () => setAdding(false) : undefined}
@@ -155,6 +194,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
           setAdding(false)
         }}
       />
+      {!current && settings}
       </>
     )
   }
@@ -177,20 +217,7 @@ export default function App({ onSignedOut }: { onSignedOut: () => void }) {
         onOpenSettings={(tab = 'general') => setSettingsTab(tab)}
         onAllowedChanged={() => api.allowedImages().then(setAllowed).catch(() => {})}
       />
-      {settingsTab && (
-        <Settings
-          initialTab={settingsTab}
-          accounts={accounts}
-          config={config}
-          prefs={prefs}
-          onPrefs={setPrefs}
-          onAccountsChanged={reloadAccounts}
-          onAllowedChanged={() => api.allowedImages().then(setAllowed).catch(() => {})}
-          onAddAccount={() => { setSettingsTab(null); setAdding(true) }}
-          onSignOut={async () => { await api.logout(); onSignedOut() }}
-          onClose={() => setSettingsTab(null)}
-        />
-      )}
+      {settings}
     </>
   )
 }
@@ -216,22 +243,29 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
   const conversation = prefs?.conversation_view ?? true
   const pageSize = prefs?.page_size ?? 50
 
-  const [query, setQuery] = useState(DEFAULT_QUERY)
+  // The view in the current history entry: a reload stays in it.
+  const [start] = useState(() => placeOf(history.state, aid))
+  const [query, setQuery] = useState(start.q)
   // The sidebar entry being viewed; tells the server which copies an action moves.
-  const [view, setView] = useState<string | null>('inbox')
-  const [search, setSearch] = useState('')
+  const [view, setView] = useState<string | null>(start.key)
+  const [search, setSearch] = useState(start.key === null ? start.q : '')
   const [page, setPage] = useState(0)
   const [list, setList] = useState<api.ThreadPage | null>(null)
   const [loading, setLoading] = useState(false)
   const [snippets, setSnippets] = useState<Record<string, string>>({})
   const [cursor, setCursor] = useState(0)
   const [checked, setChecked] = useState<Set<string>>(new Set())
-  const [open, setOpen] = useState<{ detail: ThreadDetail; index: number } | null>(null)
+  // The open conversation and its list row. Actions and j/k find the row by
+  // its id: by position, a list refreshed under it (new mail on top) made e
+  // archive the conversation above the one on screen.
+  const [open, setOpen] = useState<{ detail: ThreadDetail; row: Thread; index: number } | null>(null)
   const [sidebar, setSidebar] = useState<SidebarData | null>(null)
   const [compose, setCompose] = useState<ComposeData | null>(null)
   const [toast, setToast] = useState<Toast | null>(null)
   const [labelMenu, setLabelMenu] = useState<{ label: SidebarLabel; x: number; y: number } | null>(null)
-  const [picker, setPicker] = useState<{ x: number; y: number; ids: string[] } | null>(null)
+  // The rows labels go to. Thread ids alone failed in the message view, where
+  // a row is one message ("Invalid thread id").
+  const [picker, setPicker] = useState<{ x: number; y: number; items: Thread[] } | null>(null)
   const [help, setHelp] = useState(false)
   const [drawer, setDrawer] = useState(false)
   const searchRef = useRef<HTMLInputElement>(null)
@@ -239,6 +273,28 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
   const status = statuses[aid]
   const canSend = !!account.smtp
   const threads = useMemo(() => list?.threads ?? [], [list])
+  // Where the open conversation is in the list now (its last place if it left).
+  const openAt = useMemo(() => {
+    if (!open) return -1
+    const i = threads.findIndex(t => t.thread_id === open.row.thread_id)
+    return i >= 0 ? i : open.index
+  }, [open, threads])
+
+  // The list and an open conversation share one scrolling pane. Opening one
+  // used to throw the list's place away: back on the list, it sat wherever the
+  // cursor row happened to land. Keep the place; a new page or view starts at
+  // the top.
+  const pane = useRef<HTMLElement>(null)
+  const listTop = useRef(0)
+  const toTop = useRef(false)
+  const isOpen = open !== null
+  useLayoutEffect(() => {
+    if (!isOpen && pane.current) pane.current.scrollTop = listTop.current
+  }, [isOpen])
+  useLayoutEffect(() => {
+    if (toTop.current && pane.current) pane.current.scrollTop = 0
+    toTop.current = false
+  }, [list])
 
   const notify = useCallback((t: Toast) => {
     setToast(t)
@@ -255,10 +311,18 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
   const load = useCallback(async (q: string, p: number, keepCursor = false) => {
     setLoading(true)
     try {
-      const data = await api.listThreads(aid, q, p, pageSize, conversation)
+      let data = await api.listThreads(aid, q, p, pageSize, conversation)
+      if (!data.threads.length && p > 0) {
+        // Everything on this page went (acted on here or elsewhere): show the last page.
+        p = Math.max(0, Math.ceil(data.total / pageSize) - 1)
+        data = await api.listThreads(aid, q, p, pageSize, conversation)
+        keepCursor = false
+      }
+      if (!keepCursor) toTop.current = true
       setList(data)
       setPage(p)
       if (!keepCursor) setCursor(0)
+      else setCursor(c => Math.max(0, Math.min(c, data.threads.length - 1)))
       // A refresh of the same page (after each sync) keeps what is still
       // listed selected: on a phone a selection is built tap by tap.
       const listed = new Set(data.threads.map(t => t.thread_id))
@@ -287,43 +351,100 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
     lastState.current = status?.state
   }, [status?.state, open, refresh])
 
+  // A long first sync indexes as it goes, but the list showed nothing until
+  // it ended, under "Messages appear here as they arrive". While the first
+  // page is still filling, look again every few seconds.
+  const filling = status?.state === 'syncing' && !open && page === 0 && checked.size === 0 &&
+                  threads.length < pageSize
+  useEffect(() => {
+    if (!filling) return
+    const timer = setInterval(refresh, FILL_EVERY_MS)
+    return () => clearInterval(timer)
+  }, [filling, refresh])
+
+  // A row's conversation, or its one message in the message view.
+  const detailOf = useCallback((t: Thread) =>
+    t.message_id ? api.getMessage(aid, t.message_id) : api.getThread(aid, t.thread_id), [aid])
+
+  const openRef = useRef(open)
+  useEffect(() => { openRef.current = open }, [open])
+
   const openThread = useCallback(async (index: number, source: Thread[] = threads) => {
     const t = source[index]
     if (!t) return
     try {
-      const detail = t.message_id ? await api.getMessage(aid, t.message_id)
-                                  : await api.getThread(aid, t.thread_id)
+      const detail = await detailOf(t)
       // One history entry per visit to a conversation, so the browser's back
       // button returns to the list instead of leaving the app.
-      if (history.state?.metomail !== 'thread') history.pushState({ metomail: 'thread' }, '')
-      setOpen({ detail, index })
+      if (history.state?.metomail !== 'thread') {
+        history.pushState({ metomail: 'thread', aid, key: view, q: query } satisfies Place, '')
+      }
+      if (!openRef.current && pane.current) listTop.current = pane.current.scrollTop
+      openRef.current = { detail, row: t, index }
+      setOpen({ detail, row: t, index })
       setCursor(index)
       if (detail.tags.includes('unread')) {
         api.act(aid, 'read', selectionOf([t])).then(refreshSidebar).catch(() => {})
       }
     } catch (e) { fail(e) }
-  }, [aid, threads, fail, refreshSidebar])
+  }, [aid, view, query, threads, detailOf, fail, refreshSidebar])
 
   const closeThread = useCallback(() => {
     if (history.state?.metomail === 'thread') {
       history.back()  // the popstate handler below closes the conversation
       return
     }
+    openRef.current = null
     setOpen(null)
     load(query, page, true)
   }, [load, query, page])
 
+  // Show a view without touching history.
+  const show = useCallback((key: string | null, q: string) => {
+    setSearch(key === null ? q : '')
+    openRef.current = null
+    setOpen(null)
+    setView(key)
+    // The view already showing: setQuery would change nothing, so reload it
+    // from the first page (what clicking it again means).
+    if (q === query) { load(q, 0); refreshSidebar() }
+    else setQuery(q)
+  }, [query, load, refreshSidebar])
+
+  // A view chosen in the drawer that is already showing: shown once Back has
+  // taken the drawer's history entry away.
+  const showAfterPop = useRef<{ key: string | null; q: string } | null>(null)
+
   useEffect(() => {
-    const onPop = () => {
+    const onPop = (e: PopStateEvent) => {
+      const state = e.state as Partial<Place> | null
+      const after = showAfterPop.current
+      showAfterPop.current = null
+      if (after) { setDrawer(false); show(after.key, after.q); return }
+      // Back with the drawer open closes the drawer, and only that.
+      if (drawer && !state?.drawer) { setDrawer(false); return }
+      setDrawer(Boolean(state?.drawer))
+      const to = placeOf(state, aid)
+      if (to.q !== query || to.key !== view) { show(to.key, to.q); return }
+      openRef.current = null
       setOpen(null)
       load(query, page, true)
     }
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
-  }, [load, query, page])
+  }, [aid, drawer, view, query, page, load, show])
+
+  const openDrawer = () => {
+    history.pushState({ ...(history.state ?? {}), drawer: true }, '')
+    setDrawer(true)
+  }
+  const closeDrawer = () => {
+    if (history.state?.drawer) history.back()  // the popstate handler closes it
+    else setDrawer(false)
+  }
 
   const targets = useCallback((): Thread[] => {
-    if (open) return [threads[open.index] ?? { thread_id: open.detail.thread_id } as Thread]
+    if (open) return [threads.find(t => t.thread_id === open.row.thread_id) ?? open.row]
     if (checked.size) return threads.filter(t => checked.has(t.thread_id))
     return threads[cursor] ? [threads[cursor]] : []
   }, [open, threads, checked, cursor])
@@ -346,21 +467,26 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
     }
     const leaves = ['archive', 'trash', 'spam', 'inbox', 'not_spam', 'delete_forever', 'move']
                      .includes(action)
+    const gone = new Set(items.map(t => t.thread_id))
+    const remaining = threads.filter(t => !gone.has(t.thread_id))
     if (leaves && open) {
       // Gmail behaviour: after acting on an open conversation, show the next one.
-      const remaining = threads.filter(t => !items.includes(t))
       setList(l => l ? { ...l, threads: remaining, total: Math.max(0, l.total - items.length) } : l)
-      if (remaining[open.index]) openThread(open.index, remaining)
-      else setOpen(null)
+      if (remaining[openAt]) openThread(openAt, remaining)
+      else { openRef.current = null; setOpen(null) }
     } else if (leaves) {
-      setList(l => l ? { ...l, threads: l.threads.filter(t => !items.includes(t)),
+      setList(l => l ? { ...l, threads: l.threads.filter(t => !gone.has(t.thread_id)),
                          total: Math.max(0, l.total - items.length) } : l)
       setChecked(new Set())
-    } else {
-      load(query, page, true)
-      if (open) api.getThread(aid, open.detail.thread_id).then(d => setOpen(o => o && { ...o, detail: d }))
+    } else if (open) {
+      const row = open.row
+      detailOf(row).then(d => setOpen(o => o && o.row.thread_id === row.thread_id ? { ...o, detail: d } : o))
         .catch(() => {})
     }
+    // Refill the page from the server. Only taking the rows out left the page
+    // short, and the next page then started past the conversations that had
+    // moved up into this one: they were never shown.
+    load(query, page, true)
     refreshSidebar()
     const steps = account.topology === 'folders' && outcome.origins?.length
       ? undoFromOrigins(action, folder, outcome.origins) : null
@@ -376,8 +502,8 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
       notify({ text: `${DONE[action]}: ${outcome.messages} message${outcome.messages === 1 ? '' : 's'}`,
                undo: undoAct ? async () => { await undoAct(); refresh() } : undefined })
     }
-  }, [aid, account, view, targets, open, threads, openThread, load, query, page, refreshSidebar, notify,
-      fail, refresh])
+  }, [aid, account, view, targets, open, openAt, threads, openThread, detailOf, load, query, page,
+      refreshSidebar, notify, fail, refresh])
 
   const toggleStar = (items: Thread[] = targets()) => {
     const starred = items.every(t => t.tags.includes('flagged'))
@@ -450,7 +576,7 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
 
   const navigate = useCallback(async (delta: number) => {
     if (!open) return
-    const next = open.index + delta
+    const next = openAt + delta
     if (next >= 0 && next < threads.length) return openThread(next)
     const total = list?.total ?? 0
     const p = page + (delta > 0 ? 1 : -1)
@@ -459,32 +585,33 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
     setList(data)
     setPage(p)
     openThread(delta > 0 ? 0 : data.threads.length - 1, data.threads)
-  }, [open, threads, openThread, list, page, pageSize, aid, query, conversation])
+  }, [open, openAt, threads, openThread, list, page, pageSize, aid, query, conversation])
 
+  // A view the user picked: one history entry each, so Back returns to the
+  // view before. Picked in the drawer, it takes the drawer's entry.
   const goTo = (key: string | null, q: string) => {
-    setSearch('')
-    setOpen(null)
-    setView(key)
-    // The view already showing: setQuery would change nothing, so reload it
-    // from the first page (what clicking it again means).
-    if (q === query) { load(q, 0); refreshSidebar() }
-    else setQuery(q)
+    const same = key === view && q === query
+    const place: Place = { metomail: 'view', aid, key, q }
+    if (history.state?.drawer) {
+      if (same) { showAfterPop.current = { key, q }; history.back(); return }
+      history.replaceState(place, '')
+      setDrawer(false)
+    } else if (!same) {
+      history.pushState(place, '')
+    }
+    show(key, q)
   }
 
   const submitSearch = (e: FormEvent) => {
     e.preventDefault()
-    if (search.trim()) {
-      setOpen(null)
-      setView(null)
-      setQuery(search.trim())
-    }
+    if (search.trim()) goTo(null, search.trim())
   }
 
   // Keyboard shortcuts, Gmail style.
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement
-      if (['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) || el.isContentEditable) return
+      if (takesText(el)) return
       if (compose || picker || labelMenu || e.ctrlKey || e.metaKey || e.altKey) return
       const k = e.key
       const handled = () => e.preventDefault()
@@ -495,9 +622,9 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
       }
       // Another dialog (Settings) is open over the mailbox: its keys are its own.
       if (document.querySelector('[role="dialog"]')) return
-      // Enter and Space on a focused button or link belong to that control.
+      // Enter and Space on a focused button, link or checkbox belong to that control.
       if ((k === 'Enter' || k === ' ') &&
-          el.closest('button, a, summary, [role="button"], [role="tab"], [role="link"]')) return
+          el.closest('button, a, summary, input, [role="button"], [role="tab"], [role="link"]')) return
       if (k === '?') { handled(); setHelp(true); return }
       if (k === '/') { handled(); searchRef.current?.focus(); return }
       if (k === 'c' && canSend) { handled(); openCompose({ mode: 'compose' }); return }
@@ -510,8 +637,7 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
       if (k === 'l') {
         handled()
         const items = targets()
-        if (items.length) setPicker({ x: window.innerWidth / 2 - 140, y: 120,
-                                       ids: items.map(t => t.thread_id) })
+        if (items.length) setPicker({ x: window.innerWidth / 2 - 140, y: 120, items })
         return
       }
       if (open) {
@@ -556,7 +682,7 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
   return (
     <div className="app">
       <header className="header">
-        <button className="btn-icon menu-btn" onClick={() => setDrawer(d => !d)}
+        <button className="btn-icon menu-btn" onClick={drawer ? closeDrawer : openDrawer}
                 aria-label="Mailboxes" aria-expanded={drawer}>
           <span aria-hidden="true" className="material-icons-outlined">menu</span>
         </button>
@@ -596,26 +722,26 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
                   onFix={() => onOpenSettings('accounts')} />
 
       <div className={`main ${drawer ? 'drawer-open' : ''}`}>
-        {drawer && <div className="drawer-backdrop" onClick={() => setDrawer(false)} />}
+        {drawer && <div className="drawer-backdrop" onClick={closeDrawer} />}
         <Sidebar
           accounts={accounts} current={account} statuses={statuses} data={sidebar}
           activeQuery={query} canCompose={canSend}
-          onCompose={() => { setDrawer(false); openCompose({ mode: 'compose' }) }}
-          onSetUpSending={() => { setDrawer(false); onOpenSettings('accounts') }}
+          onCompose={() => { closeDrawer(); openCompose({ mode: 'compose' }) }}
+          onSetUpSending={() => { closeDrawer(); onOpenSettings('accounts') }}
           onSwitchAccount={onSwitchAccount} onAddAccount={onAddAccount}
-          onOpen={(key, q) => { setDrawer(false); goTo(key, q) }}
+          onOpen={goTo}
           onLabelMenu={(label, x, y) => setLabelMenu({ label, x, y })}
         />
 
-        <main className="thread-list-container">
+        <main className="thread-list-container" ref={pane}>
           {open ? (
             <ThreadView
-              key={open.detail.thread_id}
+              key={open.row.thread_id}
               account={account}
               thread={open.detail}
               allowed={allowed}
               translation={config?.translation.enabled ? prefs : null}
-              position={page * pageSize + open.index + 1}
+              position={page * pageSize + openAt + 1}
               total={total}
               onBack={closeThread}
               onPrev={() => navigate(-1)}
@@ -623,7 +749,7 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
               onAction={a => perform(a)}
               canMoveToInbox={view !== 'sent' && view !== 'drafts'}
               onStar={() => toggleStar()}
-              onLabels={(x, y) => setPicker({ x, y, ids: [open.detail.thread_id] })}
+              onLabels={(x, y) => setPicker({ x, y, items: targets() })}
               onMove={folderNames.length ? f => perform('move', targets(), f) : undefined}
               folders={folderNames}
               onReply={canSend ? m => reply(m, false) : undefined}
@@ -670,7 +796,7 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
                       <ToolButton icon="drafts" title="Mark as read" onClick={() => perform('read')} />
                       <ToolButton icon="mark_email_unread" title="Mark as unread" onClick={() => perform('unread')} />
                       <ToolButton icon="label" title="Labels (l)"
-                                  onClick={e => setPicker({ x: e.clientX, y: e.clientY + 12, ids: [...checked] })} />
+                                  onClick={e => setPicker({ x: e.clientX, y: e.clientY + 12, items: targets() })} />
                       <span className="selection-count">{checked.size} selected</span>
                     </>
                   )}
@@ -738,14 +864,13 @@ function Mailbox({ account, accounts, statuses, config, prefs, allowed, theme, o
         <LabelPicker
           x={picker.x} y={picker.y} labels={labelNames}
           localOnly={account.topology !== 'allmail' || !account.gmail_labels}
-          applied={new Set(threads.filter(t => picker.ids.includes(t.thread_id))
-                                  .flatMap(t => t.tags))}
+          applied={new Set(picker.items.flatMap(t => t.tags))}
           onApply={async (add, remove) => {
             setPicker(null)
             try {
-              await api.applyLabels(aid, { thread_ids: picker.ids }, add, remove)
+              await api.applyLabels(aid, selectionOf(picker.items), add, remove)
               refresh()
-              if (open) api.getThread(aid, open.detail.thread_id).then(d => setOpen(o => o && { ...o, detail: d }))
+              if (open) detailOf(open.row).then(d => setOpen(o => o && { ...o, detail: d })).catch(() => {})
             } catch (e) { fail(e) }
           }}
           onClose={() => setPicker(null)}

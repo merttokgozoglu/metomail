@@ -231,6 +231,11 @@ export class ApiError extends Error {
 }
 
 const TIMEOUT = 60_000
+// Sending: giving up never stops the server, which may deliver the message
+// after the page said it failed (and Send again delivers it twice). The
+// server allows an SMTP server 10 minutes to take a message, and the upload
+// of 25 MB in attachments its own time.
+const SEND_TIMEOUT = 30 * 60_000
 let csrfToken: string | null = null
 let onUnauthorized: (() => void) | null = null
 
@@ -242,9 +247,9 @@ export function setUnauthorizedHandler(handler: () => void) {
   onUnauthorized = handler
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, timeout = TIMEOUT): Promise<T> {
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), TIMEOUT)
+  const timer = setTimeout(() => controller.abort(), timeout)
   const headers: Record<string, string> = {}
   let payload: BodyInit | undefined
   if (body instanceof FormData) {
@@ -484,7 +489,7 @@ export function send(account: string, data: Outgoing, files: File[]): Promise<Se
   const form = new FormData()
   form.append('data', JSON.stringify(data))
   for (const f of files) form.append('attachments', f)
-  return post(`${acct(account)}/send`, form)
+  return request<SendResult>('POST', `${acct(account)}/send`, form, SEND_TIMEOUT)
 }
 
 export const translate = (body: { html?: string; text?: string; target: string }) =>

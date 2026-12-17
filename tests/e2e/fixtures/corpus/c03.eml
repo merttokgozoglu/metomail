@@ -1,0 +1,40 @@
+From: Bloom Studio <studio@bloom.example>
+To: E2E Corpus <e-corpus@metomail.test>
+Subject: [c03] Spring launch (min-height:100% and a 100vh hero)
+Date: Mon, 14 Dec 2026 20:00:00 +0000
+Message-ID: <c03@e2e.metomail.test>
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+ boundary="===============0320198545895280176=="
+
+--===============0320198545895280176==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+(HTML message c03)
+
+--===============0320198545895280176==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<html><head>
+<style>
+  html { height: 100%; }
+  body { min-height: 100%; margin: 0; font-family: Georgia, serif; }
+  .hero { min-height: 100vh; background: linear-gradient(#ffe0b2, #ffcc80); d=
+isplay: flex; align-items: center; justify-content: center; }
+</style></head>
+<body>
+  <div class=3D"hero"><h1 style=3D"font-size:40px;margin:0">Spring is here</h=
+1></div>
+  <div style=3D"padding:24px"><p>Lorem ipsum dolor sit amet, consectetur adip=
+iscing elit. Integer posuere erat a ante venenatis dapibus posuere velit aliq=
+uet. Cras mattis consectetur purus sit amet fermentum.</p><p>Lorem ipsum dolo=
+r sit amet, consectetur adipiscing elit. Integer posuere erat a ante venenati=
+s dapibus posuere velit aliquet. Cras mattis consectetur purus sit amet ferme=
+ntum.</p><p id=3D"e2e-end" style=3D"margin:16px 0 0">End of message c03.</p><=
+/div>
+</body></html>
+
+--===============0320198545895280176==--

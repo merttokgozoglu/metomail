@@ -1,0 +1,36 @@
+From: Streamly <hello@streamly.example>
+To: E2E Corpus <e-corpus@metomail.test>
+Subject: [c21] New episodes this week (dark-mode CSS that only recolours text)
+Date: Mon, 14 Dec 2026 01:00:00 +0000
+Message-ID: <c21@e2e.metomail.test>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="c21-boundary"
+
+--c21-boundary
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+New episodes this week.
+
+--c21-boundary
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+<html><head>
+<style>
+  /* Common in the wild: a dark-mode rule for the text only, counting on the
+     mail client to paint a dark background. No color-scheme declaration. */
+  .copy { color: #202124; }
+  @media (prefers-color-scheme: dark) {
+    .copy { color: #f1f3f4 !important; }
+  }
+</style></head>
+<body>
+<div class="copy" style="font-family:Arial,sans-serif;font-size:15px">
+  <h2 class="copy">New this week</h2>
+  <p class="copy">Season 3 of The Long Night starts on Friday. Two new documentaries arrive on Sunday.</p>
+  <p class="copy" id="e2e-end">End of message c21.</p>
+</div>
+</body></html>
+
+--c21-boundary--

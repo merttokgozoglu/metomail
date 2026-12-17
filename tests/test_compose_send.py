@@ -14,6 +14,8 @@ import json
 import resource
 import shutil
 import smtplib
+import socketserver
+import threading
 import time
 from email import message_from_bytes, policy
 from email.message import EmailMessage
@@ -41,10 +43,10 @@ class FakeSMTP:
     def login(self, *a):
         pass
 
-    def send_message(self, msg, from_addr, to_addrs):
-        # What the real smtplib puts on the wire: a flattened snapshot, taken now
-        # (the endpoint adds Bcc to the same object afterwards, for the Sent copy).
-        wire = message_from_bytes(msg.as_bytes(), policy=policy.default)
+    def sendmail(self, from_addr, to_addrs, msg):
+        # The bytes that go on the wire (the endpoint adds Bcc to the message
+        # object afterwards, for the Sent copy).
+        wire = message_from_bytes(msg, policy=policy.default)
         FakeSMTP.delivered.append((wire, list(to_addrs)))
         return dict(FakeSMTP.refused)  # smtplib returns the recipients it refused
 
@@ -626,3 +628,168 @@ def test_a_message_id_sending_refuses_gives_no_references(own: str) -> None:
 def test_deeply_nested_json_is_a_400(api: TestClient) -> None:
     r = api.post("/api/accounts/ada/send", data={"data": "[" * 100_000 + "]" * 100_000})
     assert r.status_code == 400, r.status_code
+
+
+# --- 6. on the wire, against a real SMTP conversation (browser round, December 2026) ----------
+
+
+class _SMTPHandler(socketserver.StreamRequestHandler):
+    def reply(self, line: str) -> None:
+        self.wfile.write(line.encode() + b"\r\n")
+
+    def handle(self) -> None:
+        srv: LocalSMTP = self.server  # type: ignore[assignment]
+        self.reply("220 local ESMTP")
+        while line := self.rfile.readline():
+            verb = line[:4].upper()
+            if verb in (b"EHLO", b"HELO"):
+                self.reply("250-local\r\n250-SIZE 52428800\r\n250 AUTH PLAIN LOGIN")
+            elif verb == b"AUTH":
+                self.reply("235 ok")
+            elif verb == b"DATA":
+                self.reply("354 go ahead")
+                data = b""
+                while (chunk := self.rfile.readline()) not in (b".\r\n", b""):
+                    data += chunk[1:] if chunk.startswith(b"..") else chunk
+                srv.received.append(data)
+                time.sleep(srv.answer_after)
+                if srv.hang_up:
+                    return
+                self.reply(srv.answer)
+            elif verb == b"QUIT":
+                time.sleep(srv.quit_after)
+                self.reply("221 bye")
+                return
+            else:
+                self.reply("250 ok")
+
+
+class LocalSMTP(socketserver.ThreadingTCPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self) -> None:
+        super().__init__(("127.0.0.1", 0), _SMTPHandler)
+        self.received: list[bytes] = []
+        self.answer = "250 queued"
+        self.answer_after = self.quit_after = 0.0
+        self.hang_up = False
+
+
+@pytest.fixture
+def local_smtp():
+    server = LocalSMTP()
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield server
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _send_to(server: LocalSMTP, out: smtp.Outgoing):
+    class Accts:
+        def credential(self, account, kind):
+            return "pw"
+
+    account = Account(
+        **{**ADA.__dict__, "smtp": Server("127.0.0.1", server.server_address[1], "none", "ada")}
+    )
+    return smtp.send(account, Accts(), out)  # type: ignore[arg-type]
+
+
+def test_a_body_line_starting_with_from_reaches_recipients_unchanged(local_smtp) -> None:
+    # smtplib's send_message flattens with mbox quoting: ">From Monday on".
+    _send_to(local_smtp, smtp.Outgoing(to=["b@x.org"], body="Hi,\nFrom Monday on: 10:00.\n"))
+    [data] = local_smtp.received
+    body = message_from_bytes(data, policy=policy.default).get_content()
+    assert "\nFrom Monday on: 10:00." in body, body
+
+
+def test_a_slow_answer_to_the_message_is_waited_for(
+    local_smtp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The server scans the message before it answers; giving up first reported
+    # a delivered message as failed, and the retry delivered it twice.
+    monkeypatch.setattr("metomail.imap.TIMEOUT", 0.3)
+    local_smtp.answer_after = 1.0
+    _msg, refused = _send_to(local_smtp, smtp.Outgoing(to=["b@x.org"], body="scan me"))
+    assert len(local_smtp.received) == 1 and refused == []
+
+
+def test_the_usual_timeout_is_back_for_quit(local_smtp, monkeypatch: pytest.MonkeyPatch) -> None:
+    session = smtp.session
+    monkeypatch.setattr(smtp, "session", lambda s, p: session(s, p, timeout=0.5))
+    local_smtp.quit_after = 30
+    started = time.monotonic()
+    _send_to(local_smtp, smtp.Outgoing(to=["b@x.org"], body="hi"))
+    assert time.monotonic() - started < 5
+
+
+def test_a_refusal_reads_as_the_servers_answer(local_smtp) -> None:
+    local_smtp.answer = "451 4.3.0 Temporary failure, try again"
+    with pytest.raises(smtp.SendError) as err:
+        _send_to(local_smtp, smtp.Outgoing(to=["b@x.org"], body="hi"))
+    assert str(err.value) == "127.0.0.1 refused the message: 451 4.3.0 Temporary failure, try again"
+
+
+def test_a_connection_lost_after_the_message_may_have_delivered_it(local_smtp) -> None:
+    local_smtp.hang_up = True
+    with pytest.raises(smtp.SendError) as err:
+        _send_to(local_smtp, smtp.Outgoing(to=["b@x.org"], body="hi"))
+    assert err.value.kind == "uncertain" and "may have been sent" in str(err.value)
+    assert "Bad file descriptor" not in str(err.value)
+
+
+def test_display_names_reach_the_headers(api: TestClient) -> None:
+    # Every name was dropped: "Doe, John" went out as john@acme.example.
+    r = post(
+        api,
+        {
+            "to": [
+                '"Doe, John" <john@acme.example>',
+                "Zoë Ünal <zoe@acme.example>",
+                "support@acme.example via Helpdesk <help@acme.example>",
+                "plain@x.org",
+                "same@x.org <same@x.org>",
+            ],
+            "cc": ['"O\'Brien, Pat \\"PJ\\" (Legal)" <pat@acme.example>', "Persian‌Name <p@x.org>"],
+            "bcc": ["Secret Person <secret@x.org>"],
+            "subject": "s",
+            "body": "b",
+        },
+    )
+    assert r.status_code == 200, r.text
+    wire, rcpts = FakeSMTP.delivered[0]
+    assert rcpts == [
+        "john@acme.example",
+        "zoe@acme.example",
+        "help@acme.example",
+        "plain@x.org",
+        "same@x.org",
+        "pat@acme.example",
+        "p@x.org",
+        "secret@x.org",
+    ]
+    names = [(a.display_name, a.addr_spec) for a in wire["To"].addresses]
+    assert names == [
+        ("Doe, John", "john@acme.example"),
+        ("Zoë Ünal", "zoe@acme.example"),
+        ("support@acme.example via Helpdesk", "help@acme.example"),
+        ("", "plain@x.org"),
+        ("", "same@x.org"),
+    ]
+    cc = [(a.display_name, a.addr_spec) for a in wire["Cc"].addresses]
+    assert cc == [('O\'Brien, Pat "PJ" (Legal)', "pat@acme.example"), ("Persian‌Name", "p@x.org")]
+    assert wire["Bcc"] is None
+
+
+def test_a_line_break_in_a_display_name_cannot_add_a_header(api: TestClient) -> None:
+    r = post(
+        api,
+        {"to": ["Evil\r\nBcc: spy@x.org <a@b.org>"], "subject": "s", "body": "b"},
+    )
+    assert r.status_code == 200, r.text
+    wire, rcpts = FakeSMTP.delivered[0]
+    assert rcpts == ["a@b.org"] and wire["Bcc"] is None
+    assert [a.addr_spec for a in wire["To"].addresses] == ["a@b.org"]

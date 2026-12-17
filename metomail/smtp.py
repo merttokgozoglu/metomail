@@ -13,15 +13,16 @@ import os
 import re
 import smtplib
 import ssl
+import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from email import message_from_bytes, policy
 from email.message import EmailMessage
-from email.utils import formatdate, getaddresses, make_msgid
+from email.utils import formataddr, formatdate, getaddresses, make_msgid
 
 from metomail.accounts import Account, Accounts, Server
 from metomail.credentials import Bearer, Credential, as_credential, xoauth2
-from metomail.imap import socket_timeout, upload_timeout
+from metomail.imap import upload_timeout
 from metomail.oauth import OAuthError
 
 log = logging.getLogger("metomail.smtp")
@@ -34,6 +35,11 @@ _ADDR_RE = re.compile(r"^[^@\s<>\"(),;:]+@[^@\s<>\"(),;:]+\.[^@\s<>\"(),;:]+$")
 # name holds ("bob@x.com", "x@acme via Helpdesk", "Bob [Sales]").
 _ANGLE_RE = re.compile(r"^[^<>]*<([^<>]*)>\s*$")
 _IDNA_DEVIATIONS = frozenset("\u00df\u1e9e\u03c2\u200c\u200d")  # ß ẞ ς ZWNJ ZWJ
+# RFC 5321 4.5.3.2: a client waits up to 5 minutes for MAIL and RCPT and 10
+# for the reply to the end of the message, while the server scans it. Giving
+# up after 20 seconds reported a failure for a message the server then
+# delivered, and the retry delivered it twice.
+TRANSACTION_TIMEOUT = 600.0
 
 
 class SendError(Exception):
@@ -52,6 +58,15 @@ class Outgoing:
     in_reply_to: str | None = None
     references: str | None = None
     attachments: list[tuple[str, bytes, str]] = field(default_factory=list)
+    # Display names for the headers, by lower-case address ("Doe, John").
+    names: dict[str, str] = field(default_factory=dict)
+
+    def header(self, addresses: list[str]) -> str:
+        """A To, Cc or Bcc header: each address with its name, if it has one."""
+        return ", ".join(
+            formataddr((name, a), charset="utf-8") if (name := self.names.get(a.lower())) else a
+            for a in addresses
+        )
 
     def validate(self) -> None:
         if not self.to:
@@ -77,8 +92,9 @@ class Outgoing:
             raise SendError("Attachments are larger than 25 MB in total", "input")
 
 
-def parse_addresses(value: object) -> list[str]:
-    """The addresses in a recipient field: a list of entries, one per person.
+def parse_recipients(value: object) -> list[tuple[str, str]]:
+    """The (display name, address) pairs in a recipient field: a list of
+    entries, one per person.
 
     An entry that cannot be read is an error, never skipped: a strict parser
     used to return nothing for a whole Cc or Bcc list when one display name
@@ -87,16 +103,40 @@ def parse_addresses(value: object) -> list[str]:
         value = [value]
     if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
         raise SendError("Recipients must be a list of addresses", "input")
-    out: list[str] = []
+    out: list[tuple[str, str]] = []
     for entry in (v.strip() for v in value):
         if not entry:
             continue
         angle = _ANGLE_RE.match(entry)
-        found = [angle.group(1).strip()] if angle else [a for _, a in getaddresses([entry])]
-        if not found or not all(found):
+        found = (
+            [(_unquote(entry[: entry.index("<")]), angle.group(1).strip())]
+            if angle
+            else getaddresses([entry])
+        )
+        if not found or not all(a for _, a in found):
             raise SendError(f"Not a valid email address: {entry[:120]}", "input")
-        out.extend(_ascii_domain(a) for a in found)
+        out.extend((_display_name(n, a), _ascii_domain(a)) for n, a in found)
     return out
+
+
+def parse_addresses(value: object) -> list[str]:
+    """The addresses in a recipient field (see parse_recipients)."""
+    return [a for _, a in parse_recipients(value)]
+
+
+def _unquote(name: str) -> str:
+    name = name.strip()
+    if len(name) > 1 and name[0] == name[-1] == '"':
+        name = re.sub(r"\\(.)", r"\1", name[1:-1])
+    return name
+
+
+def _display_name(name: str, addr: str) -> str:
+    """A name fit for a header: one line, no control characters, not the
+    address again."""
+    name = "".join(" " if unicodedata.category(c) in ("Cc", "Zl", "Zp") else c for c in name)
+    name = " ".join(name.split())[:200]
+    return "" if name.strip('"').lower() == addr.lower() else name
 
 
 def _ascii_domain(addr: str) -> str:
@@ -121,9 +161,10 @@ def _ascii_domain(addr: str) -> str:
 def build(account: Account, out: Outgoing) -> EmailMessage:
     msg = EmailMessage()
     msg["From"] = account.from_header
-    msg["To"] = ", ".join(out.to)
+    # Names went missing here: "Doe, John" was sent as john@acme.example.
+    msg["To"] = out.header(out.to)
     if out.cc:
-        msg["Cc"] = ", ".join(out.cc)
+        msg["Cc"] = out.header(out.cc)
     msg["Subject"] = out.subject
     msg["Date"] = formatdate(localtime=True)
     msg["Message-ID"] = make_msgid(domain=account.email.rpartition("@")[2] or "metomail")
@@ -221,6 +262,29 @@ def check(server: Server, password: str | Credential) -> None:
         raise SendError(f"Cannot reach the SMTP server: {exc}", "network") from exc
 
 
+def _reply(exc: smtplib.SMTPResponseException) -> str:
+    """The server's answer as text: ``451 4.3.0 Try again later``."""
+    text = exc.smtp_error
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    return f"{exc.smtp_code} {' '.join(str(text).split())}".strip()
+
+
+def _transmit(conn: smtplib.SMTP, sender: str, recipients: list[str], data: bytes) -> dict:
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        sock.settimeout(max(TRANSACTION_TIMEOUT, upload_timeout(len(data))))
+    try:
+        return conn.sendmail(sender, recipients, data)
+    finally:
+        # Back to the usual timeout for QUIT, so a server that sits on it does
+        # not hold up the answer. smtplib drops the socket when it closes it.
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.settimeout(getattr(conn, "timeout", 30))
+
+
 def send(account: Account, accounts: Accounts, out: Outgoing) -> tuple[EmailMessage, list[str]]:
     """Send ``out``; returns the message and the recipients the server
     refused while taking the rest (the message went to everyone else)."""
@@ -229,10 +293,13 @@ def send(account: Account, accounts: Accounts, out: Outgoing) -> tuple[EmailMess
         raise SendError("This account has no SMTP server configured", "config")
     try:
         msg = build(account, out)
-        # Serialised once before connecting: an attached email whose headers
-        # the generator cannot write (hundreds of nested comments) is an input
-        # error, not a 500 halfway through the SMTP session.
-        size = len(msg.as_bytes())
+        # Flattened here, once: an attached email whose headers the generator
+        # cannot write (hundreds of nested comments) is an input error, not a
+        # 500 halfway through the SMTP session. And not by smtplib's
+        # send_message, whose generator escapes every body line that starts
+        # with "From " as ">From " (mbox quoting): recipients read
+        # ">From Monday on", the Sent copy did not.
+        data = msg.as_bytes(policy=msg.policy.clone(linesep="\r\n"))
     except (ValueError, RecursionError) as exc:
         raise SendError(
             "The message could not be put together; an attachment may be malformed", "input"
@@ -243,12 +310,11 @@ def send(account: Account, accounts: Accounts, out: Outgoing) -> tuple[EmailMess
         credential = accounts.credential(account, "smtp")
     except OAuthError as exc:
         raise SendError(str(exc), "auth" if exc.kind == "auth" else "network") from exc
+    connected = False
     try:
-        with (
-            session(server, credential) as conn,
-            socket_timeout(getattr(conn, "sock", None), upload_timeout(size)),
-        ):
-            refused = conn.send_message(msg, from_addr=account.email, to_addrs=recipients)
+        with session(server, credential) as conn:
+            connected = True
+            refused = _transmit(conn, account.email, recipients, data)
     except smtplib.SMTPAuthenticationError as exc:
         raise SendError(_auth_message(credential), "auth") from exc
     except smtplib.SMTPNotSupportedError as exc:
@@ -257,9 +323,26 @@ def send(account: Account, accounts: Accounts, out: Outgoing) -> tuple[EmailMess
         raise SendError(
             "The server refused the recipients: " + ", ".join(exc.recipients), "input"
         ) from exc
+    except smtplib.SMTPSenderRefused as exc:
+        raise SendError(
+            f"{server.host} refused to send as {account.email}: {_reply(exc)}", "refused"
+        ) from exc
+    except smtplib.SMTPResponseException as exc:
+        if not connected:  # a greeting or STARTTLS refused
+            failed = f"Could not send through {server.host}: {_reply(exc)}"
+            raise SendError(failed, "network") from exc
+        raise SendError(f"{server.host} refused the message: {_reply(exc)}", "refused") from exc
     except ssl.SSLError as exc:
         raise SendError(f"TLS error talking to {server.host}: {exc.reason or exc}", "tls") from exc
     except (TimeoutError, smtplib.SMTPException, OSError) as exc:
+        if connected:
+            # The connection broke during the transaction, perhaps after the
+            # server had taken the message: sending again could deliver it twice.
+            raise SendError(
+                f"The connection to {server.host} broke while sending, so the message may"
+                " have been sent. Check with a recipient before sending it again.",
+                "uncertain",
+            ) from exc
         raise SendError(f"Could not send through {server.host}: {exc}", "network") from exc
     if refused:
         log.warning(

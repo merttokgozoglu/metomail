@@ -1,0 +1,15 @@
+From: Tanaka Hiroshi <tanaka@example.jp>
+To: E2E Corpus <e-corpus@metomail.test>
+Subject: [c16] ISO-2022-JP plain text
+Date: Mon, 14 Dec 2026 03:00:00 +0000
+Message-ID: <c16@e2e.metomail.test>
+MIME-Version: 1.0
+Content-Type: text/plain; charset="ISO-2022-JP"
+Content-Transfer-Encoding: 7bit
+
+田中です。
+
+来週の会議の資料を送ります。よろしくお願いします。
+こんにちは、世界。
+
+E2E-END c16

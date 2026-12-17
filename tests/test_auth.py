@@ -209,3 +209,49 @@ def test_setup_code_command(
     Auth(Store(data / "metomail.db")).set_password("long enough password")
     assert main(["setup-code"]) == 3
     assert capsys.readouterr().out == ""
+
+
+def test_new_addresses_do_not_buy_new_guesses(tmp_path: Path) -> None:
+    auth = Auth(Store(tmp_path / "db.sqlite"))
+    allowed = sum(auth.begin_attempt(f"10.0.{i // 250}.{i % 250}") for i in range(200))
+    assert allowed == auth.MAX_FAILURES_ALL
+    assert not auth.begin_attempt("192.0.2.1")
+    assert auth.retry_after("192.0.2.1") > 0
+    # Refused guesses leave nothing behind per invented address.
+    assert len(auth._attempts) == auth.MAX_FAILURES_ALL
+
+
+def test_forwarded_addresses_cannot_bypass_the_lockout(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In the container every direct client arrives from the Docker gateway,
+    which is a trusted proxy, so X-Forwarded-For named the client: a new
+    address per guess was never locked out (measured on a container: locked
+    out after 10 guesses, then 5 of 5 checked again with new addresses)."""
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    monkeypatch.setattr(Auth, "check_password", lambda self, password: False)
+    app = create_app(settings, start_sync=False)
+    with TestClient(
+        ProxyHeadersMiddleware(app, trusted_hosts="*"), base_url="http://localhost"
+    ) as c:
+        app.state.ctx.auth.set_password(TEST_PASSWORD)
+        codes = [
+            c.post(
+                "/api/auth/login",
+                json={"password": f"guess {i}"},
+                headers={**ORIGIN, "X-Forwarded-For": f"10.9.{i // 250}.{i % 250}"},
+            ).status_code
+            for i in range(60)
+        ]
+    assert codes.count(401) == Auth.MAX_FAILURES_ALL
+    assert set(codes[Auth.MAX_FAILURES_ALL :]) == {429}
+
+
+def test_a_lockout_says_how_long_it_lasts(app_client: TestClient) -> None:
+    for _ in range(Auth.MAX_FAILURES):
+        app_client.post("/api/auth/login", json={"password": "wrong"})
+    r = app_client.post("/api/auth/login", json={"password": TEST_PASSWORD})
+    assert r.status_code == 429
+    assert r.json()["detail"] == "Too many attempts. Try again in 5 minutes."
+    assert 1 <= int(r.headers["retry-after"]) <= Auth.WINDOW

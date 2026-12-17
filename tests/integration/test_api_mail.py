@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from email import message_from_bytes, policy
 
 import pytest
 from fastapi.testclient import TestClient
@@ -168,8 +169,8 @@ def test_send_through_smtp(
         def login(self, *a):
             pass
 
-        def send_message(self, msg, from_addr, to_addrs):
-            delivered.append((msg, to_addrs))
+        def sendmail(self, from_addr, to_addrs, msg):
+            delivered.append((message_from_bytes(msg, policy=policy.default), to_addrs))
 
         def quit(self):
             pass

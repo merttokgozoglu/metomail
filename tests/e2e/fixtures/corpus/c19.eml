@@ -1,0 +1,59 @@
+From: Accounting <accounting@supplier.example>
+To: E2E Corpus <e-corpus@metomail.test>
+Subject: [c19] Invoice 2026-118 (Outlook Word HTML)
+Date: Mon, 14 Dec 2026 00:00:00 +0000
+Message-ID: <c19@e2e.metomail.test>
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+ boundary="===============4290961320978501632=="
+
+--===============4290961320978501632==
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+
+(HTML message c19)
+
+--===============4290961320978501632==
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+<html xmlns:v=3D"urn:schemas-microsoft-com:vml" xmlns:o=3D"urn:schemas-micros=
+oft-com:office:office" xmlns:w=3D"urn:schemas-microsoft-com:office:word" xmln=
+s:m=3D"http://schemas.microsoft.com/office/2004/12/omml" xmlns=3D"http://www.=
+w3.org/TR/REC-html40">
+<head><meta http-equiv=3DContent-Type content=3D"text/html; charset=3Dutf-8">=
+<meta name=3DGenerator content=3D"Microsoft Word 15 (filtered medium)">
+<style><!--
+@font-face {font-family:"Cambria Math";}
+p.MsoNormal, li.MsoNormal, div.MsoNormal {margin:0cm;font-size:11.0pt;font-fa=
+mily:"Calibri",sans-serif;}
+@page WordSection1 {size:612.0pt 792.0pt;margin:72.0pt 72.0pt 72.0pt 72.0pt;}
+div.WordSection1 {page:WordSection1;}
+--></style><!--[if gte mso 9]><xml><o:shapedefaults v:ext=3D"edit" spidmax=3D=
+"1026" /></xml><![endif]--></head>
+<body lang=3DEN-US link=3D"#0563C1" vlink=3D"#954F72" style=3D'word-wrap:brea=
+k-word'>
+<div class=3DWordSection1>
+<p class=3DMsoNormal>Dear customer,<o:p></o:p></p>
+<p class=3DMsoNormal><o:p>&nbsp;</o:p></p>
+<p class=3DMsoNormal>Please find invoice 2026-118 attached. Lorem ipsum dolor=
+ sit amet, consectetur adipiscing elit. Integer posuere erat a ante venenatis=
+ dapibus posuere velit aliquet. Cras mattis consectetur purus sit amet fermen=
+tum.<o:p></o:p></p>
+<table class=3DMsoTableGrid border=3D1 cellspacing=3D0 cellpadding=3D0 style=
+=3D'border-collapse:collapse;border:none'>
+<tr><td width=3D200 style=3D'width:150pt;padding:0cm 5.4pt'><p class=3DMsoNor=
+mal>Item<o:p></o:p></p></td><td width=3D100 style=3D'width:75pt;padding:0cm 5=
+.4pt'><p class=3DMsoNormal>Amount<o:p></o:p></p></td></tr>
+<tr><td style=3D'padding:0cm 5.4pt'><p class=3DMsoNormal>Consulting<o:p></o:p=
+></p></td><td style=3D'padding:0cm 5.4pt'><p class=3DMsoNormal>1.200,00 EUR<o=
+:p></o:p></p></td></tr>
+</table>
+<!--[if mso]><v:rect style=3D"width:200pt;height:30pt" fillcolor=3D"#1a73e8">=
+<v:textbox>Pay now</v:textbox></v:rect><![endif]-->
+<p class=3DMsoNormal>Kind regards<o:p></o:p></p>
+<p id=3D"e2e-end" style=3D"margin:16px 0 0">End of message c19.</p>
+</div></body></html>
+
+--===============4290961320978501632==--

@@ -1,0 +1,23 @@
+From: Mehmet Yilmaz <mehmet@example.net>
+To: E2E Corpus <e-corpus@metomail.test>
+Subject: [c13] Lunch on Thursday? (plain text only)
+Date: Mon, 14 Dec 2026 10:00:00 +0000
+Message-ID: <c13@e2e.metomail.test>
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+
+Hi,
+
+Are you free for lunch on Thursday? The new place on Istiklal opens at 12:00.
+Menu: https://lunch.example/menu
+
+  - soup
+  - pide
+  - baklava
+
+Write to mehmet@example.net if the plan changes.
+
+Mehmet
+
+E2E-END c13

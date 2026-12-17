@@ -71,3 +71,11 @@ def test_image_policy(store: Store) -> None:
             prefs.update_image_policy(store, add_domains=bad)
     with pytest.raises(ValueError):
         prefs.update_image_policy(store, groups={"nope": True})
+
+
+def test_a_refused_image_entry_is_named_plainly(store: Store) -> None:
+    # Shown as typed in Settings, not as a Python repr ("Not a domain: 'exa_mple'").
+    with pytest.raises(ValueError, match=r"^Not a domain name: exa_mple$"):
+        prefs.update_image_policy(store, add_domains=["exa_mple"])
+    with pytest.raises(ValueError, match=r"^Not an email address: a@b$"):
+        prefs.update_image_policy(store, add_senders=["a@b"])

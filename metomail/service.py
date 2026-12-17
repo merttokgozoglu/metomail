@@ -13,7 +13,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from email.parser import BytesHeaderParser
 from email.utils import getaddresses
 from typing import Any
@@ -450,23 +450,45 @@ class AccountService:
         attachments = False
         needs_raw = False
 
-        for part in parts_in_order(msg.get("body", [])):
+        # What the reader sees, in order: ("html" | "text", content). A text
+        # part with an HTML alternative is left out of it, but still quoted.
+        shown: list[tuple[str, str]] = []
+
+        for part, covered in _body_parts(msg.get("body", [])):
             ctype = part.get("content-type", "")
+            if ctype == _FORWARDED:
+                text_parts.append(part["text"])
+                shown.append(("html", part["html"]))
+                continue
             if part.get("content-disposition") == "attachment" or part.get("filename"):
                 attachments = True
                 if str(part.get("filename", "")).lower().endswith(".ics"):
                     needs_raw = True
+            content = part.get("content")
             if ctype == "text/html" and part.get("content-disposition") != "attachment":
                 html_parts.append(part.get("content", ""))
+                if isinstance(content, str):
+                    shown.append(("html", content))
             elif ctype == "text/plain" and part.get("content-disposition") != "attachment":
                 text_parts.append(part.get("content", ""))
+                if isinstance(content, str) and not covered:
+                    shown.append(("text", content))
             elif ctype in ("text/calendar", "application/ics"):
                 if isinstance(part.get("content"), str):
                     calendar_parts.append(part["content"])
                 else:
                     needs_raw = True
         message_id = msg.get("id", "")
-        body_html = "\n".join(p for p in html_parts if isinstance(p, str))
+        # Plain text beside the HTML (a note above a forwarded newsletter, a
+        # list footer) is shown with it, not dropped.
+        body_html = (
+            "\n".join(
+                c if kind == "html" else f'<div style="white-space:pre-wrap">{html.escape(c)}</div>'
+                for kind, c in shown
+            )
+            if html_parts
+            else ""
+        )
         raw = None
         if (body_html and "cid:" in body_html.lower()) or needs_raw:
             try:
@@ -811,6 +833,62 @@ def html_to_text(markup: str, lines: bool = False) -> str:
     text = html.unescape(_TAG_RE.sub("", _BLOCK_RE.sub("\n", visible)))
     rows = [" ".join(row.split()) for row in text.replace("\xa0", " ").splitlines()]
     return re.sub(r"\n{3,}", "\n\n", "\n".join(rows)).strip()
+
+
+_FORWARDED = "x-metomail/forwarded"
+_FORWARD_HEADERS = ("From", "Date", "Subject", "To", "Cc")
+
+
+def _body_parts(parts: Any) -> Iterator[tuple[dict[str, Any], bool]]:
+    """(part, covered) for every part notmuch show lists, depth first, without
+    recursion; ``covered`` when a multipart/alternative also offers HTML.
+
+    An email forwarded inline (message/rfc822 with an inline disposition) is
+    neither an attachment nor body text to notmuch: it was shown nowhere.
+    It comes out as a forwarded-message header, then its own parts."""
+    stack: list[tuple[Any, bool]] = (
+        [(p, False) for p in reversed(parts)] if isinstance(parts, list) else []
+    )
+    while stack:
+        part, covered = stack.pop()
+        if not isinstance(part, dict):
+            continue
+        ctype = str(part.get("content-type", ""))
+        content = part.get("content")
+        if ctype == "message/rfc822" and part.get("content-disposition") == "inline":
+            inner = content[0] if isinstance(content, list) and content else None
+            if isinstance(inner, dict):
+                yield _forward_header(inner.get("headers")), False
+                body = inner.get("body")
+                if isinstance(body, list):
+                    stack.extend((p, False) for p in reversed(body))
+            continue
+        yield part, covered
+        if ctype.startswith("multipart/") and isinstance(content, list):
+            richer = ctype == "multipart/alternative" and any(
+                isinstance(c, dict)
+                and (
+                    c.get("content-type") == "text/html"
+                    or str(c.get("content-type", "")).startswith("multipart/")
+                )
+                for c in content
+            )
+            stack.extend((c, covered or richer) for c in reversed(content))
+
+
+def _forward_header(headers: Any) -> dict[str, Any]:
+    fields = headers if isinstance(headers, dict) else {}
+    lines = [(k, str(fields[k])) for k in _FORWARD_HEADERS if fields.get(k)]
+    text = "\n".join(["---------- Forwarded message ----------", *(f"{k}: {v}" for k, v in lines)])
+    rows = "".join(f"<div><b>{k}:</b> {html.escape(v)}</div>" for k, v in lines)
+    return {
+        "content-type": _FORWARDED,
+        "text": text + "\n",
+        "html": (
+            '<div style="margin:16px 0 8px;color:#5f6368">'
+            f"<div>---------- Forwarded message ----------</div>{rows}</div>"
+        ),
+    }
 
 
 def _snippet_text(parts: list[Any]) -> str:

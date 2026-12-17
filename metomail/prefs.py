@@ -174,12 +174,12 @@ def update_image_policy(
     for d in add_domains:
         d = d.strip().lower().lstrip("@")
         if not _DOMAIN_RE.match(d):
-            raise ValueError(f"Not a domain: {d!r}")
+            raise ValueError(f"Not a domain name: {d or '(empty)'}")
         domains.add(d)
     for s in add_senders:
         s = s.strip().lower()
         if not _SENDER_RE.match(s):
-            raise ValueError(f"Not an email address: {s!r}")
+            raise ValueError(f"Not an email address: {s or '(empty)'}")
         senders.add(s)
     domains -= {d.strip().lower() for d in remove_domains}
     senders -= {s.strip().lower() for s in remove_senders}

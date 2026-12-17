@@ -3,8 +3,8 @@
 > **Experimental.** Google sign-in is tested end to end against a fake Google
 > token endpoint and a Dovecot server speaking XOAUTH2, but has not yet been
 > run against Google itself. App passwords remain the default and the
-> recommended way. If you try it, please
-> [report how it went](https://github.com/merttokgozoglu/metomail/issues).
+> recommended way. If you try it, please report how it went in an issue
+> ([CONTRIBUTING.md](../CONTRIBUTING.md) says where).
 
 A Gmail or Google Workspace account can sign in to metomail either with an
 [app password](providers.md) or with Google sign-in. Google sign-in needs no

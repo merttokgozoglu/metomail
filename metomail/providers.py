@@ -8,7 +8,13 @@ connection test is what decides.
 
 from __future__ import annotations
 
+import imaplib
+import smtplib
+import socket
+import ssl
+from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Literal
 
 from metomail.accounts import Security, Server
 
@@ -178,3 +184,107 @@ def candidates(email: str) -> list[Server]:
         out.append(Server(host, 993, "ssl", email))
         out.append(Server(host, 143, "starttls", email))
     return out
+
+
+# --- why a connection test failed ---------------------------------------------
+
+# Where each protocol speaks TLS from the first byte, and where it starts in
+# plain text and upgrades with STARTTLS.
+_PORTS = {"imap": {"ssl": 993, "starttls": 143}, "smtp": {"ssl": 465, "starttls": 587}}
+_LABEL = {"imap": "The incoming (IMAP) server", "smtp": "The outgoing (SMTP) server"}
+# OpenSSL's reasons when the other end does not answer with TLS at all.
+_NOT_TLS = {
+    "WRONG_VERSION_NUMBER",
+    "RECORD_LAYER_FAILURE",
+    "PACKET_LENGTH_TOO_LONG",
+    "HTTP_REQUEST",
+    "UNKNOWN_PROTOCOL",
+}
+
+
+def _causes(exc: BaseException) -> Iterator[BaseException]:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
+def explain(
+    server: Server, protocol: Literal["imap", "smtp"], exc: BaseException
+) -> tuple[str, str] | None:
+    """A message and kind for a failed connection test that names the server
+    and says what to change, or None to keep the original message.
+
+    The low-level texts ("TLS handshake failed: WRONG_VERSION_NUMBER",
+    "[Errno -2] Name or service not known", a 20-second "timed out" for a
+    plain connection to a TLS port) left people guessing which setting was
+    wrong.
+    """
+    where = f"{_LABEL[protocol]} {server.host}:{server.port}"
+    ssl_port, starttls_port = _PORTS[protocol]["ssl"], _PORTS[protocol]["starttls"]
+    causes = list(_causes(exc))[1:]
+    timed_out = any(
+        isinstance(c, TimeoutError)
+        or (isinstance(c, smtplib.SMTPServerDisconnected) and "timed out" in str(c))
+        for c in causes
+    )
+    for cause in causes:
+        if isinstance(cause, ssl.SSLCertVerificationError):
+            return (
+                f"{where} has a certificate this machine does not trust "
+                f"({cause.verify_message}). metomail only connects to servers with a "
+                "valid certificate.",
+                "tls",
+            )
+        if (
+            isinstance(cause, ssl.SSLError)
+            and server.security == "ssl"
+            and (cause.reason in _NOT_TLS or "wrong version number" in str(cause))
+        ):
+            return (
+                f"{where} does not speak SSL/TLS on port {server.port}. "
+                f"Choose STARTTLS (usually port {starttls_port}), or SSL/TLS with "
+                f"port {ssl_port}.",
+                "tls",
+            )
+        if (
+            isinstance(cause, (imaplib.IMAP4.error, smtplib.SMTPNotSupportedError))
+            and "not supported by server" in str(cause)
+            and server.security == "starttls"
+        ):
+            return (
+                f"{where} does not offer STARTTLS on port {server.port}. "
+                f"Choose SSL/TLS (usually port {ssl_port}), or check the port.",
+                "tls",
+            )
+        if isinstance(cause, socket.gaierror):
+            return (
+                f"{_LABEL[protocol]} {server.host} was not found: check the server name.",
+                "network",
+            )
+        if isinstance(cause, ConnectionRefusedError):
+            return (
+                f"{where} refused the connection: nothing answers on port "
+                f"{server.port}. Check the port.",
+                "network",
+            )
+        if isinstance(cause, smtplib.SMTPResponseException) and cause.smtp_code == -1:
+            return (
+                f"{where} did not answer like a mail server: check the port.",
+                "protocol",
+            )
+    if timed_out:
+        if server.security != "ssl" and server.port == ssl_port:
+            return (
+                f"{where} did not answer. Port {ssl_port} expects SSL/TLS from the start: "
+                "choose SSL/TLS.",
+                "tls",
+            )
+        return (
+            f"{where} did not answer in time. Check the server name and port, and that "
+            "this machine can reach it (a firewall may drop the connection).",
+            "network",
+        )
+    return None

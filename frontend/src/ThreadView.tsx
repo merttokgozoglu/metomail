@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import * as api from './api'
 import type { Account, Action, AllowedImages, Attachment, CalendarEvent, Message, Preferences,
               ThreadDetail } from './api'
+import { fitFrame, frameDocument, prepareFrame } from './messageFrame'
 import { avatarColor, displayName, formatMessageDate, formatSize, languageName, linkify,
          shortList } from './util'
 
@@ -121,27 +122,6 @@ function senderAllowed(email: string, allowed: AllowedImages | null): boolean {
     allowed.domains.some(d => domain === d || domain.endsWith(`.${d}`))
 }
 
-/** The document shown in the sandboxed frame.
- *
- * Remote content is blocked by a Content-Security-Policy inside the document,
- * so tracking pixels, CSS backgrounds and web fonts are stopped by the browser
- * itself rather than by rewriting markup. Scripts never run: the frame is
- * sandboxed without allow-scripts. */
-function frameDocument(html: string, remote: boolean): string {
-  const img = remote ? "img-src data: blob: https: http:" : 'img-src data: blob:'
-  const csp = `default-src 'none'; ${img}; style-src 'unsafe-inline'; font-src data:; media-src data:`
-  return `<!DOCTYPE html><html><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="${csp}">
-<meta http-equiv="x-dns-prefetch-control" content="off">
-<base target="_blank">
-<style>
-html{color-scheme:light}body{font-family:Roboto,Arial,sans-serif;font-size:14px;line-height:1.55;
-color:#202124;margin:0;padding:4px 0 8px;overflow-wrap:anywhere}
-img{max-width:100%;height:auto}a{color:#1a73e8}pre{white-space:pre-wrap}
-blockquote{border-left:3px solid #ddd;margin:8px 0;padding-left:12px;color:#5f6368}
-</style></head><body>${html}</body></html>`
-}
-
 function MessageCard({ account, message, expanded, last, onToggle, allowed, translation, onReply,
                        onReplyAll, onForward, onAllowedChanged }: Props & {
   message: Message; expanded: boolean; last: boolean; onToggle: () => void
@@ -191,24 +171,45 @@ function MessageCard({ account, message, expanded, last, onToggle, allowed, tran
     if (!expanded || !iframe || !html) return
     const url = URL.createObjectURL(new Blob([frameDocument(html, remoteAllowed)],
                                              { type: 'text/html;charset=utf-8' }))
-    const fit = () => {
-      const doc = iframe.contentDocument
-      if (doc?.body) iframe.style.height = `${doc.documentElement.scrollHeight + 4}px`
-    }
-    const onLoad = () => {
-      const doc = iframe.contentDocument
-      if (!doc) return
-      doc.querySelectorAll('a[href]').forEach(a => a.setAttribute('rel', 'noopener noreferrer'))
-      doc.querySelectorAll('img').forEach(img => img.addEventListener('load', fit))
+    let doc: Document | null = null
+    let width = -1
+    let raf = 0
+    const fit = () => { if (doc) fitFrame(iframe, doc) }
+    // Refitted when the message itself changes size (pictures, fonts, an
+    // opened <details>) or the pane's width does; never because the frame's
+    // height changed, which only fit does.
+    const content = new ResizeObserver(fit)
+    const pane = new ResizeObserver(entries => {
+      const w = entries[entries.length - 1].contentRect.width
+      if (w !== width) { width = w; fit() }
+    })
+    const ready = () => {
+      const d = iframe.contentDocument
+      if (!d?.body || d.URL !== url || d.readyState === 'loading') return false
+      if (d !== doc) {
+        doc = d
+        prepareFrame(d, {
+          height: window.innerHeight, width: d.documentElement.clientWidth,
+          dark: !!iframe.contentWindow?.matchMedia('(prefers-color-scheme: dark)').matches,
+        })
+        d.querySelectorAll('img').forEach(img => img.addEventListener('load', fit))
+        content.observe(d.body)
+      }
       fit()
+      return true
     }
-    iframe.addEventListener('load', onLoad)
+    // Fitted as soon as the message is parsed: the load event waits for every
+    // remote picture, and until then a newsletter showed as a sliver.
+    const poll = () => { if (!ready()) raf = requestAnimationFrame(poll) }
+    iframe.addEventListener('load', ready)
     iframe.src = url
-    const observer = new ResizeObserver(fit)
-    observer.observe(iframe)
+    raf = requestAnimationFrame(poll)
+    pane.observe(iframe)
     return () => {
-      iframe.removeEventListener('load', onLoad)
-      observer.disconnect()
+      cancelAnimationFrame(raf)
+      iframe.removeEventListener('load', ready)
+      content.disconnect()
+      pane.disconnect()
       URL.revokeObjectURL(url)
     }
   }, [expanded, html, remoteAllowed])
@@ -323,7 +324,7 @@ function MessageCard({ account, message, expanded, last, onToggle, allowed, tran
           // to the message itself.
           <iframe ref={frame} title={`Message from ${displayName(sender)}`}
                   sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
-                  referrerPolicy="no-referrer" style={{ minHeight: 60 }} />
+                  referrerPolicy="no-referrer" />
         ) : (
           <div className="msg-body-text">
             <Linkified text={translated?.text && !original ? translated.text : message.body_text} />
