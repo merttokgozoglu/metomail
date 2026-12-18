@@ -37,8 +37,18 @@ variables:
     # dind without TLS: the daemon is reachable only from this job.
     DOCKER_HOST: tcp://docker:2375
     DOCKER_TLS_CERTDIR: ""
+  # The dind service needs a runner with `privileged = true`. Without it the
+  # daemon never comes up: fail after a minute and say why, rather than
+  # holding the runner until the job timeout.
   before_script:
-    - until docker info >/dev/null 2>&1; do sleep 1; done
+    - for i in $(seq 1 60); do docker info >/dev/null 2>&1 && break; sleep 1; done
+    - |
+      docker info >/dev/null 2>&1 || {
+        echo "No Docker daemon from the docker:dind service after 60 s."
+        echo "This job needs a runner with privileged = true; test-dovecot and"
+        echo "release-image also need the GitLab container registry."
+        exit 1
+      }
 
 # The integration tests' IMAP server, built from dev/dovecot and used as a
 # service by the Python jobs (services need an image in a registry).
