@@ -59,6 +59,25 @@ npm test         # Vitest
 npm run build
 ```
 
+## README figures and the website
+
+The README's figures are SVG files drawn by a script from numbers written in
+it, each with a light and a dark version:
+
+```bash
+scripts/readme-graphics      # docs/images/readme/*-{light,dark}.svg
+scripts/screenshots          # docs/images/*.png from the demo mailbox (see the script)
+```
+
+Change a number in `scripts/readme-graphics` only with a new measurement and
+say where it comes from. The metomail.com site in `site/` reuses the same
+images:
+
+```bash
+scripts/build-site           # _site/: index.html, styles, images, CNAME
+python3 -m http.server --directory _site 8787
+```
+
 ## Conventions
 
 - Every subprocess call is list-argv with `--` before user-influenced

@@ -6,6 +6,19 @@ All notable changes to metomail are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The README shows how metomail works with figures: at-a-glance numbers, an
+  architecture diagram, the path of an archive action, a screenshot tour and
+  two charts. Every figure has a light and a dark version and is drawn by
+  `scripts/readme-graphics` from measured numbers named in that script.
+
+### Added
+
+- The source of the metomail.com site (`site/`), built into a static
+  `_site/` by `scripts/build-site` from the README's own screenshots and
+  figures. Not hosted yet.
+
 ## [1.3.0] - 2026-12-18
 
 This release comes from a round of testing in a real browser with real-world

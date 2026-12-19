@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>metomail · self-hosted webmail with a local copy of your mail</title>
+  <meta name="description" content="metomail mirrors your IMAP mail to your own disk, indexes it with notmuch and serves a Gmail-style web interface. Search is a local lookup; archiving and deleting go back to the server.">
+  <meta name="color-scheme" content="light dark">
+  <meta property="og:title" content="metomail">
+  <meta property="og:description" content="Self-hosted webmail that keeps a full copy of your mail on your own disk and searches it locally.">
+  <meta property="og:image" content="https://metomail.com/images/inbox-light.png">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="nav">
+    <div class="wrap nav-inner">
+      <a class="brand" href="#top"><img src="favicon.svg" alt="" width="28" height="28">metomail</a>
+      <nav>
+        <a href="#how">How it works</a>
+        <a href="#tour">Tour</a>
+        <a href="#install">Install</a>
+        <a href="@@REPO@@/tree/main/docs">Docs</a>
+        <a class="button small" href="@@REPO@@">Source</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero wrap">
+      <p class="eyebrow">Self-hosted webmail · AGPL-3.0 · v@@VERSION@@</p>
+      <h1>Your whole mailbox on your own disk,<br>searched in milliseconds.</h1>
+      <p class="lede">metomail mirrors your IMAP accounts to Maildir, indexes them with notmuch
+        and serves a Gmail-style interface that reads that local copy. Archiving, deleting and
+        labelling go back to the server. If the account ever goes away, the archive stays yours.</p>
+      <div class="cta">
+        <div class="command" data-copy>
+          <code>curl -fsSL @@REPO@@/releases/latest/download/install.sh | sh</code>
+          <button type="button" aria-label="Copy the install command">Copy</button>
+        </div>
+        <a class="button ghost" href="#install">Other ways to install</a>
+      </div>
+      <picture class="shot hero-shot">
+        <source media="(max-width: 560px)" srcset="images/mobile-inbox.png">
+        <source media="(prefers-color-scheme: dark)" srcset="images/inbox-dark.png">
+        <img src="images/inbox-light.png" alt="The metomail inbox with a demo mailbox" width="1440" height="640">
+      </picture>
+    </section>
+
+    <section class="glance wrap" aria-label="At a glance">
+      <div class="tile"><span class="bar blue"></span><b>71 ms</b><span>a page of search results</span><small>on a 431,000-message mailbox</small></div>
+      <div class="tile"><span class="bar aqua"></span><b>6.1 GB</b><span>index for 37 GB of mail</span><small>427,000 messages</small></div>
+      <div class="tile"><span class="bar orange"></span><b>628</b><span>tests on every change</span><small>62 of them in a real browser</small></div>
+      <div class="tile"><span class="bar blue"></span><b>1</b><span>container, one volume</span><small>amd64 and arm64</small></div>
+    </section>
+
+    <section id="how" class="band">
+      <div class="wrap">
+        <h2>How it works</h2>
+        <p class="section-lede">Reading never waits for the mail server. Writing never trusts the local copy alone.</p>
+        <picture class="figure">
+          <source media="(prefers-color-scheme: dark)" srcset="images/readme/how-it-works-dark.svg">
+          <img src="images/readme/how-it-works-light.svg" alt="mbsync mirrors the IMAP server to a local Maildir, notmuch indexes it, metomail serves lists and search from the index to the browser, and applies archive, delete and move on the server first" width="1000" height="370">
+        </picture>
+        <div class="three">
+          <div>
+            <h3><span class="dot blue"></span>Reading is local</h3>
+            <p>mbsync mirrors every folder to Maildir. notmuch and Xapian answer every list and
+              search, so a query over years of mail is an index lookup.</p>
+          </div>
+          <div>
+            <h3><span class="dot orange"></span>Writing goes to the server first</h3>
+            <p>Archive, delete and move are single IMAP commands (<code>UID MOVE</code>). mbsync
+              mirrors the result, so a server that refuses a change can never cost the original.</p>
+          </div>
+          <div>
+            <h3><span class="dot aqua"></span>Gmail, natively</h3>
+            <p>All Mail is synced once and labels are read with Gmail's IMAP extensions, instead of
+              a copy of each message per label.</p>
+          </div>
+        </div>
+
+        <h3 class="sub">What happens when you press <kbd>e</kbd> to archive</h3>
+        <ol class="steps">
+          <li><b>You</b><span>press <kbd>e</kbd>; the conversation leaves the inbox at once</span></li>
+          <li><b>metomail</b><span>tags it archived locally and queues the change</span></li>
+          <li><b>Mail server</b><span><code>UID MOVE</code> to Archive; on Gmail, the Inbox label goes</span></li>
+          <li><b>mbsync</b><span>mirrors the move on the next sync; the index follows</span></li>
+          <li><b>Refused?</b><span>nothing local was moved, and Undo works either way</span></li>
+        </ol>
+      </div>
+    </section>
+
+    <section id="tour" class="wrap">
+      <h2>A tour</h2>
+      <div class="tour">
+        <figure class="big">
+          <picture class="shot">
+            <source media="(prefers-color-scheme: dark)" srcset="images/thread-dark.png">
+            <img src="images/thread-light.png" alt="A conversation with a calendar invitation" width="1440" height="720" loading="lazy">
+          </picture>
+          <figcaption><b>Conversations</b> with inline images, invitations and attachments. HTML mail
+            renders in a sandboxed frame without scripts; remote images stay blocked until you allow
+            the sender or the domain.</figcaption>
+        </figure>
+        <figure class="phone">
+          <img class="shot" src="images/mobile-inbox.png" alt="The inbox on a phone" loading="lazy">
+          <figcaption><b>On a phone</b>, long press to select.</figcaption>
+        </figure>
+        <figure class="phone">
+          <img class="shot" src="images/mobile-thread.png" alt="A conversation on a phone" loading="lazy">
+          <figcaption>Reading on a phone.</figcaption>
+        </figure>
+        <figure class="big">
+          <img class="shot" src="images/compose.png" alt="Replying to a conversation" loading="lazy">
+          <figcaption><b>Compose</b>, reply, reply all and forward with attachments, recipient
+            suggestions and per-account signatures.</figcaption>
+        </figure>
+        <div class="card search">
+          <h3>Search in Gmail's syntax</h3>
+          <pre>from:ana has:attachment
+newer_than:7d -label:work
+subject:"launch review" OR invoice
+larger:5M is:unread</pre>
+          <p>Translated to notmuch queries. Gmail's shortcuts work too:
+            <kbd>j</kbd> <kbd>k</kbd> <kbd>o</kbd> <kbd>e</kbd> <kbd>#</kbd> <kbd>r</kbd>
+            <kbd>a</kbd> <kbd>f</kbd> <kbd>/</kbd>, and <kbd>?</kbd> lists them.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="band">
+      <div class="wrap scope">
+        <div>
+          <h2>Does</h2>
+          <ul class="yes">
+            <li>Any IMAP server; several accounts, each with its own Maildir and index</li>
+            <li>Two-way sync: read, star, archive, delete, spam, move and undo; changes from other clients come back on the next sync</li>
+            <li>Gmail labels, both ways</li>
+            <li>Light and dark themes and a phone layout</li>
+            <li>No traffic beyond your IMAP and SMTP servers</li>
+          </ul>
+        </div>
+        <div>
+          <h2>Doesn't, yet</h2>
+          <ul class="no">
+            <li>One person per instance: one login, any number of mail accounts</li>
+            <li>No Outlook.com or Microsoft 365: Microsoft allows only OAuth2, and metomail's covers Google, experimentally</li>
+            <li>No push: each account syncs every 5 minutes and right after anything you do</li>
+            <li>Drafts autosave in the browser, not the server's Drafts folder</li>
+            <li>No unified inbox, filters, address book, calendar, PGP or S/MIME</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap">
+      <h2>Numbers</h2>
+      <div class="charts">
+        <picture class="figure">
+          <source media="(prefers-color-scheme: dark)" srcset="images/readme/storage-dark.svg">
+          <img src="images/readme/storage-light.svg" alt="Disk use for a 37 GB Gmail mailbox: 37 GB of mail and a 6.1 GB search index, built in 53 minutes" width="760" height="170" loading="lazy">
+        </picture>
+        <picture class="figure">
+          <source media="(prefers-color-scheme: dark)" srcset="images/readme/first-sync-dark.svg">
+          <img src="images/readme/first-sync-light.svg" alt="First download from Gmail at about 2.5 GB a day: 2 days for 5 GB, 6 for 15 GB, 15 for 37 GB, 24 for 60 GB" width="760" height="262" loading="lazy">
+        </picture>
+      </div>
+    </section>
+
+    <section class="band">
+      <div class="wrap">
+        <h2>Compared with</h2>
+        <div class="table-scroll">
+          <table class="compare">
+            <thead>
+              <tr><th></th><th>Your mail lives</th><th>Search runs on</th><th>From a phone</th><th>People per install</th><th>Address book, filters, PGP</th></tr>
+            </thead>
+            <tbody>
+              <tr class="us"><th>metomail</th><td>full copy on your server</td><td>local notmuch index</td><td>✓ any browser</td><td>1</td><td>—</td></tr>
+              <tr><th>Roundcube, SnappyMail</th><td>on the IMAP server</td><td>the server's IMAP SEARCH</td><td>✓ any browser</td><td>many</td><td>✓</td></tr>
+              <tr><th>aerc, alot, neomutt + notmuch</th><td>your Maildir, synced by you</td><td>local notmuch index</td><td>— terminal</td><td>1</td><td>partly</td></tr>
+              <tr><th>Thunderbird</th><td>optional copy per device</td><td>its own local index</td><td>separate app</td><td>1</td><td>✓</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="note">Roundcube and SnappyMail are mature and multi-user; how fast they search depends on
+          the mail server. The notmuch clients share metomail's storage model and are more scriptable.
+          Thunderbird does far more, with a copy per device. metomail is for one person who wants that
+          local copy and search on a server, from any browser.</p>
+      </div>
+    </section>
+
+    <section id="install" class="wrap">
+      <h2>Install</h2>
+      <p class="section-lede">You need Docker or Podman. One container (about 350 MB, amd64 and arm64),
+        one data volume, listening on <code>127.0.0.1:9700</code>.</p>
+      <ol class="install">
+        <li>
+          <h3>Start it</h3>
+          <div class="command" data-copy>
+            <code>curl -fsSL @@REPO@@/releases/latest/download/install.sh | sh</code>
+            <button type="button" aria-label="Copy the install command">Copy</button>
+          </div>
+          <p>Finds Docker or Podman (and offers to install Podman), starts the container and opens the
+            setup page. Windows: <a href="@@REPO@@/blob/main/docs/install.md">install.ps1</a>.</p>
+        </li>
+        <li>
+          <h3>Claim it</h3>
+          <p>Enter the one-time setup code the installer shows and choose a password. Only someone
+            with that code can claim a fresh instance.</p>
+        </li>
+        <li>
+          <h3>Add mail</h3>
+          <p>Add an IMAP account. Gmail, iCloud, Yahoo and Fastmail want an
+            <a href="@@REPO@@/blob/main/docs/providers.md">app password</a>. The first sync downloads
+            everything, inbox first.</p>
+        </li>
+      </ol>
+      <details class="compose">
+        <summary>Docker Compose instead</summary>
+        <pre>mkdir metomail &amp;&amp; cd metomail
+curl -fsSLO @@RAW@@/main/docker-compose.yml
+docker compose up -d --wait
+docker compose exec metomail metomail setup-code</pre>
+        <p>Then open <code>http://localhost:9700</code>. On a remote machine, tunnel first or put it
+          behind a TLS reverse proxy: <a href="@@REPO@@/blob/main/docs/deployment.md">deployment</a>.</p>
+      </details>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-inner">
+      <span><img src="favicon.svg" alt="" width="20" height="20"> metomail · AGPL-3.0-or-later</span>
+      <span>
+        <a href="@@REPO@@">Source</a>
+        <a href="@@REPO@@/tree/main/docs">Docs</a>
+        <a href="@@REPO@@/blob/main/CHANGELOG.md">Changelog</a>
+        <a href="@@REPO@@/blob/main/SECURITY.md">Security</a>
+      </span>
+    </div>
+  </footer>
+  <script src="site.js" defer></script>
+</body>
+</html>

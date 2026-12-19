@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="370" viewBox="0 0 1000 370" role="img" aria-label="How metomail works: mbsync, Maildir, notmuch and the web UI" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>How metomail works: mbsync, Maildir, notmuch and the web UI</title>
+<rect width="1000" height="370" fill="#ffffff"/>
+<defs>
+<marker id="a-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#257de0"/></marker>
+<marker id="s-blue" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0 L0,5 L10,10 z" fill="#257de0"/></marker>
+<marker id="a-aqua" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#00b894"/></marker>
+<marker id="s-aqua" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0 L0,5 L10,10 z" fill="#00b894"/></marker>
+<marker id="a-orange" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0 L10,5 L0,10 z" fill="#f47230"/></marker>
+<marker id="s-orange" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M10,0 L0,5 L10,10 z" fill="#f47230"/></marker>
+</defs>
+<rect x="10" y="40" width="170" height="280" rx="10" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1.5"/>
+<text x="95" y="68" font-size="15" font-weight="600" fill="#1f2328" text-anchor="middle">Your mail server</text>
+<rect x="28" y="88" width="134" height="64" rx="10" fill="#ffffff" stroke="#d1d9e0" stroke-width="1.5"/>
+<text x="95" y="116" font-size="15" font-weight="600" fill="#1f2328" text-anchor="middle">IMAP</text>
+<text x="95" y="136" font-size="12" font-weight="400" fill="#59636e" text-anchor="middle">Gmail, Fastmail, …</text>
+<rect x="28" y="228" width="134" height="64" rx="10" fill="#ffffff" stroke="#d1d9e0" stroke-width="1.5"/>
+<text x="95" y="256" font-size="15" font-weight="600" fill="#1f2328" text-anchor="middle">SMTP</text>
+<text x="95" y="276" font-size="12" font-weight="400" fill="#59636e" text-anchor="middle">outgoing mail</text>
+<rect x="250" y="20" width="530" height="300" rx="10" fill="#ffffff" stroke="#d1d9e0" stroke-width="1.5" stroke-dasharray="6 5"/>
+<text x="268" y="44" font-size="13" font-weight="400" fill="#59636e" text-anchor="start">metomail container · one data volume</text>
+<rect x="270" y="88" width="130" height="64" rx="10" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1.5"/>
+<text x="335.0" y="116" font-size="15" font-weight="600" fill="#1f2328" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">mbsync</text>
+<text x="335.0" y="136" font-size="12" font-weight="400" fill="#59636e" text-anchor="middle">mirrors folders</text>
+<rect x="430" y="88" width="130" height="64" rx="10" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1.5"/>
+<text x="495.0" y="116" font-size="15" font-weight="600" fill="#1f2328" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">Maildir</text>
+<text x="495.0" y="136" font-size="12" font-weight="400" fill="#59636e" text-anchor="middle">full local copy</text>
+<rect x="590" y="88" width="170" height="64" rx="10" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1.5"/>
+<text x="675.0" y="116" font-size="15" font-weight="600" fill="#1f2328" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">notmuch</text>
+<text x="675.0" y="136" font-size="12" font-weight="400" fill="#59636e" text-anchor="middle">Xapian index</text>
+<rect x="590" y="228" width="170" height="64" rx="10" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1.5"/>
+<text x="675.0" y="256" font-size="15" font-weight="600" fill="#1f2328" text-anchor="middle">metomail</text>
+<text x="675.0" y="276" font-size="12" font-weight="400" fill="#59636e" text-anchor="middle">API, queue, web UI</text>
+<rect x="850" y="40" width="140" height="280" rx="10" fill="#f6f8fa" stroke="#d1d9e0" stroke-width="1.5"/>
+<text x="920" y="68" font-size="15" font-weight="600" fill="#1f2328" text-anchor="middle">Your browser</text>
+<text x="920" y="172" font-size="13" font-weight="400" fill="#59636e" text-anchor="middle">desktop</text>
+<text x="920" y="192" font-size="13" font-weight="400" fill="#59636e" text-anchor="middle">or phone</text>
+<line x1="164" y1="120" x2="268" y2="120" stroke="#257de0" stroke-width="2" marker-end="url(#a-blue)" marker-start="url(#s-blue)"/>
+<text x="216" y="112" font-size="12" font-weight="400" fill="#59636e" text-anchor="middle">sync</text>
+<line x1="402" y1="120" x2="428" y2="120" stroke="#257de0" stroke-width="2" marker-end="url(#a-blue)"/>
+<line x1="562" y1="120" x2="588" y2="120" stroke="#257de0" stroke-width="2" marker-end="url(#a-blue)"/>
+<line x1="675" y1="154" x2="675" y2="226" stroke="#257de0" stroke-width="2" marker-end="url(#a-blue)"/>
+<text x="684" y="194" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">lists, search</text>
+<line x1="762" y1="260" x2="848" y2="260" stroke="#00b894" stroke-width="2" marker-end="url(#a-aqua)" marker-start="url(#s-aqua)"/>
+<text x="805" y="252" font-size="12" font-weight="400" fill="#59636e" text-anchor="middle">web UI</text>
+<path d="M588,246 H214 Q206,246 206,238 V148 Q206,140 198,140 H166" fill="none" stroke="#f47230" stroke-width="2" marker-end="url(#a-orange)"/>
+<text x="400" y="238" font-size="12" font-weight="400" fill="#1f2328" text-anchor="middle">archive, delete, move: on the server first</text>
+<line x1="588" y1="276" x2="164" y2="276" stroke="#f47230" stroke-width="2" marker-end="url(#a-orange)"/>
+<text x="400" y="296" font-size="12" font-weight="400" fill="#1f2328" text-anchor="middle">send</text>
+<line x1="10" y1="352" x2="36" y2="352" stroke="#257de0" stroke-width="3"/>
+<text x="44" y="356" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">reading: mirrored and indexed locally</text>
+<line x1="340" y1="352" x2="366" y2="352" stroke="#f47230" stroke-width="3"/>
+<text x="374" y="356" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">writing: done on the server, then mirrored</text>
+<line x1="670" y1="352" x2="696" y2="352" stroke="#00b894" stroke-width="3"/>
+<text x="704" y="356" font-size="12" font-weight="400" fill="#59636e" text-anchor="start">the web interface</text>
+</svg>

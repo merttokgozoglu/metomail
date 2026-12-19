@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Build metomail.com into _site/: static files any host can serve.
+
+    scripts/build-site [--repo URL] [--raw URL] [--out DIR] [--cname DOMAIN]
+
+The page lives in site/; the screenshots and figures are the README's own
+(docs/images, drawn by scripts/readme-graphics), copied here so the site and
+the README never disagree. Placeholders: @@REPO@@ (the source repository),
+@@RAW@@ (raw file URLs) and @@VERSION@@ (from pyproject.toml).
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+IMAGES = ["inbox-light.png", "inbox-dark.png", "thread-light.png", "thread-dark.png",
+          "compose.png", "mobile-inbox.png", "mobile-thread.png"]
+
+
+def version() -> str:
+    m = re.search(r'^version = "([^"]+)"', (ROOT / "pyproject.toml").read_text(), re.M)
+    if not m:
+        raise SystemExit("no version in pyproject.toml")
+    return m.group(1)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--repo", default="https://github.com/merttokgozoglu/metomail")
+    ap.add_argument("--raw", default="https://raw.githubusercontent.com/merttokgozoglu/metomail")
+    ap.add_argument("--out", default=str(ROOT / "_site"))
+    ap.add_argument("--cname", default="metomail.com", help="written to CNAME; empty for none")
+    a = ap.parse_args()
+
+    out = Path(a.out)
+    if out.exists():
+        shutil.rmtree(out)
+    (out / "images" / "readme").mkdir(parents=True)
+
+    page = (ROOT / "site" / "index.html").read_text()
+    page = (page.replace("@@REPO@@", a.repo.rstrip("/"))
+                .replace("@@RAW@@", a.raw.rstrip("/"))
+                .replace("@@VERSION@@", version()))
+    left = re.findall(r"@@[A-Z]+@@", page)
+    if left:
+        raise SystemExit(f"unfilled placeholders: {sorted(set(left))}")
+    (out / "index.html").write_text(page)
+    for name in ("style.css", "site.js"):
+        shutil.copy2(ROOT / "site" / name, out / name)
+    shutil.copy2(ROOT / "frontend" / "public" / "favicon.svg", out / "favicon.svg")
+    for name in IMAGES:
+        shutil.copy2(ROOT / "docs" / "images" / name, out / "images" / name)
+    for svg in (ROOT / "docs" / "images" / "readme").glob("*.svg"):
+        shutil.copy2(svg, out / "images" / "readme" / svg.name)
+    if a.cname:
+        (out / "CNAME").write_text(a.cname + "\n")
+
+    referenced = set(re.findall(r'(?:src|srcset|href)="((?:images/|favicon)[^"]+)"', page))
+    missing = sorted(r for r in referenced if not (out / r).exists())
+    if missing:
+        raise SystemExit(f"missing files: {missing}")
+    total = sum(f.stat().st_size for f in out.rglob("*") if f.is_file())
+    print(f"built {out} · {len(list(out.rglob('*')))} entries · {total / 1e6:.1f} MB")
+
+
+if __name__ == "__main__":
+    main()
