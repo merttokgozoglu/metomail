@@ -38,14 +38,14 @@ export default defineConfig({
     { name: 'setup', testMatch: /setup\.ts$/, use: { viewport: desktop } },
     {
       name: 'desktop',
-      testMatch: /(corpus|list)\.spec\.ts$/,
+      testMatch: /(corpus|list|navigation)\.spec\.ts$/,
       dependencies: ['setup'],
       fullyParallel: true,
       use: { viewport: desktop, storageState: STORAGE_STATE },
     },
     {
       name: 'phone',
-      testMatch: /(corpus|list)\.spec\.ts$/,
+      testMatch: /(corpus|list|navigation)\.spec\.ts$/,
       dependencies: ['setup'],
       fullyParallel: true,
       use: { viewport: phone, isMobile: true, hasTouch: true, deviceScaleFactor: 3,

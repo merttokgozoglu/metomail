@@ -35,7 +35,7 @@ Settings: `E2E_PREFIX`, `E2E_PORT`, `E2E_IMAGE`, `E2E_NETWORK`, `E2E_CHANNEL`,
 | Project | Specs | |
 |---|---|---|
 | `setup` | `first-run.setup.ts` | seeds three mailboxes over IMAP, first-run setup with the setup code, the first account through the form, two more through the API, waits for the first sync |
-| `desktop` (1440×900), `phone` (390×844, touch) | `corpus.spec.ts`, `list.spec.ts` | every corpus message opened and checked; the 200-message list |
+| `desktop` (1440×900), `phone` (390×844, touch) | `corpus.spec.ts`, `list.spec.ts`, `navigation.spec.ts` | every corpus message opened and checked; the 200-message list; the keyboard shortcuts, Back and Forward between views, a reload, the label picker, and (phone) the drawer |
 | `flows` (1440×900) | `flows.spec.ts`, `auth.spec.ts` | inbox, open, archive + undo, trash, star, read/unread, search, compose + send (checked in Mailpit and Sent), a setting that persists, sign-in and sign-out |
 
 After opening each message (`lib/layout.ts`):

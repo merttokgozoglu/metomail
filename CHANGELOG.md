@@ -12,12 +12,20 @@ All notable changes to metomail are documented here. The format follows
   architecture diagram, the path of an archive action, a screenshot tour and
   two charts. Every figure has a light and a dark version and is drawn by
   `scripts/readme-graphics` from measured numbers named in that script.
+- The mailbox is no longer one 650-line component in `App.tsx`: its state
+  and handlers are hooks in `frontend/src/mailbox/`, next to its header,
+  toolbar, toast and menus. No change in behaviour; `docs/architecture.md`
+  maps the modules.
 
 ### Added
 
 - The source of the metomail.com site (`site/`), built into a static
   `_site/` by `scripts/build-site` from the README's own screenshots and
-  figures. Not hosted yet.
+  figures, and published to https://metomail.com by GitHub Pages
+  (`.github/workflows/site.yml`) on each push to `main`.
+- Browser tests for getting around the mailbox (`tests/e2e/specs/navigation.spec.ts`):
+  the keyboard shortcuts, Back and Forward between views and out of a
+  conversation, a reload, the label picker, and the phone's drawer.
 
 ## [1.3.0] - 2026-12-18
 

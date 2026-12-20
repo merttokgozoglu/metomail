@@ -138,3 +138,22 @@ declared by senders never echoed back; every subprocess call list-argv with
 | `gmail.py` | Gmail label import |
 | `smtp.py` | building and sending mail |
 | `auth.py`, `store.py`, `prefs.py`, `translate.py` | the rest |
+
+The web UI (`frontend/src`) starts at `main.tsx` → `AuthGate.tsx` (sign-in)
+→ `App.tsx` (accounts, Settings, the first-account form) →
+`mailbox/Mailbox.tsx`, one account's mailbox, which puts together:
+
+| Module (`frontend/src/mailbox/`) | Role |
+|---|---|
+| `useThreadList.ts` | the page on screen: rows, snippets, cursor, checked rows |
+| `useOpenThread.ts` | the open conversation, next and previous, the list's scroll position |
+| `useViewHistory.ts` | sidebar views and searches, the phone's drawer, Back |
+| `useListActions.ts` | archive, trash, spam, read, star, move, labels, and their Undo |
+| `useCompose.ts` | the message being written: new, reply, forward |
+| `useShortcuts.ts` | keyboard shortcuts |
+| `useSyncRefresh.ts` | refreshing the list while a sync runs |
+| `MailboxHeader.tsx`, `ListToolbar.tsx`, `Toast.tsx`, `LabelMenu.tsx`, `ShortcutHelp.tsx`, `EmptyState.tsx` | parts of the screen |
+
+`Sidebar`, `ThreadList`, `ThreadView`, `ComposeDialog`, `Settings` and the
+other components sit in `frontend/src` itself; `api.ts` is the typed HTTP
+client.
