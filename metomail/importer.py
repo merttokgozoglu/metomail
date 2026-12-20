@@ -346,7 +346,7 @@ def _scan_maildir(root: Path) -> list[SourceFolder]:
             parts = tuple(decode_mutf7(p) for p in e.name[1:].split("."))
             if len(parts) > 1 and parts[0].upper() == "INBOX":
                 parts = parts[1:]
-            add(Path(e.path), parts, e.name)
+            add(Path(e.path), parts, "/".join(parts))
         else:
             walk_fs(Path(e.path), (decode_mutf7(e.name),), 1)
     return list(folders.values())
@@ -720,11 +720,12 @@ class Importer:
         self.svc.invalidate_counts()
 
     def _finish(self) -> None:
-        if self.svc.account.local:
-            if self.report.imported:
+        if self.report.imported:
+            if self.svc.account.local:
                 self._index()
-        elif self.report.imported:
-            self.svc.kick()  # the uploads go out with the next sync
+            # A local archive's sync tells the web UI to refresh the list and
+            # the folders; an IMAP account's uploads go out with it.
+            self.svc.kick()
 
 
 def run_import(

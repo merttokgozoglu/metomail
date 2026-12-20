@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AccountForm } from './AccountForm'
 import type { Account } from './api'
 import { Settings } from './Settings'
+import { Sidebar } from './Sidebar'
 
 beforeEach(() => {
   Element.prototype.scrollIntoView = function () {}
@@ -83,8 +84,13 @@ describe('Local archive', () => {
     render(<AccountForm onCreated={created} first />)
     fireEvent.change(screen.getByPlaceholderText('you@example.com'), { target: { value: 'me@tuta.com' } })
     fireEvent.click(screen.getByText('Continue'))
-    fireEvent.click(await screen.findByText('Keep a local archive for Tuta mail'))
-    fireEvent.change(screen.getByPlaceholderText('you@tuta.com'), { target: { value: 'me@tuta.com' } })
+    await screen.findByText('Keep a local archive for Tuta mail')
+    // Nothing to sign in to at Tuta.
+    expect(screen.queryByLabelText('Password')).toBeNull()
+    expect(screen.queryByText('Connect')).toBeNull()
+    fireEvent.click(screen.getByText('Keep a local archive for Tuta mail'))
+    // The address typed already comes along.
+    expect((screen.getByPlaceholderText('you@tuta.com') as HTMLInputElement).value).toBe('me@tuta.com')
     fireEvent.change(screen.getByPlaceholderText('Ada Lovelace'), { target: { value: 'Me' } })
     fireEvent.click(screen.getByText('Create archive'))
     await waitFor(() => expect(created).toHaveBeenCalledWith(LOCAL))
@@ -127,6 +133,8 @@ describe('Import mail', () => {
     expect(calls.find(c => c.method === 'POST' && c.path === '/accounts/me-tuta/import')?.body)
       .toEqual({ source: 'tuta' })
     expect(await screen.findByText('6 imported, 1 already there, 0 skipped.', {}, { timeout: 3000 })).toBeTruthy()
+    // The result stays in view: the section does not fold away when the import ends.
+    expect((screen.getByText('Import mail').closest('details') as HTMLDetailsElement).open).toBe(true)
   })
 
   it('says imports into an IMAP account go to the server with the next sync', async () => {
@@ -154,5 +162,35 @@ describe('Import mail', () => {
     expect(await screen.findByText('Nothing in the import folder yet.')).toBeTruthy()
     expect(screen.getByText('/srv/import')).toBeTruthy()
     expect((screen.getByText('Import') as HTMLButtonElement).disabled).toBe(true)
+  })
+})
+
+describe('Sidebar of a local archive', () => {
+  it('offers importing mail where an IMAP account offers setting up sending', () => {
+    const open = vi.fn()
+    render(<Sidebar accounts={[LOCAL]} current={LOCAL} statuses={{}} data={null} activeQuery=""
+                    canCompose={false} onCompose={() => {}} onSetUpSending={open}
+                    onSwitchAccount={() => {}} onAddAccount={() => {}} onOpen={() => {}}
+                    onLabelMenu={() => {}} />)
+    expect(screen.queryByText('Set up sending')).toBeNull()
+    fireEvent.click(screen.getByText('Import mail'))
+    expect(open).toHaveBeenCalled()
+  })
+})
+
+describe('Refreshing after a sync', () => {
+  it('also when the sync was too quick to be seen running', async () => {
+    const { renderHook } = await import('@testing-library/react')
+    const { useSyncRefresh } = await import('./mailbox/useSyncRefresh')
+    const refresh = vi.fn()
+    const rows = { page: 0, checked: new Set<string>(), threads: [] } as never
+    const idle = (last: number) => ({ state: 'idle', last_success: last }) as never
+    const { rerender } = renderHook(({ status }) => useSyncRefresh(status, null, rows, 50, refresh),
+                                    { initialProps: { status: idle(100) } })
+    expect(refresh).not.toHaveBeenCalled()
+    rerender({ status: idle(100) })
+    expect(refresh).not.toHaveBeenCalled()
+    rerender({ status: idle(105) }) // idle → idle, but it ran: a local archive after an import
+    expect(refresh).toHaveBeenCalledTimes(1)
   })
 })

@@ -78,6 +78,13 @@ export function Sidebar({ accounts, current, statuses, data, activeQuery, canCom
           <span aria-hidden="true" className="material-icons-outlined">edit</span>
           Compose
         </button>
+      ) : current.kind === 'local' ? (
+        // A local archive cannot send; what it needs is mail to import.
+        <button className="compose-btn compose-off" onClick={onSetUpSending}
+                title="A local archive cannot send. Import Tuta exports or Maildir backups in Settings → Accounts.">
+          <span aria-hidden="true" className="material-icons-outlined">move_to_inbox</span>
+          Import mail
+        </button>
       ) : (
         // It used to vanish without a word when the account had no SMTP server.
         <button className="compose-btn compose-off" onClick={onSetUpSending}

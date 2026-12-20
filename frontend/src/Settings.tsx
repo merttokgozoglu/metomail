@@ -344,6 +344,10 @@ function ImportPanel({ account, onChanged }: { account: Account; onChanged: () =
   const [report, setReport] = useState<api.ImportReport | null>(null)
   const [error, setError] = useState<string | null>(null)
   const running = report?.state === 'running'
+  // Open while an import runs and once one has finished, until closed: tied
+  // to "running" alone, it folded away the moment the result came in.
+  const [open, setOpen] = useState(false)
+  useEffect(() => { if (running) setOpen(true) }, [running])
 
   const load = useCallback(() => {
     setError(null)
@@ -380,7 +384,8 @@ function ImportPanel({ account, onChanged }: { account: Account; onChanged: () =
 
   const source = list?.sources.find(s => s.name === choice)
   return (
-    <details className="settings-subsection import-panel" open={running || undefined}>
+    <details className="settings-subsection import-panel" open={open}
+             onToggle={e => setOpen(e.currentTarget.open)}>
       <summary className="settings-subtitle">Import mail</summary>
       <p className="muted small">
         Put a Tuta export (the folder Tuta&apos;s desktop app writes) or a Maildir backup of an old

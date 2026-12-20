@@ -143,6 +143,8 @@ def test_a_maildir_backup_keeps_folders_and_flags(tmp_path: Path) -> None:
     # Unread in new/, starred kept, and "trashed" never imported.
     assert flags == {"1700000000": "S", "1700000001": "FS", "1700000002": "S", "1700000003": ""}
     assert [f for _, f in by_name["Work"].files] == ["RS"]
+    # Shown as the folder is named, not as the backup spells it on disk.
+    assert by_name["Gönderilmiş Öğeler/Eski"].label == "Gönderilmiş Öğeler/Eski"
     assert source.root == root
 
 
