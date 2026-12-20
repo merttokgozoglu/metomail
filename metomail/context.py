@@ -7,6 +7,7 @@ import shutil
 import threading
 
 from metomail.accounts import Account, Accounts
+from metomail.agents import AgentTokens
 from metomail.auth import Auth
 from metomail.maildir import write_notmuch_config
 from metomail.oauth import Flows
@@ -25,6 +26,7 @@ class AppContext:
         self.settings = settings
         self.store = Store(settings.db_path)
         self.auth = Auth(self.store, enabled=settings.auth_enabled)
+        self.agents = AgentTokens(self.store)
         self.accounts = Accounts(self.store, settings)
         self.engine = SyncEngine(settings.sync_interval)
         self.translator = Translator.from_env()

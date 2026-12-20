@@ -15,8 +15,10 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from metomail import __version__, smtp
+from metomail import __version__, mcp, smtp
+from metomail.agents import TOKEN_PREFIX, bearer, route_scope
 from metomail.api import accounts as accounts_api
+from metomail.api import agents as agents_api
 from metomail.api import auth as auth_api
 from metomail.api import mail as mail_api
 from metomail.api import oauth as oauth_api
@@ -28,6 +30,7 @@ from metomail.settings import Settings
 log = logging.getLogger("metomail")
 
 PUBLIC_API = {"/api/health", "/api/auth/status", "/api/auth/login", "/api/auth/setup"}
+MCP_PATH = mcp.PATH
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"}
 
@@ -121,6 +124,17 @@ def _host_only(value: str) -> str:
     return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
 
 
+def _secured(response: Response, path: str) -> Response:
+    headers = response.headers
+    headers.setdefault("X-Content-Type-Options", "nosniff")
+    headers.setdefault("Referrer-Policy", "no-referrer")
+    headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    headers.setdefault("Content-Security-Policy", CSP)
+    if path.startswith("/api/") or path == MCP_PATH:
+        headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
 def create_app(settings: Settings | None = None, start_sync: bool = True) -> FastAPI:
     settings = settings or Settings.from_env()
     ctx = AppContext(settings, start_sync=start_sync)
@@ -165,6 +179,58 @@ def create_app(settings: Settings | None = None, start_sync: bool = True) -> Fas
         if not settings.auth_enabled and host not in LOOPBACK_HOSTS:
             return JSONResponse({"detail": "Host not allowed"}, status_code=421)
 
+        # Agents: an access token, never the session cookie. A token proves the
+        # request is meant (no CSRF token needed); what it may reach is the
+        # list in metomail.agents and the scopes it was given.
+        secret = bearer(request.headers.get("authorization"))
+        if secret is not None and not secret.startswith(TOKEN_PREFIX):
+            # Someone else's bearer token (a proxy's own, oauth2-proxy's JWT):
+            # not for metomail, so the session decides, as without it.
+            secret = None
+        if path == MCP_PATH or (secret is not None and path.startswith("/api/")):
+            origin = request.headers.get("origin") or ""
+            if (
+                origin
+                and urlsplit(origin).netloc.lower() != request.headers.get("host", "").lower()
+            ):
+                return JSONResponse({"detail": "Cross-origin request refused"}, status_code=403)
+            agent = ctx.agents.verify(secret)
+            if agent is None:
+                return JSONResponse(
+                    {"detail": "A valid agent token is required"},
+                    status_code=401,
+                    headers={"WWW-Authenticate": 'Bearer realm="metomail"'},
+                )
+            if path != MCP_PATH:
+                scope = route_scope(request.method, path)
+                if scope is None:
+                    log.warning(
+                        "Agent %r (%s): refused %s %s",
+                        agent.name,
+                        agent.prefix,
+                        request.method,
+                        path,
+                    )
+                    return JSONResponse(
+                        {"detail": "Agent tokens cannot use this endpoint"}, status_code=403
+                    )
+                if not agent.allows(scope):
+                    log.info(
+                        "Agent %r (%s): refused %s %s, the token lacks %s",
+                        agent.name,
+                        agent.prefix,
+                        request.method,
+                        path,
+                        scope,
+                    )
+                    return JSONResponse(
+                        {"detail": f"This token does not allow {scope}"}, status_code=403
+                    )
+            request.state.agent = agent
+            if path != MCP_PATH and request.method not in SAFE_METHODS:
+                log.info("Agent %r (%s): %s %s", agent.name, agent.prefix, request.method, path)
+            return _secured(await call_next(request), path)
+
         if path.startswith("/api/") and request.method not in SAFE_METHODS:
             origin = request.headers.get("origin") or request.headers.get("referer") or ""
             if origin:
@@ -193,15 +259,7 @@ def create_app(settings: Settings | None = None, start_sync: bool = True) -> Fas
                         {"detail": "CSRF token missing or invalid"}, status_code=403
                     )
 
-        response = await call_next(request)
-        headers = response.headers
-        headers.setdefault("X-Content-Type-Options", "nosniff")
-        headers.setdefault("Referrer-Policy", "no-referrer")
-        headers.setdefault("X-Frame-Options", "SAMEORIGIN")
-        headers.setdefault("Content-Security-Policy", CSP)
-        if path.startswith("/api/"):
-            headers.setdefault("Cache-Control", "no-store")
-        return response
+        return _secured(await call_next(request), path)
 
     app.add_middleware(BodyLimit)
 
@@ -218,6 +276,8 @@ def create_app(settings: Settings | None = None, start_sync: bool = True) -> Fas
     app.include_router(mail_api.router, prefix="/api")
     app.include_router(oauth_api.router, prefix="/api")
     app.include_router(settings_api.router, prefix="/api")
+    app.include_router(agents_api.router, prefix="/api")
+    app.include_router(mcp.router)
 
     frontend = settings.frontend_dir or _default_frontend()
     if frontend and (frontend / "index.html").is_file():
@@ -227,7 +287,7 @@ def create_app(settings: Settings | None = None, start_sync: bool = True) -> Fas
 
         @app.get("/{path:path}", include_in_schema=False)
         def spa(path: str) -> Response:
-            if path.startswith("api/"):
+            if path.startswith("api/") or path == MCP_PATH.lstrip("/"):
                 return JSONResponse({"detail": "Not found"}, status_code=404)
             candidate = (root / path).resolve()
             if path and candidate.is_relative_to(root) and candidate.is_file():

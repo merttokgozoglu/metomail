@@ -14,8 +14,11 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterator
+from email import policy as email_policy
+from email.errors import HeaderParseError
 from email.parser import BytesHeaderParser
 from email.utils import getaddresses
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -566,6 +569,121 @@ class AccountService:
             ids = ids[:1] + ids[-(MAX_REFERENCES - 1) :]
         return " ".join(ids)
 
+    def draft(self, message_id: str) -> dict[str, Any] | None:
+        """A saved draft as the fields to continue writing it with, or None
+        when ``message_id`` is not a draft, or is one already in Trash (a sent
+        draft keeps its \\Draft flag there, and must not be sent again)."""
+        found = self.get_message(message_id)
+        tags = found["tags"] if found else []
+        if found is None or "draft" not in tags or "deleted" in tags:
+            return None
+        raw = self._raw_message(message_id)
+        if raw is None:
+            return None
+
+        def header(name: str) -> str:
+            # As it stands in the message, 8-bit bytes read as UTF-8, and
+            # bounded: parsing a sender's header in full (thousands of encoded
+            # words) took gigabytes. Too long is refused, never cut: a cut
+            # would drop recipients, or end an address in another domain.
+            value = next((v for k, v in raw.raw_items() if k.lower() == name.lower()), "")
+            # Unfolded, as the policy itself does before parsing a header.
+            value = "".join(mime.unescape_header(str(value)).splitlines())
+            if len(value) > DRAFT_HEADER:
+                raise DraftUnreadable(
+                    f"This draft's {name} is too long to continue here; "
+                    "open it in another mail program"
+                )
+            return value
+
+        def people(name: str) -> list[str]:
+            value = header(name)
+            if not value.strip():
+                return []
+            # The email package's own header parser (the policy the message was
+            # read with): it reads comments
+            # ("Smith (Sales, EMEA) <s@x>"), trailing commas, groups and encoded
+            # names. getaddresses on the raw text returned nothing at all for
+            # such a field on Python 3.15 (strict), and the recipients were lost.
+            try:
+                addresses = email_policy.default.header_factory(name, value).addresses
+            except RecursionError as exc:
+                raise DraftUnreadable(f"This draft's {name} cannot be read back") from exc
+            except (ValueError, IndexError, TypeError, AttributeError, HeaderParseError) as exc:
+                raise DraftUnreadable(f"This draft's {name} cannot be read back") from exc
+            out = []
+            for a in addresses:
+                display = " ".join(str(a.display_name).split())
+                spec = str(a.addr_spec).strip()
+                if a.domain:
+                    out.append(f"{display} <{spec}>" if display else spec)
+                elif display or spec:
+                    # Unfinished ("carol"): kept as written, so the editor shows
+                    # it and refuses it, rather than sending to fewer people. No
+                    # quotes: a stray one would merge it with the next entry.
+                    out.append(" ".join(p for p in (display, spec) if p).replace('"', ""))
+            return out
+
+        # Only ids a reply may carry: anything else would make sending fail.
+        def ids(value: str) -> list[str]:
+            return [f"<{t}>" for t in _BRACKETED.findall(value) if _usable_id(t)]
+
+        # Every part is the body or a file, never neither: the files are those
+        # Forward would attach (mime.list_attachments, an "inline" CSV from
+        # Apple Mail included), and the body is the text the sender wrote.
+        files = mime.list_attachments(raw)
+        listed = {f["index"] for f in files}
+        text, markup = "", ""
+        for index, part, inside in mime.iter_parts(raw):
+            if inside or part.is_multipart() or index in listed:
+                continue
+            kind = part.get_content_type()
+            if kind == "text/plain" and not text:
+                text = mime.part_text(part)
+            elif kind == "text/html" and not markup:
+                markup = mime.part_text(part)
+        if not text.strip() and markup:
+            text = html_to_text(markup[: QUOTABLE_TEXT * 4], lines=True)[:QUOTABLE_TEXT]
+
+        parent = ids(header("In-Reply-To"))
+        chain = ids(header("References"))[-MAX_REFERENCES:]
+        return {
+            "id": message_id,
+            "to": people("To"),
+            "cc": people("Cc"),
+            "bcc": people("Bcc"),
+            # One line: a U+2028 or an encoded CR in a draft's subject could
+            # not be sent, and the editor would not show why.
+            "subject": " ".join(found["messages"][0]["subject"].splitlines()),
+            "body": text,
+            "in_reply_to": parent[0] if parent else None,
+            "references": " ".join(chain) or None,
+            "has_attachment": bool(files),
+            "source": self._draft_source(message_id),
+        }
+
+    def _draft_source(self, message_id: str) -> str:
+        """The view to move a draft out of: its account's Drafts folder, or the
+        folder that actually holds it (another client may keep drafts in a
+        folder of its own, and a move from Drafts would find nothing)."""
+        drafts = role_folder(self.account, "drafts")
+        root = self.nm.mail_dir
+        held: set[str] = set()
+        for m in self.nm.show(
+            id_query(message_id), entire_thread=False, body=False, include_html=False
+        ):
+            files = m.get("filename") or []
+            for f in files if isinstance(files, list) else [files]:
+                try:
+                    rel = Path(f).relative_to(root)
+                except ValueError:
+                    continue
+                if len(rel.parts) >= 3:
+                    held.add("/".join(rel.parts[:-2]))
+        if not held or (drafts and drafts in held):
+            return "drafts"
+        return f"folder:{sorted(held)[0]}"
+
     def raw_bytes(self, message_id: str) -> bytes:
         validate_message_id(message_id)
         return self.nm.raw(message_id)
@@ -783,6 +901,13 @@ QUOTABLE_TEXT = 500_000  # characters of an HTML-only body offered as text
 # "<@@@..." header and froze the server for its length (round-5 review).
 _BRACKETED = re.compile(r"<([^<>]*)>")
 MAX_REFERENCES = 20
+DRAFT_HEADER = 20_000  # characters of a draft's To, Cc or Bcc read back
+
+
+class DraftUnreadable(ValueError):
+    """A draft that cannot be continued in the editor (answered as a 400)."""
+
+
 MAX_ID_LENGTH = 250  # longer ones would put References lines past RFC 5322's 998
 
 

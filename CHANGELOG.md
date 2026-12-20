@@ -4,7 +4,41 @@ All notable changes to metomail are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.4.0] - 2026-12-20
+
+AI agents can now use your mail through metomail, with a token per agent and
+permissions you choose.
+
+### Added
+
+- An MCP endpoint at `/mcp` for Claude Code, Codex and other MCP clients
+  ([docs/agents.md](docs/agents.md)). Tools: `list_accounts`, `search_mail`
+  (Gmail's syntax, on the local index), `read_conversation`, `list_labels`;
+  with permission `update_conversations`, `apply_labels`, `create_draft`
+  and `send_message`. Every tool result built from mail says it is data
+  written by others, and the server's instructions tell the agent to act
+  only on what the user asked and to prefer drafts.
+- Agent tokens in **Settings → Agents**: one per agent, shown once, stored as
+  a SHA-256, with an expiry (30 days, 90, a year or never) and a last-used
+  date; revoking ends access with the next request. Creating one takes the
+  login password, and changing the password revokes them all. Search and
+  read are always allowed; organize, drafts and send are separate
+  permissions, send off by default. No token can delete forever, change
+  settings or accounts, or manage tokens. The same token works on a listed
+  set of HTTP API endpoints for scripts.
+- Drafts on the server: an agent's drafts are saved to the account's Drafts
+  folder over IMAP, and **Edit draft** opens a saved draft in the editor
+  (on accounts that can send), with its attachments; once it is sent, the
+  draft goes to Trash.
+- The source of the metomail.com site (`site/`), built into a static
+  `_site/` by `scripts/build-site` from the README's own screenshots and
+  figures, and published to https://metomail.com by GitHub Pages
+  (`.github/workflows/site.yml`) on each push to `main`.
+- Browser tests for getting around the mailbox (`tests/e2e/specs/navigation.spec.ts`):
+  the keyboard shortcuts, Back and Forward between views and out of a
+  conversation, a reload, the label picker, and the phone's drawer; and for
+  agents (`agents.spec.ts`): a token from Settings used over MCP, and an
+  agent's draft continued and sent by a person.
 
 ### Changed
 
@@ -17,15 +51,13 @@ All notable changes to metomail are documented here. The format follows
   toolbar, toast and menus. No change in behaviour; `docs/architecture.md`
   maps the modules.
 
-### Added
+### Fixed
 
-- The source of the metomail.com site (`site/`), built into a static
-  `_site/` by `scripts/build-site` from the README's own screenshots and
-  figures, and published to https://metomail.com by GitHub Pages
-  (`.github/workflows/site.yml`) on each push to `main`.
-- Browser tests for getting around the mailbox (`tests/e2e/specs/navigation.spec.ts`):
-  the keyboard shortcuts, Back and Forward between views and out of a
-  conversation, a reload, the label picker, and the phone's drawer.
+- Primary buttons (Send, Sign in, Create token…) and calendar dates had white
+  text on light blue (2.1:1) in dark mode, and with the theme on auto they
+  did not follow the system's dark mode at all.
+- On phones the Settings tabs did not fit: Security was cut off and the
+  strip could shrink to a sliver; the tabs now scroll sideways.
 
 ## [1.3.0] - 2026-12-18
 

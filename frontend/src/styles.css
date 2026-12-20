@@ -18,6 +18,8 @@
   --text-snippet: #5f6368;
   --accent: #1a73e8;
   --accent-hover: #1557b0;
+  /* Text on an accent fill (primary buttons). */
+  --on-accent: #ffffff;
   --border: #e0e0e0;
   --border-subtle: #f0f0f0;
   --tag-bg: #e8eaed;
@@ -47,6 +49,7 @@
   --text-snippet: #9aa0a6;
   --accent: #8ab4f8;
   --accent-hover: #aecbfa;
+  --on-accent: #1a1a1a;
   --border: #3c4043;
   --border-subtle: #333539;
   --tag-bg: #333539;
@@ -74,6 +77,7 @@
     --text-snippet: #9aa0a6;
     --accent: #8ab4f8;
     --accent-hover: #aecbfa;
+    --on-accent: #1a1a1a;
     --border: #3c4043;
     --border-subtle: #333539;
     --tag-bg: #333539;
@@ -895,7 +899,7 @@ html, body, #root {
   padding: 8px 12px;
   border-radius: var(--radius);
   background: var(--accent);
-  color: white;
+  color: var(--on-accent);
   line-height: 1;
 }
 
@@ -1064,6 +1068,10 @@ html, body, #root {
   color: var(--text-primary);
   border-color: var(--text-muted);
   box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+}
+.msg-reply-btn:disabled {
+  opacity: 0.55; cursor: default; background: transparent; color: var(--text-secondary);
+  border-color: var(--border); box-shadow: none;
 }
 
 /* ===== Attachments ===== */
@@ -1510,7 +1518,7 @@ html, body, #root {
   width: 100%;
   padding: 12px;
   background: var(--accent);
-  color: white;
+  color: var(--on-accent);
   border: none;
   border-radius: var(--radius);
   font-size: 15px;
@@ -1776,7 +1784,7 @@ html, body, #root {
   padding: 0 24px;
   height: 36px;
   background: var(--accent);
-  color: white;
+  color: var(--on-accent);
   border: none;
   border-radius: 18px;
   font-size: 14px;
@@ -2120,6 +2128,9 @@ html, body, #root {
   display: flex;
   border-bottom: 1px solid var(--border);
   padding: 0 12px;
+  /* The body scrolls, not this: as a sideways scroller (phones) it has no
+     minimum height, and a long tab squeezed it to 9 px. */
+  flex-shrink: 0;
 }
 
 .settings-tab {
@@ -2305,7 +2316,7 @@ html, body, #root {
   gap: 4px;
   padding: 8px 16px;
   background: var(--accent);
-  color: white;
+  color: var(--on-accent);
   border: none;
   border-radius: 6px;
   cursor: pointer;
@@ -2500,13 +2511,14 @@ button.msg-to-line { width: auto; padding: 0; }
   cursor: pointer;
   border: 1px solid transparent;
 }
-.btn-primary { background: var(--accent); color: #fff; }
-[data-theme="dark"] .btn-primary { color: #1a1a1a; }
+/* White on the dark themes' light blue was 2.1:1, and with the theme on auto
+   (dark from the system) the dark text was missing: --on-accent covers both. */
+.btn-primary { background: var(--accent); color: var(--on-accent); }
 .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
 .btn-secondary { background: transparent; color: var(--accent); border-color: var(--border); }
 .btn-secondary:hover:not(:disabled) { background: var(--bg-hover); }
 .btn-danger { background: transparent; color: var(--danger); border-color: var(--danger); }
-.btn-primary:disabled, .btn-secondary:disabled { opacity: 0.55; cursor: default; }
+.btn-primary:disabled, .btn-secondary:disabled, .btn-danger:disabled { opacity: 0.55; cursor: default; }
 .link-btn {
   display: inline-flex; align-items: center; gap: 4px; background: none; border: none;
   color: var(--accent); font: inherit; font-size: 13px; cursor: pointer; padding: 4px 0;
@@ -2736,3 +2748,48 @@ button.msg-to-line { width: auto; padding: 0; }
   .compose-dialog { inset: 0; width: auto; height: auto; max-height: none; border-radius: 0; }
 }
 .check { display: flex; align-items: center; gap: 8px; font-size: 13px; margin: 10px 0; color: var(--text-secondary); cursor: pointer; }
+
+/* Settings → Agents: access tokens for the MCP endpoint. Tokens and setups
+   are long unbroken strings: they wrap or scroll inside their own box so a
+   phone-wide dialog does not grow sideways. */
+.agent-scopes { border: none; margin: 10px 0; min-width: 0; }
+.agent-scopes legend { font-size: 13px; font-weight: 500; color: var(--text-secondary); margin-bottom: 2px; }
+.agent-scopes .check { align-items: flex-start; margin: 8px 0; line-height: 1.4; }
+.agent-scopes .check input { margin-top: 2px; flex-shrink: 0; accent-color: var(--accent); }
+.agent-scopes .check.fixed { cursor: default; }
+.agent-once { font-size: 13px; font-weight: 500; color: var(--text-primary); margin: 6px 0 4px; }
+.agent-copy { margin: 10px 0; font-size: 13px; }
+.agent-copy-label { display: block; color: var(--text-secondary); font-weight: 500; margin-bottom: 4px; }
+.agent-copy-row { display: flex; gap: 8px; align-items: flex-start; }
+.agent-copy-row > input, .agent-copy-row > textarea {
+  flex: 1; min-width: 0; font-family: 'Roboto Mono', monospace; font-size: 12px; line-height: 1.5;
+  padding: 8px 10px; border-radius: var(--radius-sm); border: 1px solid var(--border);
+  background: var(--bg-secondary); color: var(--text-primary);
+}
+/* Wrapped like a terminal: at any character, not after the hyphens in --header.
+   As tall as the setup where the browser can size a field to its content. */
+.agent-copy-row > textarea {
+  resize: vertical; white-space: pre-wrap; word-break: break-all; field-sizing: content; max-height: 320px;
+}
+.agent-copy-row > input:focus, .agent-copy-row > textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.agent-copy-row > .btn-secondary { flex-shrink: 0; padding: 6px 14px; font-size: 13px; }
+.agent-copy-note { min-height: 16px; margin-top: 2px; }
+.agent-tokens { list-style: none; }
+.agent-token { align-items: flex-start; gap: 12px; }
+.agent-token .settings-pref-info { min-width: 0; overflow-wrap: anywhere; }
+.agent-prefix { font-family: 'Roboto Mono', monospace; font-size: 12px; font-weight: 400; color: var(--text-muted); }
+.agent-token-facts { display: flex; flex-wrap: wrap; gap: 2px 14px; margin-top: 4px; font-size: 12px; color: var(--text-secondary); }
+.agent-token-facts > div { display: flex; gap: 4px; }
+.agent-token-facts dt { color: var(--text-muted); }
+.agent-token-facts dd { margin: 0; }
+.agent-token-facts dd.expired { color: var(--danger); font-weight: 500; }
+.agent-token > .btn-danger { flex-shrink: 0; padding: 6px 14px; font-size: 13px; }
+
+/* Five Settings tabs with icons take 522 px; a 390 px phone's dialog has 369,
+   which hid Security and Agents. Labels only there, and the strip scrolls
+   sideways rather than widen the dialog if a font is larger. */
+@media (max-width: 760px) {
+  .settings-tabs { padding: 0 4px; overflow-x: auto; scrollbar-width: none; }
+  .settings-tab { padding: 10px 9px; flex-shrink: 0; }
+  .settings-tab .material-icons-outlined { display: none; }
+}

@@ -44,6 +44,16 @@ controls, behind TLS when reachable from other devices.
   only be chosen with a one-time code printed to the server log.
 - *Stolen sessions.* Sessions are stored as hashes; changing the password
   ends all of them.
+- *Agents misled by mail* ([docs/agents.md](docs/agents.md)). An agent token
+  reaches a fixed list of endpoints, each needing a permission the owner
+  ticked; none reaches the session, settings, credentials, changes to
+  accounts, other tokens or "delete forever", and sending is off unless
+  granted. What the MCP tools return from mail is marked as data written by
+  others (the HTTP API returns plain JSON). Tokens are stored as hashes,
+  expire after the period chosen (or never, if chosen), and are revoked at
+  once; creating one takes the login password,
+  and changing the password revokes them all, so a stolen session cannot
+  leave a token behind.
 
 **What it does not defend against**
 
@@ -52,6 +62,12 @@ controls, behind TLS when reachable from other devices.
   because IMAP and SMTP need them in clear text. Protect the disk.
 - Running without TLS on an untrusted network.
 - A compromised mail provider.
+- An agent you allowed to send, talked by a message into sending something.
+  The marking helps a careful model; it does not bind one. Grant **Send**
+  only to an agent you watch.
+- An agent leaking what it reads through its own other tools (a browser, a
+  shell, another service). metomail limits what a token does in metomail,
+  not what the agent does elsewhere.
 
 ## Hardening checklist
 

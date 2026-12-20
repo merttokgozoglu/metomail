@@ -54,7 +54,7 @@ export default defineConfig({
     // Main flows change mail and settings: one worker, in order.
     {
       name: 'flows',
-      testMatch: /(flows|auth)\.spec\.ts$/,
+      testMatch: /(flows|auth|agents)\.spec\.ts$/,
       dependencies: ['setup'],
       use: { viewport: desktop, storageState: STORAGE_STATE },
     },

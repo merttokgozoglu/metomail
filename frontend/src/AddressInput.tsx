@@ -9,11 +9,15 @@ function tokenStart(value: string): number {
 }
 
 /** A display name as RFC 5322 allows it: quoted when it holds a comma, an @,
- *  brackets or other specials. Unquoted, "Doe, John" split into two
- *  recipients and "Bob [Sales]" made the server drop the whole field. */
+ *  brackets, a quote or other specials, with its quotes and backslashes
+ *  escaped. Unquoted, "Doe, John" split into two recipients and "Bob
+ *  [Sales]" made the server drop the whole field. A name that comes quoted
+ *  already is read first, so it is not quoted twice. */
 export function quotedName(name: string): string {
-  const clean = name.replace(/["\\]/g, '').trim()
-  return /[()<>[\]:;@,.]/.test(clean) ? `"${clean}"` : clean
+  let clean = name.trim()
+  const quoted = clean.match(/^"((?:[^"\\]|\\.)*)"$/)
+  if (quoted) clean = quoted[1].replace(/\\(.)/g, '$1').trim()
+  return /[()<>[\]:;@,."\\]/.test(clean) ? `"${clean.replace(/["\\]/g, '\\$&')}"` : clean
 }
 
 /** The recipients in a field, one entry per person. Commas, semicolons (how
@@ -53,6 +57,24 @@ export function splitRecipients(value: string): string[] {
   }
   push()
   return out
+}
+
+/** Recipients as a field holds them, separated by commas, each display name
+ *  made safe by quotedName. Left as they came, a name with a stray quote
+ *  (Joe 12" Pizza) swallowed the recipients after it, and one with a comma
+ *  split in two. */
+export function joinRecipients(list: string[]): string {
+  return list.map(entry => {
+    const e = entry.trim()
+    // The last <address>: a name may hold brackets of its own.
+    const m = e.match(/^(.*?)\s*<([^<>]*)>\s*$/)
+    // No address (a draft left unfinished): its quotes go, so it stays one
+    // entry, which Send then names as not an address.
+    if (!m) return e.replace(/"/g, '').trim()
+    const name = quotedName(m[1])
+    const address = m[2].trim()
+    return name && name !== '""' ? `${name} <${address}>` : address
+  }).filter(Boolean).join(', ')
 }
 
 /** The address of one entry: inside its angle brackets, or the entry itself.

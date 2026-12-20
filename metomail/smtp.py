@@ -68,8 +68,9 @@ class Outgoing:
             for a in addresses
         )
 
-    def validate(self) -> None:
-        if not self.to:
+    def validate(self, draft: bool = False) -> None:
+        """Refuse what cannot be sent; a draft may still lack recipients."""
+        if not self.to and not draft:
             raise SendError("Add at least one recipient", "input")
         # Any line break the email package knows (also U+2028, NEL, a vertical
         # tab, which a replied-to subject can carry unseen): it raised a
@@ -162,7 +163,8 @@ def build(account: Account, out: Outgoing) -> EmailMessage:
     msg = EmailMessage()
     msg["From"] = account.from_header
     # Names went missing here: "Doe, John" was sent as john@acme.example.
-    msg["To"] = out.header(out.to)
+    if out.to:  # always, except in a draft that has no recipients yet
+        msg["To"] = out.header(out.to)
     if out.cc:
         msg["Cc"] = out.header(out.cc)
     msg["Subject"] = out.subject
@@ -192,6 +194,20 @@ def build(account: Account, out: Outgoing) -> EmailMessage:
                 continue
             maintype, subtype = "application", "octet-stream"
         msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=name)
+    return msg
+
+
+def build_draft(account: Account, out: Outgoing) -> EmailMessage:
+    """``out`` as a draft to store in the Drafts folder: what ``send`` would
+    send, with its Bcc kept (only the sender's own copy carries it)."""
+    out.validate(draft=True)
+    try:
+        msg = build(account, out)
+        if out.bcc:
+            msg["Bcc"] = out.header(out.bcc)
+        msg.as_bytes()  # whatever cannot be written fails here, not in the queue
+    except (ValueError, RecursionError) as exc:
+        raise SendError("The draft could not be put together", "input") from exc
     return msg
 
 

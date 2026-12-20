@@ -13,9 +13,9 @@
 <text x="242" y="98" font-size="12" font-weight="400" fill="#9198a1" text-anchor="start">427,000 messages</text>
 <rect x="452.5" y="0.5" width="209" height="115" rx="10" fill="#151b23" stroke="#3d444d"/>
 <rect x="468" y="18" width="4" height="34" rx="2" fill="#e76624"/>
-<text x="482" y="46" font-size="30" font-weight="600" fill="#e6edf3" text-anchor="start">628</text>
+<text x="482" y="46" font-size="30" font-weight="600" fill="#e6edf3" text-anchor="start">718</text>
 <text x="468" y="78" font-size="13" font-weight="400" fill="#e6edf3" text-anchor="start">tests on every change</text>
-<text x="468" y="98" font-size="12" font-weight="400" fill="#9198a1" text-anchor="start">62 of them in a real browser</text>
+<text x="468" y="98" font-size="12" font-weight="400" fill="#9198a1" text-anchor="start">68 of them in a real browser</text>
 <rect x="678.5" y="0.5" width="209" height="115" rx="10" fill="#151b23" stroke="#3d444d"/>
 <rect x="694" y="18" width="4" height="34" rx="2" fill="#338ced"/>
 <text x="708" y="46" font-size="30" font-weight="600" fill="#e6edf3" text-anchor="start">1</text>

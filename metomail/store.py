@@ -2,8 +2,8 @@
 
 Mail lives in Maildir and its index in notmuch; this file holds everything
 else the application decides for itself: the login password hash, sessions,
-accounts, per-label display settings, preferences and the queue of changes
-waiting to be pushed to IMAP servers.
+accounts, per-label display settings, preferences, agent tokens and the queue
+of changes waiting to be pushed to IMAP servers.
 
 SQLite rather than a directory of JSON files because every write here must be
 atomic, and a half-written settings file is how a mail client loses its
@@ -57,6 +57,16 @@ CREATE TABLE IF NOT EXISTS pending_ops (
     last_error TEXT
 );
 CREATE INDEX IF NOT EXISTS pending_ops_account ON pending_ops (account, id);
+CREATE TABLE IF NOT EXISTS agent_tokens (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    prefix     TEXT NOT NULL,
+    scopes     TEXT NOT NULL,
+    created    REAL NOT NULL,
+    expires    REAL,
+    last_used  REAL
+);
 """
 
 

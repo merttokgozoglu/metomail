@@ -120,9 +120,18 @@ class Auth:
     def set_password(self, password: str) -> None:
         if len(password) < MIN_PASSWORD_LENGTH:
             raise ValueError(f"Password must be at least {MIN_PASSWORD_LENGTH} characters")
+        changing = self.has_password
         self.store.set_meta("password_hash", hash_password(password))
-        # Every existing session was minted under the old password.
+        # Every existing session was minted under the old password, and so
+        # was every agent token: a password changed after a break-in must not
+        # leave the intruder a token. The first password (setup, also after
+        # running without sign-in) changes nothing anyone held.
         self.store.execute("DELETE FROM sessions")
+        if changing:
+            revoked = self.store.query("SELECT COUNT(*) AS n FROM agent_tokens")[0]["n"]
+            self.store.execute("DELETE FROM agent_tokens")
+            if revoked:
+                log.info("New password: %d agent tokens revoked", revoked)
         self.store.delete_meta("setup_token")
 
     def check_password(self, password: str) -> bool:

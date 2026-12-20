@@ -5,15 +5,19 @@ import type { Account } from './api'
 import { formatSize } from './util'
 
 export interface ComposeData {
-  mode: 'compose' | 'reply' | 'reply-all' | 'forward'
+  /** draft: continuing a draft saved in the account's Drafts folder. */
+  mode: 'compose' | 'reply' | 'reply-all' | 'forward' | 'draft'
   to?: string
   cc?: string
+  bcc?: string
   subject?: string
   body?: string
   in_reply_to?: string
   references?: string
   forwardFrom?: string // message id whose attachments are forwarded
   original?: string // the message replied to or forwarded: its draft is its own
+  draftId?: string // the server draft being continued: moved to Trash once this is sent
+  draftSource?: string // the view it is moved from ("drafts", or "folder:<name>")
   seq?: number // which opening of the dialog: a new one starts from scratch
 }
 
@@ -24,7 +28,7 @@ interface Props {
   onSent: (refused: string[]) => void
 }
 
-const TITLES = { compose: 'New message', reply: 'Reply', 'reply-all': 'Reply all', forward: 'Forward' }
+const TITLES = { compose: 'New message', reply: 'Reply', 'reply-all': 'Reply all', forward: 'Forward', draft: 'Draft' }
 const ADDRESS = /^[^@\s<>",;:]+@[^@\s<>",;:]+\.[^@\s<>",;:]+$/
 const MAX_ATTACHMENTS = 25 * 1024 * 1024 // the server's limit (smtp.MAX_ATTACHMENTS)
 
@@ -43,26 +47,31 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
   // One draft per new message, and one per reply or forward of a message, so
   // closing a half-written reply (Escape, ×) keeps it like a new message.
   // Keyed on the message itself: the subject made two forwards of different
-  // messages with one subject resume each other (compose audit).
+  // messages with one subject resume each other (compose audit). A server
+  // draft's local copy is keyed on that draft: two replies saved to the same
+  // message are two drafts.
   const draftKey = data.mode === 'compose'
     ? `metomail-draft-${account.id}`
-    : `metomail-draft-${account.id}-${data.mode}-${data.in_reply_to ?? data.original ?? data.forwardFrom ?? data.subject ?? ''}`
-  // A signature typed with its own "-- " line got the separator twice.
+    : data.mode === 'draft'
+      ? `metomail-draft-${account.id}-draft-${data.draftId ?? ''}`
+      : `metomail-draft-${account.id}-${data.mode}-${data.in_reply_to ?? data.original ?? data.forwardFrom ?? data.subject ?? ''}`
+  // A signature typed with its own "-- " line got the separator twice. A
+  // saved draft is continued as it was written, without one put above it.
   const own = (account.signature ?? '').replace(/^[ \t]*--[ \t]*(\r?\n|$)/, '')
-  const signature = own.trim() ? `\n\n-- \n${own}` : ''
+  const signature = own.trim() && data.mode !== 'draft' ? `\n\n-- \n${own}` : ''
   // Resume a local draft, so a closed dialog or tab does not lose it.
   const [draft] = useState(() => loadDraft(draftKey))
   const [initial] = useState(() => ({
-    to: data.to ?? '', cc: data.cc ?? '', subject: data.subject ?? '',
+    to: data.to ?? '', cc: data.cc ?? '', bcc: data.bcc ?? '', subject: data.subject ?? '',
     body: signature + (data.body ?? ''),
   }))
   const [to, setTo] = useState(draft?.to ?? data.to ?? '')
   const [cc, setCc] = useState(draft?.cc ?? data.cc ?? '')
-  const [bcc, setBcc] = useState(draft?.bcc ?? '')
+  const [bcc, setBcc] = useState(draft?.bcc ?? data.bcc ?? '')
   const [subject, setSubject] = useState(draft?.subject ?? data.subject ?? '')
   const [body, setBody] = useState(draft?.body ?? (signature + (data.body ?? '')))
   const [showCc, setShowCc] = useState(!!(draft?.cc || data.cc))
-  const [showBcc, setShowBcc] = useState(!!draft?.bcc)
+  const [showBcc, setShowBcc] = useState(!!(draft?.bcc || data.bcc))
   const [files, setFiles] = useState<File[]>([])
   // Files cannot be kept with a closed draft: the ones it had are named, so
   // it does not go out without them (the text came back, the files did not).
@@ -84,7 +93,7 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
 
   const saveDraft = useCallback(() => {
     const names = [...reattach, ...files.filter(f => !forwarded.current.has(f)).map(f => f.name)]
-    const changed = to !== initial.to || cc !== initial.cc || bcc !== '' ||
+    const changed = to !== initial.to || cc !== initial.cc || bcc !== initial.bcc ||
       subject !== initial.subject || body.trim() !== initial.body.trim() || names.length > 0
     try {
       if (changed) localStorage.setItem(draftKey, JSON.stringify({ to, cc, bcc, subject, body, files: names }))
@@ -104,12 +113,13 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
   useEffect(() => () => { if (!finished.current) latestSave.current() }, [])
 
   useEffect(() => {
-    if (data.mode === 'compose' || data.mode === 'forward') firstField.current?.focus()
-    else {
+    if (data.mode === 'compose' || data.mode === 'forward' || (data.mode === 'draft' && !data.to)) {
+      firstField.current?.focus()
+    } else {
       bodyRef.current?.focus()
       bodyRef.current?.setSelectionRange(0, 0)
     }
-  }, [data.mode])
+  }, [data.mode, data.to])
 
   useEffect(() => {
     if (!data.forwardFrom) return
@@ -284,7 +294,9 @@ export function ComposeDialog({ account, data, onClose, onSent }: Props) {
                  setReattach(r => r.filter(n => !picked.some(f => f.name === n)))
                }} />
         <div style={{ flex: 1 }} />
-        <button className="compose-action-btn" title="Discard" disabled={sending}
+        {/* For a continued draft this drops the edits made here; the draft in Drafts stays. */}
+        <button className="compose-action-btn" title={data.mode === 'draft' ? 'Discard changes' : 'Discard'}
+                disabled={sending}
                 onClick={() => { finished.current = true; localStorage.removeItem(draftKey); onClose() }}>
           <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 20 }}>delete</span>
         </button>

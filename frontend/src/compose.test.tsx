@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // What Compose, Reply and Forward put in a message (compose-and-send audit,
 // December 2026).
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Account, Message, ThreadDetail } from './api'
 
@@ -13,7 +13,7 @@ vi.mock('./api', async importOriginal => {
     subscribeSync: vi.fn(() => () => {}), googleReturn: vi.fn(() => null), sidebar: vi.fn(),
     listThreads: vi.fn(), snippets: vi.fn(), getThread: vi.fn(), getMessage: vi.fn(), act: vi.fn(),
     attachments: vi.fn(), addresses: vi.fn(), send: vi.fn(), translate: vi.fn(),
-    replyReferences: vi.fn(),
+    replyReferences: vi.fn(), getDraft: vi.fn(),
   }
 })
 
@@ -171,9 +171,9 @@ function message(over: Partial<Message>): Message {
   }
 }
 
-async function openThread(messages: Message[]) {
+async function openThread(messages: Message[], account: Account = ACCOUNT) {
   const detail: ThreadDetail = { thread_id: '0000000000000001', subject: messages[0].subject, tags: [], messages }
-  m.listAccounts.mockResolvedValue([ACCOUNT])
+  m.listAccounts.mockResolvedValue([account])
   m.serverConfig.mockResolvedValue({ version: 'x', auth_enabled: false, translation: { enabled: false, host: null }, sync_interval: 60 })
   m.getPreferences.mockResolvedValue({ conversation_view: true, page_size: 50 } as api.Preferences)
   m.allowedImages.mockResolvedValue({ domains: [], senders: [] })
@@ -193,7 +193,8 @@ async function openThread(messages: Message[]) {
     return r
   })
   fireEvent.click(row)
-  await screen.findAllByText(/^Reply$/)
+  if (account.smtp) await screen.findAllByText(/^Reply$/)
+  else await waitFor(() => { if (!document.querySelector('.msg-expanded')) throw new Error('not open yet') })
 }
 
 async function click(label: RegExp) {
@@ -563,5 +564,268 @@ describe('Signatures', () => {
       cleanup()
       localStorage.clear()
     }
+  })
+})
+
+// --- continuing a draft saved in Drafts (by an agent) ---------------------------------------
+
+describe('A draft from the Drafts folder', () => {
+  const DRAFT: api.ServerDraft = {
+    id: 'd1@example.com', to: ['Bob <bob@example.org>', 'Doe, John <john@example.org>'],
+    cc: ['carol@example.net'], bcc: ['boss@example.com'], subject: 'Re: Q4 plan',
+    body: 'Hi Bob,\n\nThe plan works for me.', in_reply_to: '<c@example.org>',
+    references: '<a@example.org> <c@example.org>', has_attachment: false, source: 'drafts',
+  }
+  const draftMessage = (over: Partial<Message> = {}) =>
+    message({ id: DRAFT.id, sender: addr(ME, 'Ada'), from: `Ada <${ME}>`, tags: ['draft'],
+              subject: 'Re: Q4 plan', body_text: 'Hi Bob,', ...over })
+  const editButtons = () => [...document.querySelectorAll('.msg-reply-btn')].filter(b => b.textContent?.endsWith('Edit draft'))
+  const trashCalls = () => m.act.mock.calls.filter(c => c[1] === 'trash')
+  const field = (id: string) => document.getElementById(id) as HTMLInputElement
+  const toast = () => document.querySelector('.undo-toast > span')?.textContent ?? ''
+  const moved = (n: number) => async (_a: string, action: string) =>
+    ({ ok: true, messages: action === 'trash' ? n : 0, skipped: 0 })
+
+  async function editDraft() {
+    fireEvent.click(editButtons()[0])
+    await screen.findByRole('dialog', { name: 'Draft' })
+  }
+
+  it('offers Edit draft on draft messages only, and only where Reply is offered', async () => {
+    await openThread([message({ id: 'a@example.org', tags: ['unread'] }), draftMessage()])
+    expect(document.querySelectorAll('.msg-expanded').length).toBe(2)
+    expect(editButtons()).toHaveLength(1)
+    expect(editButtons()[0].closest('.msg-card')?.textContent).toContain('Hi Bob,')
+    cleanup()
+
+    await openThread([draftMessage()], { ...ACCOUNT, smtp: null })
+    expect(editButtons()).toHaveLength(0)
+    expect(screen.queryByText(/^Reply$/)).toBeNull()
+  })
+
+  it('opens with the fields saved in the draft, as it was written, and sends them threaded', async () => {
+    m.getDraft.mockResolvedValue(DRAFT)
+    await openThread([draftMessage()], { ...ACCOUNT, signature: 'Ada\nACME' })
+    m.act.mockImplementation(moved(1))   // after openThread, which sets its own
+    await editDraft()
+    expect(m.getDraft).toHaveBeenCalledWith('ada', DRAFT.id)
+    expect(toField().value).toBe('Bob <bob@example.org>, "Doe, John" <john@example.org>')
+    expect(field('compose-cc').value).toBe('carol@example.net')
+    expect(field('compose-bcc').value).toBe('boss@example.com')
+    expect(field('compose-subject').value).toBe('Re: Q4 plan')
+    expect(body().value).toBe('Hi Bob,\n\nThe plan works for me.')   // no signature put above it
+
+    fireEvent.change(body(), { target: { value: 'Hi Bob,\n\nThe plan works for me. Friday?' } })
+    fireEvent.click(screen.getByText('Send'))
+    await waitFor(() => expect(m.send).toHaveBeenCalled())
+    const sent = m.send.mock.calls[0][1]
+    expect(sent.to).toEqual(['Bob <bob@example.org>', '"Doe, John" <john@example.org>'])
+    expect(sent.cc).toEqual(['carol@example.net'])
+    expect(sent.bcc).toEqual(['boss@example.com'])
+    expect(sent.body).toBe('Hi Bob,\n\nThe plan works for me. Friday?')
+    expect(sent.in_reply_to).toBe('<c@example.org>')
+    expect(sent.references).toBe('<a@example.org> <c@example.org>')
+  })
+
+  it('once sent, moves that draft from where it is to Trash and leaves its conversation', async () => {
+    m.getDraft.mockResolvedValue({ ...DRAFT, source: 'folder:Brouillons' })
+    await openThread([draftMessage()])
+    m.act.mockImplementation(moved(1))
+    await editDraft()
+    expect(trashCalls()).toHaveLength(0)
+    fireEvent.click(screen.getByText('Send'))
+    await waitFor(() => expect(trashCalls()).toHaveLength(1))
+    expect(trashCalls()[0]).toEqual(['ada', 'trash', { thread_ids: [], message_ids: [DRAFT.id] }, undefined,
+                                     'folder:Brouillons'])
+    expect(m.act.mock.invocationCallOrder[m.act.mock.calls.indexOf(trashCalls()[0])])
+      .toBeGreaterThan(m.send.mock.invocationCallOrder[0])
+    await waitFor(() => expect(toast()).toContain('Message sent'))
+    expect(toast()).not.toContain('Trash')
+    expect(screen.queryByRole('dialog')).toBeNull()
+    await waitFor(() => expect(document.querySelector('.thread-detail')).toBeNull())
+  })
+
+  it('a draft that could not be moved is reported after "sent", never as a failed send', async () => {
+    m.getDraft.mockResolvedValue(DRAFT)
+    await openThread([draftMessage()])
+    m.act.mockImplementation(async (_a: string, action: string) => {
+      if (action === 'trash') throw new Error('Cannot reach the metomail server')
+      return { ok: true, messages: 0, skipped: 0 }
+    })
+    await editDraft()
+    fireEvent.click(screen.getByText('Send'))
+    await waitFor(() => expect(toast()).toContain('could not be moved to Trash'))
+    expect(toast()).toBe('Message sent. Its draft could not be moved to Trash: Cannot reach the metomail server')
+    expect(screen.queryByRole('dialog')).toBeNull()       // no error left in a dialog
+    expect(document.querySelector('.thread-detail')).not.toBeNull()   // the draft is still there
+
+    // Moved nothing (it was no longer in Drafts): said the same way.
+    cleanup()
+    await openThread([draftMessage()])
+    m.act.mockImplementation(moved(0))
+    await editDraft()
+    fireEvent.click(screen.getByText('Send'))
+    await waitFor(() => expect(toast()).toBe('Message sent. Its draft could not be moved to Trash.'))
+  })
+
+  it('closing or discarding changes leaves the server draft alone', async () => {
+    m.getDraft.mockResolvedValue(DRAFT)
+    await openThread([draftMessage()])
+    await editDraft()
+    // Untouched (its Bcc included), nothing is kept: the server's copy is the draft.
+    fireEvent.click(screen.getByLabelText('Close'))
+    expect(localStorage.getItem(`metomail-draft-ada-draft-${DRAFT.id}`)).toBeNull()
+    await editDraft()
+    fireEvent.change(body(), { target: { value: 'changed my mind' } })
+    fireEvent.click(screen.getByLabelText('Close'))
+    await editDraft()
+    expect(body().value).toBe('changed my mind')         // its local copy is resumed
+    fireEvent.click(screen.getByTitle('Discard changes'))
+    await editDraft()
+    expect(body().value).toBe(DRAFT.body)
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
+    await act(async () => {})
+    expect(trashCalls()).toHaveLength(0)
+    expect(m.send).not.toHaveBeenCalled()
+  })
+
+  it('keeps a local copy per draft: two drafts in one conversation do not share one', async () => {
+    const other = { ...DRAFT, id: 'd2@example.com', body: 'Second draft' }
+    m.getDraft.mockImplementation(async (_a: string, id: string) => id === other.id ? other : DRAFT)
+    await openThread([draftMessage({ tags: ['draft', 'unread'] }), draftMessage({ id: other.id, body_text: 'Second draft' })])
+    expect(editButtons()).toHaveLength(2)
+    fireEvent.click(editButtons()[0])
+    await screen.findByRole('dialog', { name: 'Draft' })
+    fireEvent.change(body(), { target: { value: 'edits to the first' } })
+    fireEvent.click(screen.getByLabelText('Close'))
+    fireEvent.click(editButtons()[1])
+    await screen.findByRole('dialog', { name: 'Draft' })
+    expect(body().value).toBe('Second draft')
+    expect(localStorage.getItem(`metomail-draft-ada-draft-${DRAFT.id}`)).toContain('edits to the first')
+  })
+
+  it('waits for the message being written, like Reply', async () => {
+    m.getDraft.mockResolvedValue(DRAFT)
+    await openThread([draftMessage()])
+    fireEvent.click(screen.getByText('Compose').closest('button') as HTMLButtonElement)
+    await screen.findByRole('dialog', { name: 'New message' })
+    fireEvent.click(editButtons()[0])
+    expect(await screen.findByText(/Send or close the message you are writing first/)).toBeTruthy()
+    expect(m.getDraft).not.toHaveBeenCalled()
+    expect(document.querySelectorAll('[role="dialog"]').length).toBe(1)
+    expect(screen.getByRole('dialog').getAttribute('aria-label')).toBe('New message')
+  })
+
+  it('is not offered for a draft in Trash or Spam', async () => {
+    await openThread([draftMessage({ id: 'gone@example.com', tags: ['draft', 'deleted', 'unread'] }),
+                      draftMessage({ id: 'junk@example.com', tags: ['draft', 'spam', 'unread'] }),
+                      draftMessage()])
+    expect(document.querySelectorAll('.msg-expanded').length).toBe(3)
+    expect(editButtons()).toHaveLength(1)
+    expect(editButtons()[0].closest('.msg-card')).toBe(document.querySelectorAll('.msg-card')[2])
+  })
+
+  it('is off while its draft is being opened, is open, is sending, and once it was sent', async () => {
+    let answer: (d: api.ServerDraft) => void = () => {}
+    m.getDraft.mockImplementation(() => new Promise(res => { answer = res }))
+    let finish: (v: { message_id: string }) => void = () => {}
+    m.send.mockImplementation(() => new Promise(res => { finish = res }))
+    await openThread([draftMessage()])
+    m.act.mockImplementation(moved(0))   // the move fails: the draft stays in Drafts
+    const button = () => editButtons()[0] as HTMLButtonElement
+    fireEvent.click(button())
+    await act(async () => {})
+    expect(button().disabled).toBe(true)
+    fireEvent.click(button())
+    expect(m.getDraft).toHaveBeenCalledTimes(1)
+    await act(async () => { answer(DRAFT) })
+    await screen.findByRole('dialog', { name: 'Draft' })
+    expect(button().disabled).toBe(true)
+    fireEvent.click(screen.getByText('Send'))
+    await waitFor(() => expect(m.send).toHaveBeenCalled())
+    expect(button().disabled).toBe(true)
+    await act(async () => { finish({ message_id: '<x@example.com>' }) })
+    await waitFor(() => expect(toast()).toContain('could not be moved to Trash'))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    // Still in Drafts, but sent: not offered again.
+    expect(button().disabled).toBe(true)
+    fireEvent.click(button())
+    expect(m.getDraft).toHaveBeenCalledTimes(1)
+  })
+
+  it('a draft that could not be opened can be tried again', async () => {
+    m.getDraft.mockRejectedValueOnce(new Error('Cannot reach the metomail server')).mockResolvedValue(DRAFT)
+    await openThread([draftMessage()])
+    fireEvent.click(editButtons()[0])
+    await waitFor(() => expect(toast()).toContain('Cannot reach'))
+    expect((editButtons()[0] as HTMLButtonElement).disabled).toBe(false)
+    await editDraft()
+  })
+
+  it("brings the draft's files along, and Send waits for them as for a forward", async () => {
+    m.getDraft.mockResolvedValue({ ...DRAFT, has_attachment: true })
+    m.attachments.mockResolvedValue([PDF])
+    let download: (r: Response) => void = () => {}
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(res => { download = res })))
+    await openThread([draftMessage({ has_attachment: true })])
+    await editDraft()
+    await waitFor(() => expect(m.attachments).toHaveBeenCalledWith('ada', DRAFT.id))
+    expect(sendButton().disabled).toBe(true)
+    expect(sendButton().textContent).toBe('Attaching…')
+    await act(async () => { download(new Response('%PDF', { status: 200 })) })
+    await waitFor(() => expect(sendButton().disabled).toBe(false))
+    expect(within(screen.getByRole('dialog')).getByText('contract.pdf')).toBeTruthy()
+    fireEvent.click(sendButton())
+    await waitFor(() => expect(m.send).toHaveBeenCalled())
+    expect(m.send.mock.calls[0][2].map(f => f.name)).toEqual(['contract.pdf'])
+  })
+
+  it('says why a draft cannot be opened', async () => {
+    m.getDraft.mockRejectedValue(new api.ApiError('This message is not a draft', 404))
+    await openThread([draftMessage()])
+    fireEvent.click(editButtons()[0])
+    await waitFor(() => expect(toast()).toContain('This message is not a draft'))
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+})
+
+describe('Recipients put back in a field', () => {
+  // What the server does with an entry (smtp.parse_recipients and _unquote).
+  const serverReads = (entry: string) => {
+    const at = entry.lastIndexOf('<')
+    if (at < 0) return { name: '', address: entry }
+    let name = entry.slice(0, at).trim()
+    if (name.length > 1 && name.startsWith('"') && name.endsWith('"')) name = name.slice(1, -1).replace(/\\(.)/g, '$1')
+    return { name, address: entry.slice(at + 1, entry.lastIndexOf('>')).trim() }
+  }
+
+  it('stay one recipient each, with every character of their names', async () => {
+    const { addressOf, joinRecipients, splitRecipients } = await import('./AddressInput')
+    const people = [
+      ['Joe 12" Pizza', 'j@x.com'], ['Alice', 'a@x.com'], ['Doe, John', 'john@x.org'], ['Bob [Sales]', 'b@x.org'],
+      ['A <b> C', 'c@x.org'], ['back\\slash', 's@x.org'], ['say "hi", <me>', 'm@x.org'], ['Ada Lovelace', 'ada@x.org'],
+    ]
+    const field = joinRecipients([...people.map(([n, a]) => `${n} <${a}>`), '"Doe, Jane" <jane@x.org>',
+                                  'plain@x.org', '<bare@x.org>'])
+    expect(field).toBe('"Joe 12\\" Pizza" <j@x.com>, Alice <a@x.com>, "Doe, John" <john@x.org>, ' +
+                       '"Bob [Sales]" <b@x.org>, "A <b> C" <c@x.org>, "back\\\\slash" <s@x.org>, ' +
+                       '"say \\"hi\\", <me>" <m@x.org>, Ada Lovelace <ada@x.org>, "Doe, Jane" <jane@x.org>, ' +
+                       'plain@x.org, bare@x.org')
+    const entries = splitRecipients(field)
+    expect(entries.map(addressOf)).toEqual([...people.map(([, a]) => a), 'jane@x.org', 'plain@x.org', 'bare@x.org'])
+    expect(entries.slice(0, people.length).map(serverReads)).toEqual(people.map(([name, address]) => ({ name, address })))
+    expect(serverReads(entries[people.length]).name).toBe('Doe, Jane')   // quoted already: not quoted twice
+  })
+
+  it('an entry without an address loses its quotes, so it cannot swallow the next one', async () => {
+    const { addressOf, joinRecipients, splitRecipients } = await import('./AddressInput')
+    const field = joinRecipients(['Joe 12" Pizza', 'Alice <a@x.com>'])
+    expect(field).toBe('Joe 12 Pizza, Alice <a@x.com>')
+    expect(splitRecipients(field).map(addressOf)).toEqual(['Joe 12 Pizza', 'a@x.com'])
+  })
+
+  it('a suggestion with a quote in its name keeps it, escaped', async () => {
+    const { withSuggestion } = await import('./AddressInput')
+    expect(withSuggestion('', { name: 'Joe 12" Pizza', address: 'j@x.com' })).toBe('"Joe 12\\" Pizza" <j@x.com>, ')
   })
 })

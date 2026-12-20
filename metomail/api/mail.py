@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+from email.message import EmailMessage
 from typing import Any
 from urllib.parse import quote
 
@@ -18,12 +19,15 @@ from metomail.maildir import role_folder
 from metomail.mime import INLINE_IMAGE_TYPES
 from metomail.notmuch import id_query
 from metomail.query import MAX_QUERY_LENGTH
+from metomail.service import AccountService
 from metomail.translate import TranslateError
 
 router = APIRouter(tags=["mail"])
 log = logging.getLogger("metomail.api")
 
 MAX_SELECTION = 10_000
+# Actions an agent token may never take, whatever its scopes.
+AGENTS_REFUSED = {"delete_forever"}
 
 
 class Selection(BaseModel):
@@ -57,6 +61,16 @@ class LabelRenameBody(BaseModel):
 
 class LabelNameBody(BaseModel):
     name: str
+
+
+class DraftBody(BaseModel):
+    to: list[str] = Field(default_factory=list, max_length=100)
+    cc: list[str] = Field(default_factory=list, max_length=100)
+    bcc: list[str] = Field(default_factory=list, max_length=100)
+    subject: str = Field(default="", max_length=998)
+    body: str = Field(default="", max_length=1_000_000)
+    in_reply_to: str | None = Field(default=None, max_length=998)
+    references: str | None = Field(default=None, max_length=20_000)
 
 
 class TranslateBody(BaseModel):
@@ -204,33 +218,58 @@ def addresses(account_id: str, request: Request, q: str = "") -> dict[str, Any]:
 def action(account_id: str, body: ActionBody, request: Request) -> dict[str, Any]:
     if body.action not in ACTIONS:
         raise HTTPException(status_code=400, detail="Unknown action")
+    agent = _agent_selection(request, body)
+    if body.action in AGENTS_REFUSED and agent:
+        raise HTTPException(status_code=403, detail="Agent tokens cannot delete mail forever")
     svc = service_of(request, account_id)
-    ids = svc.message_ids(
-        body.thread_ids,
-        body.message_ids,
-        body.query,
-        within=_WITHIN.get(body.action),
-        limit=MAX_SELECTION,
-    )
     try:
-        result = Actions(svc).apply(
-            body.action, ids, folder=body.folder, source=body.source, named=body.message_ids
+        return apply_action(
+            svc,
+            body.action,
+            body.thread_ids,
+            body.message_ids,
+            body.query,
+            body.folder,
+            body.source,
+            agent=agent,
         )
     except ActionError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def apply_action(
+    svc: AccountService,
+    action: str,
+    thread_ids: list[str],
+    message_ids: list[str],
+    query: str | None = None,
+    folder: str | None = None,
+    source: str | None = None,
+    agent: bool = False,
+) -> dict[str, Any]:
+    """Take ``action`` on the selection (raises ActionError). ``agent``: for
+    an agent token, which may never take AGENTS_REFUSED actions."""
+    if agent and action in AGENTS_REFUSED:
+        raise ActionError("Agent tokens cannot delete mail forever")
+    ids = svc.message_ids(
+        thread_ids, message_ids, query, within=_WITHIN.get(action), limit=MAX_SELECTION
+    )
+    result = Actions(svc).apply(action, ids, folder=folder, source=source, named=message_ids)
     svc.invalidate_counts()
     # Where each moved message was taken from, so Undo can put it back there,
     # also from a search (folder accounts; Gmail moves report none).
     role_of = {role_folder(svc.account, r): r for r in svc.account.roles}
     origins = [
-        {"folder": folder, "role": role_of.get(folder), "message_ids": ids}
-        for folder, ids in result.origins.items()
+        {"folder": f, "role": role_of.get(f), "message_ids": moved}
+        for f, moved in result.origins.items()
     ]
     return {"ok": True, "messages": result.done, "skipped": result.skipped, "origins": origins}
 
 
 @router.post("/accounts/{account_id}/labels/apply")
 def apply_labels(account_id: str, body: LabelBody, request: Request) -> dict[str, Any]:
+    if _agent_selection(request, body):
+        check_agent_labels(body.add + body.remove)
     svc = service_of(request, account_id)
     ids = svc.message_ids(body.thread_ids, body.message_ids, body.query, limit=MAX_SELECTION)
     try:
@@ -294,26 +333,21 @@ async def send(account_id: str, request: Request) -> dict[str, Any]:
                 )
             )
     try:
-        to, cc, bcc = (smtp.parse_recipients(payload.get(k, [])) for k in ("to", "cc", "bcc"))
-        out = smtp.Outgoing(
-            to=[a for _, a in to],
-            cc=[a for _, a in cc],
-            bcc=[a for _, a in bcc],
-            names={a.lower(): n for n, a in to + cc + bcc if n},
-            subject=_text(payload, "subject"),
-            body=_text(payload, "body"),
-            in_reply_to=_text(payload, "in_reply_to") or None,
-            references=_text(payload, "references") or None,
-            attachments=files,
-        )
+        out = outgoing(payload, files)
         msg, refused = await asyncio.to_thread(smtp.send, svc.account, svc.accounts, out)
     except smtp.SendError as exc:
         status = 400 if exc.kind == "input" else 502
         raise HTTPException(
             status_code=status, detail={"message": str(exc), "kind": exc.kind}
         ) from exc
+    after_send(svc, out, msg)
+    return {"ok": True, "message_id": msg["Message-ID"], "refused": refused}
+
+
+def after_send(svc: AccountService, out: smtp.Outgoing, msg: EmailMessage) -> None:
+    """File the Sent copy and mark the original replied. The message has left:
+    nothing here may raise, or the sender would retry and send it twice."""
     if svc.account.save_sent:
-        # The message has left; filing it must not turn into an error either.
         try:
             if out.bcc:
                 msg["Bcc"] = out.header(out.bcc)  # kept only in your own copy
@@ -321,14 +355,77 @@ async def send(account_id: str, request: Request) -> dict[str, Any]:
         except Exception as exc:
             log.warning("Sent, but could not queue the Sent copy: %s", exc)
     if out.in_reply_to:
-        # The message has left. Nothing after this point may turn the request
-        # into an error, or the user would retry and send it twice.
         try:
             svc.nm.tag(id_query(out.in_reply_to.strip("<>")), add=["replied"])
         except Exception as exc:
             log.warning("Sent, but could not mark the original as replied: %s", exc)
     svc.kick()
-    return {"ok": True, "message_id": msg["Message-ID"], "refused": refused}
+
+
+def _agent_selection(request: Request, body: Selection) -> bool:
+    """Whether an agent token makes this request; agents select mail by id
+    only, so one call cannot sweep a whole search."""
+    if getattr(request.state, "agent", None) is None:
+        return False
+    if body.query:
+        raise HTTPException(
+            status_code=400, detail="Agent tokens select mail by thread_ids or message_ids"
+        )
+    return True
+
+
+def check_agent_labels(labels: list[str]) -> None:
+    """Gmail's system labels (\\Inbox, \\Trash…) are not labels an agent sets:
+    they move mail behind the folders' backs."""
+    if any(name.startswith("\\") for name in labels):
+        raise HTTPException(status_code=400, detail="Labels starting with \\ are not allowed")
+
+
+def outgoing(payload: dict[str, Any], files: list[tuple[str, bytes, str]]) -> smtp.Outgoing:
+    to, cc, bcc = (smtp.parse_recipients(payload.get(k, [])) for k in ("to", "cc", "bcc"))
+    return smtp.Outgoing(
+        to=[a for _, a in to],
+        cc=[a for _, a in cc],
+        bcc=[a for _, a in bcc],
+        names={a.lower(): n for n, a in to + cc + bcc if n},
+        subject=_text(payload, "subject"),
+        body=_text(payload, "body"),
+        in_reply_to=_text(payload, "in_reply_to") or None,
+        references=_text(payload, "references") or None,
+        attachments=files,
+    )
+
+
+def save_draft(svc: AccountService, payload: dict[str, Any]) -> str:
+    """Store a draft in the account's Drafts folder (queued, like a Sent copy:
+    it survives a restart and an unreachable server). Returns its Message-ID."""
+    msg = smtp.build_draft(svc.account, outgoing(payload, []))
+    Actions(svc).queue_append("drafts", msg.as_bytes(), flags="(\\Seen \\Draft)")
+    return str(msg["Message-ID"])
+
+
+@router.post("/accounts/{account_id}/drafts", status_code=201)
+def create_draft(account_id: str, body: DraftBody, request: Request) -> dict[str, Any]:
+    svc = service_of(request, account_id)
+    try:
+        message_id = save_draft(svc, body.model_dump())
+    except smtp.SendError as exc:
+        raise HTTPException(
+            status_code=400, detail={"message": str(exc), "kind": exc.kind}
+        ) from exc
+    return {"ok": True, "message_id": message_id}
+
+
+@router.get("/accounts/{account_id}/draft")
+def draft(account_id: str, request: Request, id: str = Query(max_length=512)) -> dict[str, Any]:
+    """A saved draft's fields, to continue writing it."""
+    try:
+        result = service_of(request, account_id).draft(id)
+    except RecursionError as exc:  # nested too deeply to read back
+        raise HTTPException(status_code=400, detail="This draft cannot be read back") from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="Draft not found")
+    return result
 
 
 def _text(payload: dict[str, Any], key: str) -> str:

@@ -124,10 +124,21 @@ def attachment_name(part: EmailMessage) -> str:
     return "unnamed"
 
 
+def unescape_header(value: str) -> str:
+    """A raw header value with its 8-bit bytes read as UTF-8. The parser keeps
+    bytes it cannot decode as surrogate escapes, which no JSON answer can
+    carry (a forwarded .eml whose Subject was raw UTF-8 broke the list)."""
+    try:
+        return value.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+    except UnicodeEncodeError:  # a lone surrogate that is not an escape
+        return value.encode("utf-8", "replace").decode("utf-8")
+
+
 def _short_subject(msg: EmailMessage) -> str:
     """The start of a Subject, read raw and decoded only that far: parsing a
     sender's whole Subject (thousands of encoded words) took gigabytes."""
     raw = next((v for k, v in msg.raw_items() if k.lower() == "subject"), "")[:400]
+    raw = unescape_header(str(raw))
     try:
         return str(email.header.make_header(email.header.decode_header(raw)))
     except (ValueError, LookupError, UnicodeError):
@@ -152,6 +163,9 @@ def _parts(raw: EmailMessage) -> Iterator[tuple[int, EmailMessage, bool]]:
             children = part.get_payload()
             if isinstance(children, list):
                 stack.extend((cast(EmailMessage, c), nested) for c in reversed(children))
+
+
+iter_parts = _parts  # for callers outside this module
 
 
 def _is_attached_email(part: EmailMessage) -> bool:

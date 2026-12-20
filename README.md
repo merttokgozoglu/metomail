@@ -19,6 +19,7 @@
   <a href="#install">Install</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#a-tour">Tour</a> ·
+  <a href="#agents">Agents</a> ·
   <a href="#compared-with">Compared with</a> ·
   <a href="docs/">Docs</a>
 </p>
@@ -30,7 +31,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/at-a-glance-dark.svg">
-  <img src="docs/images/readme/at-a-glance-light.svg" alt="71 ms for a page of search results on a 431,000-message mailbox; a 6.1 GB index for 37 GB of mail; 628 tests on every change, 62 in a real browser; one container for amd64 and arm64" width="100%">
+  <img src="docs/images/readme/at-a-glance-light.svg" alt="71 ms for a page of search results on a 431,000-message mailbox; a 6.1 GB index for 37 GB of mail; 718 tests on every change, 68 in a real browser; one container for amd64 and arm64" width="100%">
 </picture>
 
 metomail mirrors your IMAP accounts to Maildir with mbsync, indexes them
@@ -151,6 +152,27 @@ larger:5M is:unread</pre>
   </tr>
 </table>
 
+## Agents
+
+Claude Code, Codex or any other MCP client can work with your mail through
+metomail's `/mcp` endpoint. Create a token for each agent in
+**Settings → Agents**, tick what it may do, and paste the command the page
+gives you:
+
+```bash
+claude mcp add --transport http metomail "http://localhost:9700/mcp" --header "Authorization: Bearer mm_…"
+```
+
+Then ask: *"What did the bank send me this month?"*, *"Archive last week's
+newsletters"*, *"Draft a reply to Ana saying Thursday works."* The agent
+searches the same local index as the web UI.
+
+Every token can search and read. Organizing, writing drafts and sending are
+separate permissions, and sending stays off unless you tick it. No token can
+delete mail forever or change a setting. Mail is written by strangers, so
+everything the tools return from it is marked as data, not instructions:
+[docs/agents.md](docs/agents.md).
+
 ## Does and doesn't
 
 <table>
@@ -164,6 +186,7 @@ larger:5M is:unread</pre>
         <li>Any IMAP server; several accounts, each with its own Maildir and index</li>
         <li>Two-way sync: read, star, archive, delete, spam, move, undo; changes from other clients come back on the next sync</li>
         <li>Gmail labels, both ways</li>
+        <li>AI agents through MCP, each with its own token and permissions</li>
         <li>Light and dark themes, a phone layout</li>
         <li>No traffic beyond your IMAP and SMTP servers (plus Google's token endpoint for Google sign-in and a LibreTranslate server if you add one)</li>
       </ul>
@@ -173,7 +196,7 @@ larger:5M is:unread</pre>
         <li>One person per instance: one login, any number of mail accounts</li>
         <li>No Outlook.com or Microsoft 365: Microsoft allows only OAuth2, and metomail's OAuth2 covers Google, experimentally</li>
         <li>No push: each account syncs every 5 minutes and right after anything you do</li>
-        <li>Drafts autosave in the browser, not the server's Drafts folder</li>
+        <li>Drafts you write autosave in the browser, not the server's Drafts folder (an agent's drafts do go there)</li>
         <li>No unified inbox, filters, address book, calendar, PGP or S/MIME</li>
       </ul>
     </td>
@@ -232,6 +255,7 @@ All of them, the data directory and the command line:
 | [Installing](docs/install.md) | [Providers](docs/providers.md) | [Architecture](docs/architecture.md) |
 | [Deployment, TLS, backups](docs/deployment.md) | [Search syntax](docs/search.md) | [Development](docs/development.md) |
 | [Configuration](docs/configuration.md) | [Google sign-in](docs/oauth.md) | [Changelog](CHANGELOG.md) |
+| | [Agents and MCP](docs/agents.md) | |
 
 ## Contributing
 

@@ -71,7 +71,13 @@ ACTIONS = (
 FLAG_ACTIONS = ("read", "unread", "star", "unstar")
 # Folder roles an action never takes a copy from unless taken in that view.
 PROTECTED_ROLES = ("sent", "drafts")
-FALLBACK_NAMES = {"archive": "Archive", "trash": "Trash", "spam": "Junk", "sent": "Sent"}
+FALLBACK_NAMES = {
+    "archive": "Archive",
+    "trash": "Trash",
+    "spam": "Junk",
+    "sent": "Sent",
+    "drafts": "Drafts",
+}
 
 
 class ActionError(ValueError):

@@ -27,6 +27,10 @@ interface Props {
   onReply?: (m: Message) => void
   onReplyAll?: (m: Message) => void
   onForward?: (m: Message) => void
+  /** Continue a draft from the Drafts folder in the compose dialog. */
+  onEditDraft?: (m: Message) => void
+  /** A draft being opened, open, or already sent: Edit draft is off. */
+  draftBusy?: (id: string) => boolean
   onAllowedChanged: () => void
 }
 
@@ -123,7 +127,7 @@ function senderAllowed(email: string, allowed: AllowedImages | null): boolean {
 }
 
 function MessageCard({ account, message, expanded, last, onToggle, allowed, translation, onReply,
-                       onReplyAll, onForward, onAllowedChanged }: Props & {
+                       onReplyAll, onForward, onEditDraft, draftBusy, onAllowedChanged }: Props & {
   message: Message; expanded: boolean; last: boolean; onToggle: () => void
 }) {
   const frame = useRef<HTMLIFrameElement>(null)
@@ -138,6 +142,10 @@ function MessageCard({ account, message, expanded, last, onToggle, allowed, tran
   const remoteAllowed = showRemote || senderAllowed(sender.email, allowed)
   const hasRemote = !!message.body_html && REMOTE.test(message.body_html)
   const html = translated?.html && !original ? translated.html : message.body_html
+  // A sent draft moved to Trash keeps its draft tag; one in Spam is not yours to send.
+  const isDraft = message.tags.includes('draft') && !message.tags.includes('deleted') &&
+    !message.tags.includes('spam')
+  const editDraft = onEditDraft && isDraft ? () => onEditDraft(message) : undefined
 
   const translate = async (target: string) => {
     setTranslating(true)
@@ -334,13 +342,15 @@ function MessageCard({ account, message, expanded, last, onToggle, allowed, tran
 
       {message.has_attachment && <Attachments account={account.id} messageId={message.id} />}
 
-      {last && (onReply || onForward) && (
+      {((last && (onReply || onForward)) || editDraft) && (
         <div className="msg-reply-bar">
-          {onReply && <button className="msg-reply-btn" onClick={() => onReply(message)}>
+          {editDraft && <button className="msg-reply-btn" onClick={editDraft} disabled={draftBusy?.(message.id)}>
+            <span aria-hidden="true" className="material-icons-outlined">edit</span>Edit draft</button>}
+          {last && onReply && <button className="msg-reply-btn" onClick={() => onReply(message)}>
             <span aria-hidden="true" className="material-icons-outlined">reply</span>Reply</button>}
-          {onReplyAll && <button className="msg-reply-btn" onClick={() => onReplyAll(message)}>
+          {last && onReplyAll && <button className="msg-reply-btn" onClick={() => onReplyAll(message)}>
             <span aria-hidden="true" className="material-icons-outlined">reply_all</span>Reply all</button>}
-          {onForward && <button className="msg-reply-btn" onClick={() => onForward(message)}>
+          {last && onForward && <button className="msg-reply-btn" onClick={() => onForward(message)}>
             <span aria-hidden="true" className="material-icons-outlined">forward</span>Forward</button>}
         </div>
       )}

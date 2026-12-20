@@ -284,7 +284,8 @@ async function request<T>(method: string, path: string, body?: unknown, timeout 
         kind = detail.kind ?? ''
       }
     } catch { /* not JSON */ }
-    throw new ApiError(message, res.status, kind)
+    // HTTP/2 has no status text: a proxy's error page left the message empty.
+    throw new ApiError(message || `Request failed (HTTP ${res.status})`, res.status, kind)
   }
   const type = res.headers.get('content-type') || ''
   return (type.includes('application/json') ? res.json() : res.text()) as Promise<T>
@@ -441,6 +442,28 @@ export const replyReferences = (account: string, messageId: string) =>
   get<{ references: string }>(`${acct(account)}/message/references?id=${encodeURIComponent(messageId)}`)
     .then(r => r.references)
 
+/** A draft saved in the account's Drafts folder (by an agent, or another
+ *  mail program), as fields to continue it with. */
+export interface ServerDraft {
+  id: string
+  to: string[]
+  cc: string[]
+  bcc: string[]
+  subject: string
+  /** Plain text. */
+  body: string
+  in_reply_to: string | null
+  references: string | null
+  /** Its files are fetched and attached again, as a forward's are. */
+  has_attachment: boolean
+  /** The view to move it to Trash from: "drafts", or "folder:<name>". */
+  source: string
+}
+
+/** 404 when the message is not a draft, or one already in Trash. */
+export const getDraft = (account: string, messageId: string) =>
+  get<ServerDraft>(`${acct(account)}/draft?id=${encodeURIComponent(messageId)}`)
+
 export const attachments = (account: string, messageId: string) =>
   get<Attachment[]>(`${acct(account)}/message/attachments?id=${encodeURIComponent(messageId)}`)
 
@@ -512,3 +535,35 @@ export interface ImagePolicyChange {
 
 export const updateImagePolicy = (change: ImagePolicyChange) =>
   post<ImagePolicy>('/image-policy', change)
+
+// --- agent tokens (the MCP endpoint at /mcp) ---------------------------------
+
+export type AgentScope = 'read' | 'organize' | 'draft' | 'send'
+
+export interface AgentToken {
+  id: string
+  name: string
+  /** The token's first characters, to tell tokens apart; the secret is shown only once. */
+  prefix: string
+  /** Always includes "read". */
+  scopes: AgentScope[]
+  created: number
+  last_used: number | null
+  /** Unix seconds; null: never expires. */
+  expires: number | null
+}
+
+export interface AgentTokenInput {
+  name: string
+  /** Reading is implied and not sent. */
+  scopes: Exclude<AgentScope, 'read'>[]
+  expires_days: 30 | 90 | 365 | null
+  /** The login password; asked whenever sign-in is on. */
+  password?: string
+}
+
+export const listAgentTokens = () => get<{ tokens: AgentToken[] }>('/agent-tokens').then(r => r.tokens)
+export const createAgentToken = (input: AgentTokenInput) =>
+  post<{ token: string; info: AgentToken }>('/agent-tokens', input)
+export const revokeAgentToken = (id: string) =>
+  request<{ ok: boolean }>('DELETE', `/agent-tokens/${encodeURIComponent(id)}`)

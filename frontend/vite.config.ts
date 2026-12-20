@@ -5,7 +5,9 @@ export default defineConfig({
   plugins: [react()],
   server: {
     proxy: {
-      '/api': 'http://localhost:9700'
+      '/api': 'http://localhost:9700',
+      // The setups shown in Settings → Agents point at this origin's /mcp.
+      '/mcp': 'http://localhost:9700',
     }
   }
 })

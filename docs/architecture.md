@@ -89,8 +89,8 @@ can be removed by deleting two directories.
 ## Storage
 
 `metomail.db` (SQLite, WAL) holds the login password hash, sessions (as
-hashes of their tokens), account records, label display settings,
-preferences and the queue of pending changes. Mail credentials — passwords,
+hashes of their tokens), agent tokens (as SHA-256 hashes), account records,
+label display settings, preferences and the queue of pending changes. Mail credentials — passwords,
 or a Google sign-in's refresh and access tokens — are kept in per-account
 files with mode 0600, never in the database or in API responses.
 
@@ -110,17 +110,20 @@ whatever mbsync makes of it.
 
 See [SECURITY.md](../SECURITY.md) for the threat model. In short: a single
 password with scrypt hashing; sessions bound to the password (changing it
-signs everyone out); CSRF tokens on every write plus an Origin check;
+signs everyone out and revokes agent tokens); CSRF tokens on every write plus an Origin check;
 message HTML rendered in a sandboxed frame without scripts and with a
 Content-Security-Policy that blocks remote content until allowed; MIME types
 declared by senders never echoed back; every subprocess call list-argv with
-`--` before queries and tag changes passed on stdin.
+`--` before queries and tag changes passed on stdin. Agents use their own
+tokens (stored hashed), which reach a fixed list of endpoints by scope and
+never the session, settings or "delete forever".
 
 ## Code map
 
 | Module | Role |
 |---|---|
-| `app.py` | FastAPI app, middleware (auth, CSRF, headers), static UI |
+| `app.py` | FastAPI app, middleware (auth, CSRF, agent tokens, headers), static UI |
+| `agents.py`, `mcp.py` | agent tokens and what they reach; the MCP endpoint and its tools ([agents.md](agents.md)) |
 | `api/` | HTTP routes |
 | `context.py` | shared objects of a running server |
 | `accounts.py` | account records, paths, secrets |
@@ -149,7 +152,7 @@ The web UI (`frontend/src`) starts at `main.tsx` → `AuthGate.tsx` (sign-in)
 | `useOpenThread.ts` | the open conversation, next and previous, the list's scroll position |
 | `useViewHistory.ts` | sidebar views and searches, the phone's drawer, Back |
 | `useListActions.ts` | archive, trash, spam, read, star, move, labels, and their Undo |
-| `useCompose.ts` | the message being written: new, reply, forward |
+| `useCompose.ts` | the message being written: new, reply, forward, a saved draft continued |
 | `useShortcuts.ts` | keyboard shortcuts |
 | `useSyncRefresh.ts` | refreshing the list while a sync runs |
 | `MailboxHeader.tsx`, `ListToolbar.tsx`, `Toast.tsx`, `LabelMenu.tsx`, `ShortcutHelp.tsx`, `EmptyState.tsx` | parts of the screen |

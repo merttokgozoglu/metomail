@@ -1,11 +1,13 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import * as api from './api'
-import type { Account, ImagePolicy, OAuthClientConfig, Preferences, ServerConfig } from './api'
+import type {
+  Account, AgentScope, AgentToken, AgentTokenInput, ImagePolicy, OAuthClientConfig, Preferences, ServerConfig,
+} from './api'
 import { ServerFields, useRevealed } from './AccountForm'
 import { GoogleClientSetup, GoogleSignInButton } from './GoogleSignIn'
-import { LANGUAGE_CODES, languageName } from './util'
+import { LANGUAGE_CODES, formatListDate, languageName } from './util'
 
-export type SettingsTab = 'general' | 'accounts' | 'images' | 'security'
+export type SettingsTab = 'general' | 'accounts' | 'images' | 'security' | 'agents'
 type Tab = SettingsTab
 
 interface Props {
@@ -23,29 +25,42 @@ interface Props {
 
 export function Settings(props: Props) {
   const [tab, setTab] = useState<Tab>(props.initialTab ?? 'general')
+  const { onClose } = props
+  // A new agent token on screen, or one being made, is shown only once:
+  // Escape, a click beside the dialog or another tab asks before it goes.
+  const holdingSecret = useRef(false)
+  const onHoldingSecret = useCallback((on: boolean) => { holdingSecret.current = on }, [])
+  const close = useCallback(() => {
+    if (holdingSecret.current && !confirm('Close Settings? The token is not shown again.')) return
+    onClose()
+  }, [onClose])
+  const pick = (key: Tab) => {
+    if (key !== tab && holdingSecret.current && !confirm('Leave this tab? The token is not shown again.')) return
+    setTab(key)
+  }
   useEffect(() => {
-    const h = (e: KeyboardEvent) => { if (e.key === 'Escape') props.onClose() }
+    const h = (e: KeyboardEvent) => { if (e.key === 'Escape') close() }
     window.addEventListener('keydown', h)
     return () => window.removeEventListener('keydown', h)
-  }, [props])
+  }, [close])
 
   const tabs: [Tab, string, string][] = [
     ['general', 'tune', 'General'], ['accounts', 'manage_accounts', 'Accounts'],
-    ['images', 'image', 'Images'], ['security', 'lock', 'Security'],
+    ['images', 'image', 'Images'], ['security', 'lock', 'Security'], ['agents', 'smart_toy', 'Agents'],
   ]
   return (
-    <div className="settings-overlay" onClick={e => { if (e.target === e.currentTarget) props.onClose() }}>
+    <div className="settings-overlay" onClick={e => { if (e.target === e.currentTarget) close() }}>
       <div className="settings-dialog" role="dialog" aria-label="Settings">
         <div className="settings-header">
           <h2>Settings</h2>
-          <button className="btn-icon" onClick={props.onClose} aria-label="Close">
+          <button className="btn-icon" onClick={close} aria-label="Close">
             <span aria-hidden="true" className="material-icons-outlined">close</span>
           </button>
         </div>
         <div className="settings-tabs" role="tablist">
           {tabs.map(([key, icon, label]) => (
             <button key={key} role="tab" aria-selected={tab === key}
-                    className={`settings-tab ${tab === key ? 'active' : ''}`} onClick={() => setTab(key)}>
+                    className={`settings-tab ${tab === key ? 'active' : ''}`} onClick={() => pick(key)}>
               <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 18 }}>{icon}</span>{label}
             </button>
           ))}
@@ -55,6 +70,10 @@ export function Settings(props: Props) {
           {tab === 'accounts' && <Accounts {...props} />}
           {tab === 'images' && <Images onChanged={props.onAllowedChanged} />}
           {tab === 'security' && <Security {...props} />}
+          {/* Asked unless the server says sign-in is off: with /api/config not loaded, a hidden
+              field made every create fail as "The password is wrong". */}
+          {tab === 'agents' && <Agents askPassword={props.config?.auth_enabled !== false}
+                                       onHoldingSecret={onHoldingSecret} />}
         </div>
       </div>
     </div>
@@ -432,6 +451,306 @@ function Security({ config, onSignOut }: Props) {
         <p className="settings-desc">Authentication is turned off on this server (METOMAIL_AUTH=false).</p>
       )}
       <p className="muted small">metomail {config?.version}</p>
+    </div>
+  )
+}
+
+// --- Agents: access tokens for metomail's MCP endpoint -----------------------
+
+type CreatedToken = { token: string; info: AgentToken }
+
+const EXPIRY: [AgentTokenInput['expires_days'], string][] = [
+  [30, '30 days'], [90, '90 days'], [365, '1 year'], [null, 'Never'],
+]
+
+/** "Read, organize, drafts": what a token may do, in a fixed order. Reading is always allowed. */
+function scopeSummary(scopes: AgentScope[]): string {
+  const words: [AgentScope, string][] = [['organize', 'organize'], ['draft', 'drafts'], ['send', 'send']]
+  return ['Read', ...words.filter(([s]) => scopes.includes(s)).map(([, w]) => w)].join(', ')
+}
+
+const day = (seconds: number) =>
+  new Date(seconds * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
+
+const errorText = (e: unknown, fallback: string) => (e instanceof Error && e.message) || fallback
+
+function Agents({ askPassword, onHoldingSecret }: {
+  askPassword: boolean; onHoldingSecret: (on: boolean) => void
+}) {
+  const [tokens, setTokens] = useState<AgentToken[] | null>(null)
+  const [created, setCreated] = useState<CreatedToken | null>(null)
+  const [creating, setCreating] = useState(false)
+  const [revoking, setRevoking] = useState<ReadonlySet<string>>(new Set())
+  const [error, setError] = useState('')
+  const errorRef = useRevealed<HTMLDivElement>(error)
+  const [now] = useState(() => Date.now() / 1000)
+  const load = useCallback(() => {
+    api.listAgentTokens().then(t => { setTokens(t); setError('') })
+      .catch(e => setError(errorText(e, 'Could not load the agent tokens')))
+  }, [])
+  useEffect(load, [load])
+
+  const holding = created !== null || creating
+  useEffect(() => { onHoldingSecret(holding) }, [holding, onHoldingSecret])
+  useEffect(() => () => onHoldingSecret(false), [onHoldingSecret])
+  // Reloading or closing the browser tab would lose it as well.
+  useEffect(() => {
+    if (!holding) return
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault()
+      e.returnValue = ''  // older browsers ask only when this is set
+    }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [holding])
+
+  // Focus that would be lost with what held it: after Done, the new form's
+  // name; after a revoke, the next row's Revoke, the previous one, or the
+  // list's heading.
+  const [focusName, setFocusName] = useState(false)
+  const heading = useRef<HTMLHeadingElement>(null)
+  const list = useRef<HTMLUListElement>(null)
+  const [refocus, setRefocus] = useState<number | null>(null)
+  useEffect(() => {
+    if (refocus === null) return
+    setRefocus(null)
+    const active = document.activeElement
+    if (active && active !== document.body) return  // focus went somewhere else meanwhile
+    const buttons = list.current?.querySelectorAll<HTMLButtonElement>('button[data-revoke]')
+    ;(buttons?.[refocus] ?? buttons?.[refocus - 1] ?? heading.current)?.focus()
+  }, [refocus, tokens])
+
+  const onCreated = (r: CreatedToken) => {
+    setCreated(r)
+    setError('')
+    // A list that never loaded is loaded now, not shown as this token alone.
+    if (tokens === null) load()
+    else setTokens(t => [r.info, ...(t ?? []).filter(x => x.id !== r.info.id)])
+  }
+
+  const revoke = async (t: AgentToken) => {
+    if (!confirm(`Revoke "${t.name}" (${t.prefix})? The agent loses access at once.`)) return
+    // Taken now: the button loses focus once it is disabled.
+    const focused = document.activeElement instanceof HTMLElement && document.activeElement.dataset.revoke === t.id
+    const index = sorted?.findIndex(x => x.id === t.id) ?? -1
+    setRevoking(s => new Set(s).add(t.id))
+    const gone = () => {
+      setTokens(ts => ts && ts.filter(x => x.id !== t.id))
+      if (focused && index >= 0) setRefocus(index)
+      // A secret still on screen would no longer work.
+      setCreated(c => c?.info.id === t.id ? null : c)
+    }
+    try {
+      await api.revokeAgentToken(t.id)
+      gone()
+      setError('')
+    } catch (e) {
+      // Not found: revoked already, in another tab or window.
+      if (e instanceof api.ApiError && e.status === 404) gone()
+      else setError(errorText(e, 'Could not revoke the token'))
+    } finally {
+      setRevoking(s => { const next = new Set(s); next.delete(t.id); return next })
+    }
+  }
+
+  const sorted = tokens && [...tokens].sort((a, b) => b.created - a.created)
+  return (
+    <div className="settings-section">
+      <p className="settings-desc">
+        Agents such as Claude Code, Cursor or Codex can search and read your mail, and do what you
+        allow below, through metomail's MCP endpoint. Each agent gets its own token; revoke it here at
+        any time.
+      </p>
+      {error && <div className="form-error" role="alert" ref={errorRef}>{error}</div>}
+      {created ? <NewAgentToken {...created} onDone={() => { setCreated(null); setFocusName(true) }} />
+               : <AgentTokenForm askPassword={askPassword} onCreated={onCreated} onError={setError}
+                                 onBusy={setCreating} focusName={focusName} />}
+      <div className="settings-subsection">
+        <h3 className="settings-subtitle" ref={heading} tabIndex={-1}>Tokens</h3>
+        {sorted === null ? (!error && <div className="settings-loading">Loading…</div>)
+          : sorted.length === 0 ? <p className="settings-empty">No agent tokens yet.</p> : (
+          <ul className="agent-tokens" ref={list}>
+            {sorted.map(t => {
+              const expired = t.expires !== null && t.expires <= now
+              return (
+                <li key={t.id} className="settings-pref-row agent-token">
+                  <div className="settings-pref-info">
+                    <div className="settings-pref-label">
+                      {t.name} <span className="agent-prefix">{t.prefix}…</span>
+                    </div>
+                    <div className="settings-pref-hint">{scopeSummary(t.scopes)}</div>
+                    <dl className="agent-token-facts">
+                      <div><dt>Created</dt><dd>{day(t.created)}</dd></div>
+                      <div><dt>Last used</dt>
+                        <dd>{t.last_used ? formatListDate(t.last_used) : 'Never'}</dd></div>
+                      <div><dt>Expires</dt>
+                        <dd className={expired ? 'expired' : undefined}>
+                          {t.expires === null ? 'Never' : expired ? 'Expired' : day(t.expires)}
+                        </dd></div>
+                    </dl>
+                  </div>
+                  <button type="button" className="btn-danger" aria-label={`Revoke ${t.name} (${t.prefix})`}
+                          data-revoke={t.id}
+                          disabled={revoking.has(t.id)} onClick={() => revoke(t)}>Revoke</button>
+                </li>
+              )
+            })}
+          </ul>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function AgentTokenForm({ askPassword, onCreated, onError, onBusy, focusName }: {
+  askPassword: boolean; onCreated: (r: CreatedToken) => void; onError: (text: string) => void
+  onBusy: (busy: boolean) => void; focusName: boolean
+}) {
+  const [name, setName] = useState('')
+  const [organize, setOrganize] = useState(true)
+  const [draft, setDraft] = useState(true)
+  const [send, setSend] = useState(false)
+  const [expires, setExpires] = useState<AgentTokenInput['expires_days']>(90)
+  // The login password again: a session left open somewhere must not be
+  // enough to hand out a token that outlives it.
+  const [password, setPassword] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!name.trim() || (askPassword && !password) || busy) return
+    const scopes: AgentTokenInput['scopes'] = []
+    if (organize) scopes.push('organize')
+    if (draft) scopes.push('draft')
+    if (send) scopes.push('send')
+    setBusy(true)
+    onBusy(true)
+    try {
+      onCreated(await api.createAgentToken({ name: name.trim(), scopes, expires_days: expires,
+                                             ...(askPassword ? { password } : {}) }))
+      setPassword('')
+    } catch (err) {
+      onError(errorText(err, 'Could not create the token'))
+    } finally {
+      setBusy(false)
+      onBusy(false)
+    }
+  }
+
+  return (
+    <form className="agent-form" onSubmit={submit}>
+      <h3 className="settings-subtitle">New token</h3>
+      <label className="field"><span>Name</span>
+        <input value={name} maxLength={64} placeholder="Claude Code on laptop" autoComplete="off" autoFocus={focusName}
+               onChange={e => setName(e.target.value)} /></label>
+      <fieldset className="agent-scopes">
+        <legend>What the agent may do</legend>
+        <label className="check fixed">
+          <input type="checkbox" checked disabled /> Search and read: always
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={organize} onChange={e => setOrganize(e.target.checked)} />
+          Organize: archive, label, mark read, move to Trash or Spam
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={draft} onChange={e => setDraft(e.target.checked)} />
+          Write drafts (saved to your Drafts folder)
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={send} onChange={e => setSend(e.target.checked)} />
+          Send mail as you
+        </label>
+        {send && (
+          <div className="provider-note warn" role="note">
+            <span aria-hidden="true" className="material-icons-outlined">warning</span>
+            <div>
+              An agent that can send can be talked into sending by the mail it reads. Turn this on only
+              for an agent you watch.
+            </div>
+          </div>
+        )}
+      </fieldset>
+      <label className="field"><span>Expires</span>
+        <select value={expires ?? 'never'}
+                onChange={e => setExpires(e.target.value === 'never' ? null
+                  : Number(e.target.value) as AgentTokenInput['expires_days'])}>
+          {EXPIRY.map(([days, label]) => <option key={label} value={days ?? 'never'}>{label}</option>)}
+        </select></label>
+      {askPassword && (
+        <label className="field"><span>Your metomail password</span>
+          <input type="password" value={password} autoComplete="current-password"
+                 onChange={e => setPassword(e.target.value)} /></label>
+      )}
+      <div className="form-actions">
+        <button className="btn-primary" type="submit" disabled={busy || !name.trim() || (askPassword && !password)}>
+          {busy ? 'Creating…' : 'Create token'}
+        </button>
+      </div>
+    </form>
+  )
+}
+
+/** The new secret, once, with setups to paste. Done (or leaving the tab) forgets it. */
+function NewAgentToken({ token, info, onDone }: CreatedToken & { onDone: () => void }) {
+  const url = `${window.location.origin}/mcp`
+  // Quoted: zsh reads the brackets of an IPv6 origin (http://[::1]:9700) as a pattern.
+  const command = `claude mcp add --transport http metomail "${url}" --header "Authorization: Bearer ${token}"`
+  const config = JSON.stringify(
+    { mcpServers: { metomail: { type: 'http', url, headers: { Authorization: `Bearer ${token}` } } } }, null, 2)
+  const title = useId()
+  const once = useId()
+  return (
+    <section className="agent-new" aria-labelledby={title}>
+      <h3 className="settings-subtitle" id={title}>Token for {info.name}</h3>
+      <p className="agent-once" id={once}>Copy it now: it is not shown again.</p>
+      <Copyable label="Token" copyLabel="Copy token" value={token} describedBy={once} autoFocus />
+      <Copyable label="Claude Code" copyLabel="Copy Claude Code command" value={command} block />
+      <Copyable label="JSON (for clients configured with a URL and headers, such as a project's .mcp.json)"
+                copyLabel="Copy JSON configuration" value={config} block />
+      <p className="muted small">Codex, Claude Desktop and others: see docs/agents.md.</p>
+      <div className="form-actions">
+        <button className="btn-primary" type="button" onClick={onDone}>Done</button>
+      </div>
+    </section>
+  )
+}
+
+/** A value with a Copy button. Without the clipboard (it needs https or
+ *  localhost), the button selects the text for Ctrl+C instead. */
+function Copyable({ label, copyLabel, value, block = false, describedBy, autoFocus = false }: {
+  label: string; copyLabel: string; value: string; block?: boolean; describedBy?: string; autoFocus?: boolean
+}) {
+  const id = useId()
+  const field = useRef<HTMLInputElement & HTMLTextAreaElement>(null)
+  const [note, setNote] = useState('')
+  useEffect(() => {
+    if (note !== 'Copied') return
+    const t = setTimeout(() => setNote(''), 3000)
+    return () => clearTimeout(t)
+  }, [note])
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(value)
+      setNote('Copied')
+    } catch {
+      field.current?.focus()
+      field.current?.select()
+      setNote('Selected: press Ctrl+C or ⌘C to copy')
+    }
+  }
+
+  return (
+    <div className="agent-copy">
+      <label className="agent-copy-label" htmlFor={id}>{label}</label>
+      <div className="agent-copy-row">
+        {block ? <textarea ref={field} id={id} value={value} readOnly spellCheck={false} aria-describedby={describedBy}
+                           rows={Math.max(3, value.split('\n').length)} />
+               : <input ref={field} id={id} value={value} readOnly spellCheck={false} autoFocus={autoFocus}
+                        aria-describedby={describedBy} onFocus={e => e.currentTarget.select()} />}
+        <button type="button" className="btn-secondary" aria-label={copyLabel} onClick={copy}>Copy</button>
+      </div>
+      <div className="agent-copy-note muted small" role="status">{note}</div>
     </div>
   )
 }

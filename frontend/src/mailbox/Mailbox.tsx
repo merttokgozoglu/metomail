@@ -83,7 +83,11 @@ export function Mailbox({ account, accounts, statuses, config, prefs, allowed, t
 
   const { search, setSearch, drawer, openDrawer, closeDrawer, goTo, submitSearch } = useViewHistory({
     aid, query, setQuery, view, setView, page, load, clearOpen, refreshSidebar })
-  const { compose, openCompose, closeCompose, reply, forward } = useCompose(aid, account.email, notify)
+  const { compose, openCompose, closeCompose, reply, forward, editDraft, draftBusy, sent } =
+    useCompose(aid, account.email, notify)
+  // The conversation on screen when a send finishes, which may not be the one it began in.
+  const openNow = useRef(open)
+  useEffect(() => { openNow.current = open }, [open])
   const actions = useListActions({ account, view, query, rows, thread, refresh, refreshSidebar, notify, fail })
   const { targets, perform, toggleStar, applyLabels } = actions
   useShortcuts({ paused: compose !== null || picker !== null || labelMenu !== null, help, setHelp, searchRef,
@@ -145,6 +149,8 @@ export function Mailbox({ account, accounts, statuses, config, prefs, allowed, t
               onReply={canSend ? m => reply(m, false) : undefined}
               onReplyAll={canSend ? m => reply(m, true) : undefined}
               onForward={canSend ? forward : undefined}
+              onEditDraft={canSend ? editDraft : undefined}
+              draftBusy={draftBusy}
               onAllowedChanged={onAllowedChanged}
               hiddenLabels={hiddenLabels}
             />
@@ -208,11 +214,12 @@ export function Mailbox({ account, accounts, statuses, config, prefs, allowed, t
         <ComposeDialog
           key={compose.seq} account={account} data={compose}
           onClose={closeCompose}
-          onSent={refused => {
-            closeCompose()
-            notify({ text: refused.length
-              ? `Sent, but the server refused ${refused.join(', ')}`
-              : 'Message sent' })
+          onSent={async refused => {
+            const draftId = compose.draftId
+            // A sent draft moved to Trash: its conversation on screen would still
+            // offer Edit draft, and sending it again would send it twice.
+            if (await sent(compose, refused) &&
+                openNow.current?.detail.messages.some(msg => msg.id === draftId)) closeThread()
             refresh()
           }}
         />
