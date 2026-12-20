@@ -203,7 +203,7 @@ class LabelSync:
         state = self._read(self.state_path)
         pulled = self.max_pulled_uid()
         inbox: dict[str, str] | None = None
-        conn = connect(self.account.imap, self.password)
+        conn = connect(self.account.server, self.password)
         try:
             caps = {str(c).upper() for c in conn.capabilities}
             if "CONDSTORE" in caps and "ENABLE" in caps:

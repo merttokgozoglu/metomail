@@ -9,6 +9,7 @@ import threading
 from metomail.accounts import Account, Accounts
 from metomail.agents import AgentTokens
 from metomail.auth import Auth
+from metomail.importer import ImportJobs
 from metomail.maildir import write_notmuch_config
 from metomail.oauth import Flows
 from metomail.service import AccountService
@@ -32,6 +33,7 @@ class AppContext:
         self.translator = Translator.from_env()
         self.start_sync = start_sync
         self.oauth_flows = Flows()
+        self.imports = ImportJobs()
         self._services: dict[str, AccountService] = {}
         self._lock = threading.Lock()
 
@@ -60,6 +62,7 @@ class AppContext:
                         log.warning("Removed %s of the deleted account %s", name, path.name)
 
     def stop(self) -> None:
+        self.imports.stop()
         self.engine.stop()
         self.store.close()
 
@@ -80,7 +83,11 @@ class AppContext:
         return svc
 
     def detach(self, account_id: str) -> threading.Lock | None:
-        """Stop an account's sync worker. Returns the lock that owns its Maildir."""
+        """Stop an account's sync worker and import. Returns the lock that owns
+        its Maildir."""
+        if not self.imports.cancel(account_id):
+            log.error("The import into %s did not stop in time", account_id)
+        self.imports.forget(account_id)
         worker = self.engine.remove(account_id)
         with self._lock:
             self._services.pop(account_id, None)

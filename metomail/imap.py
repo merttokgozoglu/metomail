@@ -479,6 +479,7 @@ def probe(server: Server, password: str | Credential) -> ProbeResult:
 # --- Gmail operations -------------------------------------------------------------
 
 
+_CRLF = re.compile(rb"\r?\n")
 _MESSAGE_ID = re.compile(rb"^message-id:[ \t]*(?:\r?\n[ \t]+)?<([^<>\s]+)>", re.I | re.M)
 
 
@@ -722,21 +723,49 @@ class WriteClient:
         self._expunge(uid)
         return Outcome.DONE
 
-    def append(self, folder: str, raw: bytes, flags: str = "(\\Seen)") -> None:
+    def append(
+        self,
+        folder: str,
+        raw: bytes,
+        flags: str = "(\\Seen)",
+        date: float | None = None,
+        same_size: bool = False,
+    ) -> None:
         """Store ``raw`` in ``folder`` unless an earlier attempt already did.
+        ``date`` (a Unix time) becomes its INTERNALDATE, the date servers and
+        clients sort by: an imported message keeps the day it arrived.
+
+        With ``same_size`` (imports), a message there with the same Message-ID
+        is only taken for this one when its size is the same too: a message
+        that came both directly and through a mailing list shares its
+        Message-ID with the other delivery, and both are kept.
 
         A crash between the upload and finishing the queued change, or a reply
         lost to a timeout after the server stored the message, ran the change
         again and filed a second Sent copy (robustness audit)."""
         self.ensure(folder)
         mid = message_id_of(raw)
-        if mid and self.select(folder) and self.find(mid):
+        found = self.find(mid) if mid and self.select(folder) else []
+        if found and (not same_size or self._has_size(found, len(_CRLF.sub(b"\r\n", raw)))):
             log.info("%s already holds this message; not filing it twice", decode_mutf7(folder))
             return
         with socket_timeout(self.conn.sock, upload_timeout(len(raw))):
-            typ, data = self.conn.append(_quote_mailbox(folder), flags, None, raw)
+            when = imaplib.Time2Internaldate(date) if date else None
+            typ, data = self.conn.append(_quote_mailbox(folder), flags, when, raw)
         if typ != "OK":
             raise ImapError(f"The server refused to store the message: {data}", "protocol")
+
+    def _has_size(self, uids: list[bytes], size: int) -> bool:
+        """Whether one of ``uids`` (in the selected folder) is ``size`` octets."""
+        typ, data = self.conn.uid("FETCH", b",".join(uids).decode(), "(RFC822.SIZE)")
+        if typ != "OK":
+            return True  # cannot tell: rather not file a second copy
+        for item in data:
+            line = item[0] if isinstance(item, tuple) else item
+            m = re.search(rb"RFC822\.SIZE (\d+)", line or b"")
+            if m and int(m.group(1)) == size:
+                return True
+        return False
 
     def gmail_restore(self, trash_or_spam: list[str], message_id: str) -> str:
         """Back to the Inbox: moved out of Trash or Spam when it is in either

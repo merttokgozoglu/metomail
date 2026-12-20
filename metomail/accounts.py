@@ -1,8 +1,11 @@
 """Mail accounts: what they are, where their files live, how they are stored.
 
-An account is one IMAP mailbox (plus the SMTP server used to send as it). Each
-account is isolated on disk, with its own Maildir, its own notmuch database
-and its own generated sync configuration::
+An account is one IMAP mailbox (plus the SMTP server used to send as it), or a
+*local archive*: a mailbox with no server at all, filled by importing exports
+and backups (``metomail.importer``), for providers without IMAP such as Tuta
+and for mail of servers that are gone. Each account is isolated on disk, with
+its own Maildir, its own notmuch database and its own generated sync
+configuration::
 
     <data>/accounts/<id>/imap-password   0600, read by mbsync through PassCmd
     <data>/accounts/<id>/smtp-password   0600, only when it differs from IMAP
@@ -37,8 +40,20 @@ from metomail.store import Store
 Security = Literal["ssl", "starttls", "none"]
 Topology = Literal["folders", "allmail"]
 AuthMethod = Literal["password", "oauth"]
+Kind = Literal["imap", "local"]
 
 ROLES = ("inbox", "sent", "drafts", "trash", "spam", "archive", "all", "flagged", "important")
+
+# The folders of a local archive. Plain ASCII names: the Maildir is all there
+# is, so they are both the "server" and the local names.
+LOCAL_ROLES = {
+    "inbox": "INBOX",
+    "sent": "Sent",
+    "drafts": "Drafts",
+    "trash": "Trash",
+    "spam": "Spam",
+    "archive": "Archive",
+}
 
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -71,7 +86,8 @@ class Server:
 class Account:
     id: str
     email: str
-    imap: Server
+    # None for a local archive, which has no server.
+    imap: Server | None
     smtp: Server | None = None
     name: str = ""
     provider: str = "generic"
@@ -85,7 +101,20 @@ class Account:
     save_sent: bool = True
     # How it signs in: a password, or an OAuth grant (Google only, for now).
     auth: AuthMethod = "password"
+    # "local": no server; the Maildir is the source of truth (metomail.localstore).
+    kind: Kind = "imap"
     created: float = field(default_factory=time.time)
+
+    @property
+    def local(self) -> bool:
+        return self.kind == "local"
+
+    @property
+    def server(self) -> Server:
+        """The IMAP server; an error for a local archive, which has none."""
+        if self.imap is None:
+            raise AccountError("This account is a local archive and has no server")
+        return self.imap
 
     @property
     def addresses(self) -> list[str]:
@@ -103,7 +132,7 @@ class Account:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Account:
         data = dict(data)
-        data["imap"] = Server(**data["imap"])
+        data["imap"] = Server(**data["imap"]) if data.get("imap") else None
         data["smtp"] = Server(**data["smtp"]) if data.get("smtp") else None
         known = {f for f in cls.__dataclass_fields__}
         return cls(**{k: v for k, v in data.items() if k in known})
@@ -121,14 +150,24 @@ class Account:
             raise AccountError("Enter a valid email address")
         if any(c in self.name for c in "\r\n"):
             raise AccountError("Name must be a single line")
-        self.imap.validate("IMAP")
+        if self.kind not in ("imap", "local"):
+            raise AccountError("Unknown account kind")
+        if self.local:
+            if self.imap is not None or self.smtp is not None:
+                raise AccountError("A local archive has no mail server")
+            if self.topology != "folders" or self.auth != "password":
+                raise AccountError("A local archive keeps plain folders and signs in nowhere")
+        elif self.imap is None:
+            raise AccountError("IMAP server settings are required")
+        else:
+            self.imap.validate("IMAP")
         if self.smtp:
             self.smtp.validate("SMTP")
         if self.topology not in ("folders", "allmail"):
             raise AccountError("Unknown folder topology")
         if self.auth not in ("password", "oauth"):
             raise AccountError("Unknown sign-in method")
-        if self.auth == "oauth":
+        if self.auth == "oauth" and self.imap is not None:
             try:
                 oauth.check_server(self.imap, "imap")
                 if self.smtp:
@@ -224,8 +263,10 @@ class Accounts:
                     raise AccountError("Sign in with Google to use this account")
                 if smtp_password:
                     raise AccountError("This account signs in with Google, not a password")
-            elif not exists and imap_password is None:
+            elif not exists and imap_password is None and not account.local:
                 raise AccountError("A password is required for a new account")
+            if account.local and (grant is not None or imap_password or smtp_password):
+                raise AccountError("A local archive signs in nowhere")
             if grant is not None:
                 oauth.save_grant(directory, grant, token)
                 for kind in ("imap", "smtp"):
@@ -248,7 +289,27 @@ class Accounts:
                     (account.id, position, data),
                 )
             self.mail_dir(account.id).mkdir(parents=True, exist_ok=True)
+            if account.local:
+                for folder in account.roles.values():
+                    for sub in ("cur", "new", "tmp"):
+                        (self.mail_dir(account.id) / folder / sub).mkdir(
+                            parents=True, exist_ok=True
+                        )
         return account
+
+    def create_local(self, email: str, name: str = "") -> Account:
+        """A new local archive: no server, the six standard folders."""
+        account = Account(
+            id=self.new_id(email),
+            email=email,
+            name=name,
+            imap=None,
+            provider="local",
+            roles=dict(LOCAL_ROLES),
+            kind="local",
+            save_sent=False,
+        )
+        return self.save(account)
 
     def password(self, account_id: str, kind: Literal["imap", "smtp"] = "imap") -> str:
         path = self.password_file(account_id, kind)
@@ -269,6 +330,7 @@ class Accounts:
             self.store.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
             self.store.execute("DELETE FROM label_settings WHERE account = ?", (account_id,))
             self.store.execute("DELETE FROM pending_ops WHERE account = ?", (account_id,))
+            self.store.forget_imported(account_id)
 
     def delete(self, account_id: str, delete_mail: bool = False) -> None:
         self.forget(account_id)

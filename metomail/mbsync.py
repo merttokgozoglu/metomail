@@ -149,7 +149,7 @@ def pass_cmd(account: Account, accounts: Accounts) -> str:
 
 
 def render(account: Account, accounts: Accounts, pipeline_depth: int = 10) -> str:
-    imap = account.imap
+    imap = account.server  # a local archive has no server, and no mbsync
     mail_dir = accounts.mail_dir(account.id)
     tls = {"ssl": "IMAPS", "starttls": "STARTTLS", "none": "None"}[imap.security]
     name = account.id

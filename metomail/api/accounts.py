@@ -51,6 +51,11 @@ class CreateBody(TestBody):
     name: str = Field(default="", max_length=200)
 
 
+class LocalBody(BaseModel):
+    email: str = Field(max_length=254)
+    name: str = Field(default="", max_length=200)
+
+
 class UpdateBody(BaseModel):
     name: str | None = Field(default=None, max_length=200)
     signature: str | None = Field(default=None, max_length=10_000)
@@ -152,6 +157,20 @@ def create_account(body: CreateBody, request: Request) -> dict[str, Any]:
     return _public(request, account)
 
 
+@router.post("/accounts/local", status_code=201)
+def create_local_account(body: LocalBody, request: Request) -> dict[str, Any]:
+    """A local archive: no server, filled by importing exports and backups
+    (Tuta, old Maildirs). The address is what it is shown and searched as."""
+    ctx = ctx_of(request)
+    try:
+        account = ctx.accounts.create_local(body.email.strip(), body.name.strip())
+    except AccountError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    write_notmuch_config(account, ctx.accounts)
+    ctx.attach(account)
+    return _public(request, account)
+
+
 @router.get("/accounts/{account_id}")
 def get_account(account_id: str, request: Request) -> dict[str, Any]:
     return _public(request, service_of(request, account_id).account)
@@ -162,6 +181,12 @@ def update_account(account_id: str, body: UpdateBody, request: Request) -> dict[
     ctx = ctx_of(request)
     # Work on a copy: a rejected change must not linger in the running server.
     account = copy.deepcopy(service_of(request, account_id).account)
+    if account.local and (
+        body.imap or body.smtp or body.password or body.smtp_password or body.roles
+    ):
+        raise HTTPException(
+            status_code=400, detail="A local archive has no mail server or folders to assign"
+        )
     for name in ("name", "signature", "sync_enabled", "save_sent"):
         value = getattr(body, name)
         if value is not None:
@@ -186,7 +211,7 @@ def update_account(account_id: str, body: UpdateBody, request: Request) -> dict[
         except AccountError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     if body.imap is not None or body.password:
-        server = body.imap.to_server() if body.imap else account.imap
+        server = body.imap.to_server() if body.imap else account.server
         # A new password also switches an account that signed in with Google.
         try:
             credential = (
@@ -241,6 +266,13 @@ def update_account(account_id: str, body: UpdateBody, request: Request) -> dict[
 def delete_account(account_id: str, request: Request, delete_mail: bool = False) -> dict[str, Any]:
     ctx = ctx_of(request)
     service_of(request, account_id)
+    # An import stops first: it would otherwise go on remembering messages and
+    # queueing uploads for an account whose records are gone, and writing
+    # into a Maildir being removed.
+    if not ctx.imports.cancel(account_id):
+        raise HTTPException(
+            status_code=409, detail="An import into this account did not stop; try again"
+        )
     # Forget the record first, so no request can bring a worker back to life
     # while this one waits for the running sync to stop.
     ctx.accounts.forget(account_id)

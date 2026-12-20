@@ -18,6 +18,7 @@ UI and stored in the data directory.
 | `METOMAIL_GOOGLE_CLIENT_SECRET` | unset | That client's secret. |
 | `METOMAIL_FRONTEND_DIR` | `/app/web` in the container; unset otherwise | The built web UI (`frontend/dist`). Without one only the API is served, and the log says so. |
 | `METOMAIL_LOG_LEVEL` | `info` | `debug`, `info`, `warning` or `error`. |
+| `METOMAIL_IMPORT_DIR` | `<data>/import` | The folder the web UI imports Tuta exports and Maildir backups from ([import.md](import.md)). It reads nothing outside it. |
 
 ## The data directory
 
@@ -31,10 +32,15 @@ UI and stored in the data directory.
 │   ├── oauth.json           mode 0600 (Google sign-in): refresh token and its client
 │   ├── oauth-token.json     mode 0600, the current access token
 │   ├── mbsyncrc             generated on every sync
-│   └── notmuch-config       generated on every sync
+│   ├── notmuch-config       generated on every sync
+│   └── outbox/              copies waiting to be filed on the server (Sent, imports)
+├── import/                  exports and backups for the web UI to import (optional)
 └── mail/<id>/               Maildir, one folder per IMAP folder
     └── .notmuch/            the search index for this account
 ```
+
+A local archive ([import.md](import.md)) has no passwords and no `mbsyncrc`:
+its `mail/<id>/` is the only copy of its mail.
 
 Passwords and Google sign-in tokens for your mail accounts are stored in
 plain files readable only by the metomail process, because mbsync and SMTP
@@ -51,6 +57,10 @@ docker compose exec metomail metomail --version
 
 `set-password` reads the new password from the terminal, or from standard
 input when piped. Changing the password signs out every session.
+
+`metomail import <folder> --account <id>` (or `--new-local <address>`)
+imports a Tuta export or a Maildir backup; `--dry-run` shows what would go
+where. See [import.md](import.md).
 
 `metomail oauth-token <data>/accounts/<id>` prints a fresh access token for an
 account that signs in with Google. mbsync runs it as its `PassCmd`; you never

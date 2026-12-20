@@ -118,7 +118,7 @@ def start(body: StartBody, request: Request) -> dict[str, Any]:
         account = service_of(request, body.account_id).account
         if account.provider != "gmail":
             raise HTTPException(status_code=400, detail="Only Google accounts sign in with Google")
-        email = account.imap.username
+        email = account.server.username
     elif "@" not in email or any(c.isspace() for c in email):
         raise HTTPException(status_code=400, detail="Enter an email address")
     pending = ctx.oauth_flows.begin(
@@ -172,7 +172,7 @@ def complete(body: CompleteBody, request: Request) -> dict[str, Any]:
     expected = pending.email
     if pending.account_id:
         existing = service_of(request, pending.account_id).account
-        expected = existing.imap.username
+        expected = existing.server.username
     if google_email.lower() != expected.lower():
         _fail(
             oauth.OAuthError(
@@ -237,7 +237,7 @@ def _switch(
         raise HTTPException(
             status_code=422, detail={"message": str(exc), "kind": "config"}
         ) from exc
-    found = _probe(account.imap, bearer)
+    found = _probe(account.server, bearer)
     if account.smtp:
         _check_smtp(account.smtp, bearer)
     account.roles = {**account.roles, **found["roles"]}

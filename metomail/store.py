@@ -57,6 +57,15 @@ CREATE TABLE IF NOT EXISTS pending_ops (
     last_error TEXT
 );
 CREATE INDEX IF NOT EXISTS pending_ops_account ON pending_ops (account, id);
+-- Messages imported into an account (metomail.importer), by a digest of their
+-- bytes, so importing the same export or backup again adds nothing, and mail
+-- deleted after an import does not come back with the next one.
+CREATE TABLE IF NOT EXISTS imported (
+    account TEXT NOT NULL,
+    digest  TEXT NOT NULL,
+    created REAL NOT NULL,
+    PRIMARY KEY (account, digest)
+);
 CREATE TABLE IF NOT EXISTS agent_tokens (
     id         TEXT PRIMARY KEY,
     name       TEXT NOT NULL,
@@ -145,11 +154,11 @@ class Store:
             (account, op, json.dumps(payload), time.time()),
         )
 
-    def pending_ops(self, account: str, limit: int = 500) -> list[dict[str, Any]]:
+    def pending_ops(self, account: str, limit: int = 500, after: int = 0) -> list[dict[str, Any]]:
         rows = self.query(
             "SELECT id, op, payload, attempts FROM pending_ops "
-            "WHERE account = ? ORDER BY id LIMIT ?",
-            (account, limit),
+            "WHERE account = ? AND id > ? ORDER BY id LIMIT ?",
+            (account, after, limit),
         )
         return [
             {
@@ -173,3 +182,33 @@ class Store:
             "UPDATE pending_ops SET attempts = attempts + 1, last_error = ? WHERE id = ?",
             (error[:500], op_id),
         )
+
+    # --- imported messages ----------------------------------------------------
+
+    def imported(self, account: str, digests: list[str]) -> set[str]:
+        """Which of ``digests`` were imported into ``account`` before."""
+        found: set[str] = set()
+        for i in range(0, len(digests), 500):
+            chunk = digests[i : i + 500]
+            rows = self.query(
+                "SELECT digest FROM imported WHERE account = ? "
+                "AND digest IN (SELECT value FROM json_each(?))",
+                (account, json.dumps(chunk)),
+            )
+            found.update(r["digest"] for r in rows)
+        return found
+
+    def mark_imported(self, account: str, digests: list[str]) -> None:
+        now = time.time()
+        with self.transaction() as conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO imported (account, digest, created) VALUES (?, ?, ?)",
+                [(account, d, now) for d in digests],
+            )
+
+    def forget_imported(self, account: str, digest: str | None = None) -> None:
+        """Forget one imported message, or every one of an account."""
+        if digest is None:
+            self.execute("DELETE FROM imported WHERE account = ?", (account,))
+        else:
+            self.execute("DELETE FROM imported WHERE account = ? AND digest = ?", (account, digest))

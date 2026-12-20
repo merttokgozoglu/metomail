@@ -1,4 +1,5 @@
-"""Command line: run the server, set the password, print an account's access token."""
+"""Command line: run the server, set the password, import mail, print an
+account's access token."""
 
 from __future__ import annotations
 
@@ -68,6 +69,81 @@ def _setup_code(settings: Settings) -> int:
     return 0
 
 
+def _import(settings: Settings, args: argparse.Namespace) -> int:
+    """Import a Tuta export or a Maildir backup into an account."""
+    import signal
+    import threading
+    from pathlib import Path
+
+    from metomail import importer
+    from metomail.accounts import AccountError, Accounts
+    from metomail.maildir import write_notmuch_config
+    from metomail.service import AccountService
+    from metomail.store import Store
+
+    root = Path(args.source).expanduser()
+    try:
+        source = importer.scan(root, args.kind)
+    except importer.ImportError_ as exc:
+        print(f"{root}: {exc}", file=sys.stderr)
+        return 1
+    label = {"tuta": "Tuta export", "maildir": "Maildir backup"}[source.kind]
+    print(f"{source.root}: {label}, {source.messages} messages")
+    for folder in source.folders:
+        where = folder.role or f"folder {'/'.join(folder.parts)!r}"
+        print(f"  {folder.label:<32} -> {where} ({len(folder.files)})")
+    if args.dry_run:
+        return 0
+    if bool(args.account) == bool(args.new_local):
+        print("Name the account to import into: --account ID or --new-local EMAIL", file=sys.stderr)
+        return 2
+    settings.ensure_dirs()
+    store = Store(settings.db_path)
+    accounts = Accounts(store, settings)
+    if args.new_local:
+        try:
+            account = accounts.create_local(args.new_local.strip(), (args.name or "").strip())
+        except AccountError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        print(f"Created the local archive {account.id}")
+    else:
+        found = accounts.get(args.account)
+        if found is None:
+            known = ", ".join(a.id for a in accounts.all()) or "none yet"
+            print(f"No account {args.account!r} (accounts: {known})", file=sys.stderr)
+            return 1
+        account = found
+    write_notmuch_config(account, accounts)
+    svc = AccountService(account, accounts, store)
+    stop = threading.Event()
+    signal.signal(signal.SIGINT, lambda *_: stop.set())  # finish the batch, then stop
+
+    def progress(report: importer.Report) -> None:
+        if sys.stderr.isatty():
+            print(f"\r  {report.done}/{report.total}", end="", file=sys.stderr, flush=True)
+
+    report = importer.Importer(svc, source, root.name, stop, progress).run()
+    if sys.stderr.isatty():
+        print(file=sys.stderr)
+    print(
+        f"{report.imported} imported, {report.duplicates} already there, "
+        f"{report.skipped} skipped"
+        + (f", {report.unsettled} still being written" if report.unsettled else "")
+    )
+    for line in report.errors:
+        print(f"  {line}", file=sys.stderr)
+    if report.queued and report.imported:
+        print(
+            "They are queued for upload to the mail server: metomail uploads them at its "
+            "next sync (Sync now in the web UI, or within METOMAIL_SYNC_INTERVAL)."
+        )
+    if report.state != "done":
+        print(f"Import {report.state}: {report.error}".rstrip(": "), file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="metomail", description="Self-hosted webmail.")
     parser.add_argument("--version", action="version", version=f"metomail {__version__}")
@@ -80,6 +156,23 @@ def main(argv: list[str] | None = None) -> int:
         help="print a fresh OAuth access token for an account (mbsync's PassCmd)",
     )
     token.add_argument("account_dir", help="the account's directory, <data>/accounts/<id>")
+    imp = sub.add_parser(
+        "import",
+        help="import a Tuta export or a Maildir backup into an account",
+        description="Import a Tuta export (folders of .eml files) or a Maildir backup. "
+        "Into a local archive the messages are stored at once; into an IMAP account they "
+        "are uploaded to its server by the running metomail. Importing again adds nothing "
+        "twice.",
+    )
+    imp.add_argument("source", help="the export or backup folder")
+    target = imp.add_mutually_exclusive_group()
+    target.add_argument("--account", metavar="ID", help="an existing account")
+    target.add_argument(
+        "--new-local", metavar="EMAIL", help="create a local archive (no server) for this address"
+    )
+    imp.add_argument("--name", help="the name of a new local archive's owner")
+    imp.add_argument("--kind", choices=["tuta", "maildir"], help="instead of detecting it")
+    imp.add_argument("--dry-run", action="store_true", help="only show what would go where")
     args = parser.parse_args(argv)
     if args.command == "oauth-token":
         from metomail.oauth import print_token
@@ -90,6 +183,8 @@ def main(argv: list[str] | None = None) -> int:
         return _set_password(settings)
     if args.command == "setup-code":
         return _setup_code(settings)
+    if args.command == "import":
+        return _import(settings, args)
     return _serve(settings)
 
 

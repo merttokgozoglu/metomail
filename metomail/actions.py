@@ -14,7 +14,8 @@ then carried to the server:
 
 Server operations are queued in the store and applied by the account's sync
 worker before each mbsync run, in order, so an undo queued after an archive
-simply moves the message back.
+simply moves the message back. A local archive has no server: the same queue
+is applied to its Maildir by :class:`metomail.localstore.LocalClient`.
 
 **Which copy.** Several local files can share a Message-ID: mail you sent
 yourself is in INBOX and Sent, and a sender can reuse the Message-ID of a
@@ -41,6 +42,7 @@ from typing import TYPE_CHECKING, Any
 
 from metomail.accounts import Account
 from metomail.imap import ImapError, Outcome, WriteClient
+from metomail.localstore import LocalClient
 from metomail.maildir import role_folder
 from metomail.mbsync import far_uid, server_folder
 from metomail.notmuch import Notmuch, NotmuchError, id_query, validate_tag
@@ -161,6 +163,27 @@ class Actions:
     def queue_append(self, role: str, raw: bytes, flags: str = "(\\Seen)") -> None:
         """Store a copy of a message on the server (e.g. in Sent), spooled to
         disk first so it survives a restart and an unreachable server."""
+        dest, record = self._destination(role)
+        self.queue_file(dest, raw, flags, record_role=record)
+        self.svc.kick()
+
+    def queue_file(
+        self,
+        dest: str,
+        raw: bytes,
+        flags: str = "(\\Seen)",
+        date: float | None = None,
+        record_role: str | None = None,
+        same_size: bool = False,
+        digest: str | None = None,
+    ) -> None:
+        """Queue filing ``raw`` in the local folder ``dest`` (created on the
+        server when missing), spooled to disk first. ``date`` is the arrival
+        time to keep; ``same_size``: a message with its Message-ID there is
+        only taken for it when its size is the same (see WriteClient.append);
+        ``digest``: an import's record of it, forgotten if the server never
+        takes it, so importing again tries again. The caller kicks the sync
+        worker."""
         spool = self.svc.accounts.dir(self.account.id) / "outbox"
         spool.mkdir(parents=True, exist_ok=True)
         name = f"{uuid.uuid4().hex}.eml"
@@ -177,19 +200,20 @@ class Actions:
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
-        dest, record = self._destination(role)
-        self.svc.store.enqueue_op(
-            self.account.id,
-            "append",
-            {
-                "ids": [],
-                "file": name,
-                "dest": self._server(dest),
-                "flags": flags,
-                "record_role": record,
-            },
-        )
-        self.svc.kick()
+        payload: dict[str, Any] = {
+            "ids": [],
+            "file": name,
+            "dest": self._server(dest),
+            "flags": flags,
+            "record_role": record_role,
+        }
+        if date:
+            payload["date"] = date
+        if same_size:
+            payload["same_size"] = True
+        if digest:
+            payload["digest"] = digest
+        self.svc.store.enqueue_op(self.account.id, "append", payload)
 
     # --- folders and copies ----------------------------------------------------
 
@@ -434,6 +458,18 @@ class Actions:
 # --- applying the queue ------------------------------------------------------------
 
 
+def _batches(svc: AccountService) -> Iterable[dict[str, Any]]:
+    """Every queued change, in order, read a batch at a time. Each change is
+    offered once per run: one that fails waits for the next sync."""
+    after = 0
+    while True:
+        ops = svc.store.pending_ops(svc.account.id, after=after)
+        if not ops:
+            return
+        yield from ops
+        after = ops[-1]["id"]
+
+
 def run_pending(svc: AccountService) -> tuple[int, int]:
     """Apply queued server operations, in order. Called by the sync worker
     before mbsync runs. Returns (applied, failed).
@@ -441,16 +477,20 @@ def run_pending(svc: AccountService) -> tuple[int, int]:
     Network and login failures stop the batch without counting as attempts:
     an outage must not make queued changes give up. Other failures are retried
     on later syncs and dropped, with a log line, after MAX_ATTEMPTS.
+
+    A local archive's changes are applied to its Maildir instead
+    (:class:`metomail.localstore.LocalClient`); there is nothing to sign in to.
     """
     store, account = svc.store, svc.account
-    ops = store.pending_ops(account.id)
-    if not ops:
+    if not store.count_pending_ops(account.id):
         return 0, 0
     applied = failed = 0
     kinds: Counter[str] = Counter()
-    client: WriteClient | None = None
+    client: WriteClient | LocalClient | None = None
+    if account.local:
+        client = LocalClient(svc.nm)
     try:
-        for op in ops:
+        for op in _batches(svc):
             if client is None:
                 try:
                     credential = svc.credential()
@@ -461,7 +501,7 @@ def run_pending(svc: AccountService) -> tuple[int, int]:
                     break
             try:
                 if client is None:
-                    client = WriteClient(account.imap, credential, account.roles.get("all"))
+                    client = WriteClient(account.server, credential, account.roles.get("all"))
                 _apply(client, svc, op)
                 store.finish_op(op["id"])
                 applied += 1
@@ -484,9 +524,9 @@ def run_pending(svc: AccountService) -> tuple[int, int]:
                 # this change, and start the next on a fresh connection.
                 failed += 1
                 _fail(store, svc, op, str(exc))
-                if client is not None:
+                if client is not None and not account.local:
                     client.close()
-                client = None
+                    client = None
             except (OSError, ValueError, KeyError) as exc:
                 failed += 1
                 _fail(store, svc, op, str(exc))
@@ -520,13 +560,18 @@ def _fail(store: Store, svc: AccountService, op: dict[str, Any], error: str) -> 
         )
         if op["op"] == "append":
             _keep_unfiled(svc, op["payload"].get("file", ""))
+            if op["payload"].get("digest"):
+                # An import the server refused: not imported, so a later
+                # import of the same source tries it again.
+                store.forget_imported(account.id, op["payload"]["digest"])
         store.finish_op(op["id"])
     else:
         store.fail_op(op["id"], error)
 
 
 def _keep_unfiled(svc: AccountService, name: str) -> None:
-    """A sent message the server would not file: keep it, never delete it."""
+    """A message the server would not file (a Sent copy, an imported message):
+    keep it, never delete it."""
     outbox = svc.accounts.dir(svc.account.id) / "outbox"
     path = outbox / name
     if not name or "/" in name or not path.is_file():
@@ -534,7 +579,7 @@ def _keep_unfiled(svc: AccountService, name: str) -> None:
     failed = outbox / "failed"
     failed.mkdir(exist_ok=True)
     os.replace(path, failed / name)
-    log.error("%s: kept the unfiled Sent copy in %s", svc.account.id, failed / name)
+    log.error("%s: kept the unfiled message in %s", svc.account.id, failed / name)
 
 
 _NEAR_UID = re.compile(r",U=(\d+)")
@@ -577,10 +622,10 @@ def uid_locations(svc: AccountService, message_id: str) -> dict[str, tuple[int, 
     return known
 
 
-def _apply(client: WriteClient, svc: AccountService, op: dict[str, Any]) -> None:
+def _apply(client: WriteClient | LocalClient, svc: AccountService, op: dict[str, Any]) -> None:
     kind, p = op["op"], op["payload"]
     account = svc.account
-    for mid in p.get("ids", []):
+    for mid in [] if account.local else p.get("ids", []):
         if mid not in client.uids:
             locations = uid_locations(svc, mid)
             if locations is not None:
@@ -603,7 +648,13 @@ def _apply(client: WriteClient, svc: AccountService, op: dict[str, Any]) -> None
     elif kind == "append":
         path = svc.accounts.dir(account.id) / "outbox" / p["file"]
         if path.exists():
-            client.append(p["dest"], path.read_bytes(), p.get("flags", "(\\Seen)"))
+            client.append(
+                p["dest"],
+                path.read_bytes(),
+                p.get("flags", "(\\Seen)"),
+                p.get("date"),
+                same_size=bool(p.get("same_size")),
+            )
             path.unlink()
     else:
         log.error("Unknown queued operation %r for %s; dropping it", kind, account.id)

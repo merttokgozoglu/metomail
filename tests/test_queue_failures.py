@@ -65,7 +65,14 @@ class Client:
     def move(self, sources: list[str], mid: str, dest: str) -> str:
         return self._act(f"move {mid}")
 
-    def append(self, folder: str, raw: bytes, flags: str = "(\\Seen)") -> None:
+    def append(
+        self,
+        folder: str,
+        raw: bytes,
+        flags: str = "(\\Seen)",
+        date: float | None = None,
+        same_size: bool = False,
+    ) -> None:
         self._act("append")
 
     def close(self) -> None:

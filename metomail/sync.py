@@ -13,6 +13,9 @@ one sync:
 4. index, and bring folder-derived tags in line with the files (skipped
    while changes are still queued, so it cannot undo them);
 5. for Gmail, import label changes.
+
+A local archive has no server: its worker indexes, applies queued changes to
+the Maildir itself, indexes again and reconciles tags.
 """
 
 from __future__ import annotations
@@ -196,6 +199,10 @@ class AccountWorker:
             try:
                 write_notmuch_config(account, accounts)
                 ensure_database(self.svc.nm)
+                if account.local:
+                    self._sync_local()
+                    st.state, st.last_success = "idle", time.time()
+                    return
                 # Server changes first (moves, deletions, Sent copies), then
                 # mbsync mirrors the result. Changes queued while mbsync runs
                 # wake the worker again and go out on the next pass.
@@ -232,6 +239,18 @@ class AccountWorker:
                 st.finished_at = time.time()
                 st.pending = self.svc.store.count_pending_ops(account.id)
                 self.svc.invalidate_counts()
+
+    def _sync_local(self) -> None:
+        """A local archive: its queued changes are made to the Maildir. Index
+        first, so they find the files that arrived since the last run."""
+        st, nm, account = self.status, self.svc.nm, self.svc.account
+        st.phase = "indexing"
+        nm.new()
+        self._apply_pending()
+        st.phase = "indexing"
+        nm.new()
+        pending_left = self.svc.store.count_pending_ops(account.id)
+        reconcile(nm, account, full=pending_left == 0)
 
     def _apply_pending(self) -> None:
         self.status.phase = "pending"
@@ -324,7 +343,7 @@ class AccountWorker:
                 )
             if connect_error and code != 0:
                 # mbsync exits 1 for these too; that is no partial sync.
-                raise SyncFailed(f"Cannot reach {account.imap.host}: {connect_error}")
+                raise SyncFailed(f"Cannot reach {account.server.host}: {connect_error}")
             if limited:
                 st.rate_limited = True
                 self.rate.limited()

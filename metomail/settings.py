@@ -79,12 +79,17 @@ class Settings:
     sync_interval: int = 300
     log_level: str = "info"
     frontend_dir: Path | None = None
+    # Where the web UI looks for exports and backups to import; None means
+    # <data>/import. The command line imports from anywhere.
+    import_dir: Path | None = None
 
     def __post_init__(self) -> None:
         # Accept str paths from callers; everything below assumes Path.
         object.__setattr__(self, "data_dir", Path(self.data_dir))
         if self.frontend_dir is not None:
             object.__setattr__(self, "frontend_dir", Path(self.frontend_dir))
+        if self.import_dir is not None:
+            object.__setattr__(self, "import_dir", Path(self.import_dir))
 
     @property
     def db_path(self) -> Path:
@@ -98,11 +103,16 @@ class Settings:
     def mail_root(self) -> Path:
         return self.data_dir / "mail"
 
+    @property
+    def imports(self) -> Path:
+        return self.import_dir or self.data_dir / "import"
+
     @classmethod
     def from_env(cls) -> Settings:
         data_dir = os.environ.get("METOMAIL_DATA_DIR", "").strip()
         proxies = os.environ.get("METOMAIL_TRUSTED_PROXIES", "").strip()
         frontend = os.environ.get("METOMAIL_FRONTEND_DIR", "").strip()
+        import_dir = os.environ.get("METOMAIL_IMPORT_DIR", "").strip()
         return cls(
             data_dir=Path(data_dir).expanduser() if data_dir else _default_data_dir(),
             host=os.environ.get("METOMAIL_HOST", "127.0.0.1").strip() or "127.0.0.1",
@@ -113,6 +123,7 @@ class Settings:
             sync_interval=max(0, _int("METOMAIL_SYNC_INTERVAL", 300)),
             log_level=os.environ.get("METOMAIL_LOG_LEVEL", "info").strip().lower() or "info",
             frontend_dir=Path(frontend) if frontend else None,
+            import_dir=Path(import_dir).expanduser() if import_dir else None,
         )
 
     def ensure_dirs(self) -> None:

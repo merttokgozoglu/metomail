@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { ApiError, createAccount, detectAccount, googleConfig, type Account, type OAuthClientConfig,
-         type Security, type Server, type Suggestion } from './api'
+import { ApiError, createAccount, createLocalAccount, detectAccount, googleConfig, type Account,
+         type OAuthClientConfig, type Security, type Server, type Suggestion } from './api'
 import { GoogleClientSetup, GoogleSignInButton } from './GoogleSignIn'
 
 interface Props {
@@ -26,7 +26,15 @@ export function useRevealed<T extends HTMLElement>(message: unknown) {
   return ref
 }
 
-export function AccountForm({ onCreated, onCancel, first }: Props) {
+export function AccountForm(props: Props) {
+  // 'local': a local archive, with no server (Tuta exports, old Maildir backups).
+  const [kind, setKind] = useState<'imap' | 'local'>('imap')
+  return kind === 'local'
+    ? <LocalArchiveForm {...props} onImap={() => setKind('imap')} />
+    : <ImapAccountForm {...props} onLocal={() => setKind('local')} />
+}
+
+function ImapAccountForm({ onCreated, onCancel, first, onLocal }: Props & { onLocal: () => void }) {
   const [step, setStep] = useState<'email' | 'details'>('email')
   const [email, setEmail] = useState('')
   const [name, setName] = useState('')
@@ -132,6 +140,11 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
                 {!suggestion.known && (
                   <div>We guessed the server settings below; check them if connecting fails.</div>
                 )}
+                {suggestion.provider === 'tuta' && (
+                  <button type="button" className="link-btn" onClick={onLocal}>
+                    Keep a local archive for Tuta mail
+                  </button>
+                )}
               </div>
             </div>
 
@@ -217,6 +230,74 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
           Passwords and Google sign-ins are stored on this server only, readable by the metomail
           process, and are used to talk to your mail provider.
         </p>
+        <p className="muted small">
+          No IMAP, or a server that is gone?{' '}
+          <button type="button" className="link-btn inline" onClick={onLocal}>
+            Keep a local archive
+          </button>{' '}
+          for Tuta exports and Maildir backups.
+        </p>
+      </form>
+    </div>
+  )
+}
+
+/** A mailbox with no server: its mail comes from imports (Tuta's export, Maildir
+ *  backups of old servers), and stays on this server only. */
+function LocalArchiveForm({ onCreated, onCancel, first, onImap }: Props & { onImap: () => void }) {
+  const [email, setEmail] = useState('')
+  const [name, setName] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const errorRef = useRevealed<HTMLDivElement>(error)
+
+  const create = async (e: FormEvent) => {
+    e.preventDefault()
+    setError(null)
+    setBusy(true)
+    try {
+      onCreated(await createLocalAccount(email.trim(), name.trim()))
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Something went wrong')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="onboarding">
+      <form className="onboarding-card" onSubmit={create}>
+        <div className="onboarding-head">
+          <span aria-hidden="true" className="material-icons-outlined">inventory_2</span>
+          <div>
+            <h2>{first ? 'Start with a local archive' : 'Add a local archive'}</h2>
+            <p className="muted">
+              A mailbox with no mail server: you fill it by importing Tuta&apos;s mail export or
+              Maildir backups of old servers (Settings → Accounts → Import mail). Its mail is kept
+              on this server only.
+            </p>
+          </div>
+        </div>
+        {error && <div className="form-error" role="alert" ref={errorRef}><strong>{error}</strong></div>}
+        <label className="field">
+          <span>Email address <em>(the archive&apos;s own)</em></span>
+          <input type="email" value={email} onChange={e => setEmail(e.target.value)}
+                 placeholder="you@tuta.com" autoComplete="email" autoFocus required />
+        </label>
+        <label className="field">
+          <span>Your name</span>
+          <input value={name} onChange={e => setName(e.target.value)} autoComplete="name"
+                 placeholder="Ada Lovelace" />
+        </label>
+        <div className="form-actions">
+          <button type="button" className="btn-secondary" onClick={onCancel ?? onImap}>
+            {onCancel ? 'Cancel' : 'Back'}
+          </button>
+          <button type="submit" className="btn-primary" disabled={busy}>
+            {busy ? 'Creating…' : 'Create archive'}
+          </button>
+        </div>
+        <button type="button" className="link-btn" onClick={onImap}>Add an IMAP account instead</button>
       </form>
     </div>
   )

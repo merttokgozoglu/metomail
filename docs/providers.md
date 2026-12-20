@@ -18,6 +18,7 @@ report what worked in an issue ([CONTRIBUTING.md](../CONTRIBUTING.md#ways-to-hel
 | **Proton Mail** | 127.0.0.1:1143 (STARTTLS) via [Proton Mail Bridge](https://proton.me/mail/bridge) | 127.0.0.1:1025 | Run Bridge where metomail can reach it; use the Bridge password. |
 | **Your own server** (Dovecot, Cyrus, Stalwart…) | usually your host:993 | your host:465 or 587 | Nothing special. |
 | **Outlook.com / Microsoft 365** | — | — | Not supported yet: Microsoft requires OAuth2 sign-in, which metomail has for Google only so far. Planned. |
+| **Tuta** (tuta.com, tutanota.com, …) | — | — | No IMAP or SMTP. Keep a **local archive** and import the mail export of Tuta's desktop app into it, again whenever you like: [import.md](import.md). Read-only: it cannot send as Tuta. |
 
 ## How folders are understood
 

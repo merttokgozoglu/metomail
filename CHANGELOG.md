@@ -4,6 +4,31 @@ All notable changes to metomail are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+Tuta mail and old Maildir backups can now be brought into metomail.
+
+### Added
+
+- Local archives: accounts with no mail server, for Tuta (which offers no
+  IMAP) and for mail of servers that are gone. Archive, move, delete and
+  undo work on the archive's own Maildir, through the same queue and rules
+  as on a server. Adding a Tuta address offers one.
+- Importing Tuta's mail export (folders of `.eml` files, folder names in any
+  language Tuta writes them) and Maildir backups (Maildir++, Courier's
+  `INBOX.` folders, folders in folders, modified UTF-7 names; read, starred
+  and answered state kept), from **Settings → Accounts → Import mail** (from
+  the import folder, `METOMAIL_IMPORT_DIR`, only) and with
+  `metomail import` ([docs/import.md](docs/import.md)). Into a local archive
+  the mail is stored at once; into an IMAP account it is uploaded to the
+  server first, keeping the day each message arrived. Importing again adds
+  nothing twice, and mail deleted after an import does not come back.
+
+### Changed
+
+- Queued server changes are applied in full on each sync, a batch of 500 at
+  a time, instead of the first 500.
+
 ## [1.4.0] - 2026-12-20
 
 AI agents can now use your mail through metomail, with a token per agent and

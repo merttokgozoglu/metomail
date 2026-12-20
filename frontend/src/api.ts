@@ -27,7 +27,8 @@ export interface Account {
   id: string
   email: string
   name: string
-  imap: Server
+  /** null for a local archive, which has no server. */
+  imap: Server | null
   smtp: Server | null
   provider: string
   topology: 'folders' | 'allmail'
@@ -38,6 +39,8 @@ export interface Account {
   sync_enabled: boolean
   save_sent: boolean
   auth: 'password' | 'oauth'
+  /** 'local': a local archive, filled by importing exports and backups. */
+  kind: 'imap' | 'local'
   created: number
   status: SyncStatus
 }
@@ -390,6 +393,52 @@ export const updateAccount = (id: string, update: AccountUpdate) =>
   request<Account>('PATCH', acct(id), update)
 export const deleteAccount = (id: string, deleteMail: boolean) =>
   request<{ ok: boolean }>('DELETE', `${acct(id)}?delete_mail=${deleteMail}`)
+export const createLocalAccount = (email: string, name: string) =>
+  post<Account>('/accounts/local', { email, name })
+
+// --- importing exports and backups ----------------------------------------------
+
+export type ImportKind = 'tuta' | 'maildir'
+
+export interface ImportSourceFolder {
+  label: string
+  role: string | null
+  folder: string | null
+  messages: number
+}
+
+export interface ImportSource {
+  name: string
+  /** null: neither .eml files nor Maildir folders were found in it. */
+  kind: ImportKind | null
+  messages: number
+  folders: ImportSourceFolder[]
+}
+
+export interface ImportReport {
+  state: 'idle' | 'running' | 'done' | 'stopped' | 'error'
+  source?: string
+  kind?: ImportKind
+  total?: number
+  done?: number
+  imported?: number
+  duplicates?: number
+  skipped?: number
+  unsettled?: number
+  /** The messages wait in the account's queue for upload (IMAP accounts). */
+  queued?: boolean
+  folders?: Record<string, number>
+  errors?: string[]
+  error?: string
+}
+
+export const importSources = () =>
+  get<{ directory: string; sources: ImportSource[] }>('/import/sources')
+export const importStatus = (account: string) => get<ImportReport>(`${acct(account)}/import`)
+export const startImport = (account: string, source: string) =>
+  post<ImportReport>(`${acct(account)}/import`, { source })
+export const stopImport = (account: string) =>
+  request<{ ok: boolean }>('DELETE', `${acct(account)}/import`)
 export const syncAccount = (id: string) => post(`${acct(id)}/sync`)
 
 export function subscribeSync(onStatus: (s: Record<string, SyncStatus>) => void): () => void {
