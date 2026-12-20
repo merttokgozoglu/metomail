@@ -4,6 +4,17 @@ All notable changes to metomail are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- A first download of a large mailbox shows mail as it arrives again. The
+  inbox stayed empty and the progress at "0 new" until mbsync had finished
+  everything, which for tens of thousands of messages takes hours: isync
+  reports its progress only to a terminal, so metomail never saw any and
+  never indexed in between. It now indexes every 30 seconds while mbsync
+  runs, whatever mbsync prints, and counts what it indexed as progress.
+
 ## [1.4.0] - 2026-12-20
 
 AI agents can now use your mail through metomail, with a token per agent and

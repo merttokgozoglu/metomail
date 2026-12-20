@@ -17,11 +17,13 @@ one sync:
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -109,6 +111,35 @@ class SyncStatus:
             "rate_limited": self.rate_limited,
             "pending": self.pending,
         }
+
+
+class _PassCount:
+    """New mail in one mbsync pass, counted two ways; the status shows the larger.
+
+    One is what the index has taken in so far, the other mbsync's own count,
+    which through a pipe comes only in its summary at the very end.
+    """
+
+    def __init__(self, status: SyncStatus):
+        self._status = status
+        self._before = status.pulled
+        self._indexed = 0
+        self._reported = 0
+        self._lock = threading.Lock()  # the indexer thread counts too
+
+    def indexed(self, n: int) -> None:
+        with self._lock:
+            self._indexed += n
+            self._show()
+
+    def reported(self, n: int) -> None:
+        # A terminal gets a running total; keep the largest.
+        with self._lock:
+            self._reported = max(self._reported, n)
+            self._show()
+
+    def _show(self) -> None:
+        self._status.pulled = self._before + max(self._indexed, self._reported)
 
 
 class AuthFailed(Exception):
@@ -282,10 +313,10 @@ class AccountWorker:
             connect_error = ""
             first_error = ""
             remote = 0
-            last_index = time.monotonic()
+            pulled = _PassCount(st)
 
-            def on_event(ev: mbsync.Event, pulled_before: int = pulled_before) -> None:
-                nonlocal limited, auth_error, sasl_missing, credential_error, remote, last_index
+            def on_event(ev: mbsync.Event, pulled: _PassCount = pulled) -> None:
+                nonlocal limited, auth_error, sasl_missing, credential_error, remote
                 nonlocal connect_error, first_error
                 if ev.kind == "rate_limit":
                     limited = True
@@ -305,12 +336,12 @@ class AccountWorker:
                     remote += ev.count
                     st.remote_total = max(st.remote_total, remote)
                 elif ev.kind == "pulled":
-                    st.pulled += ev.count
-                if time.monotonic() - last_index > self.INDEX_EVERY and st.pulled > pulled_before:
-                    last_index = time.monotonic()
-                    self._index_incrementally()
+                    pulled.reported(ev.count)
 
-            code = mbsync.run(config, account.id, on_event, on_start=self._track)
+            code = self._run_indexing(
+                functools.partial(mbsync.run, config, account.id, on_event, on_start=self._track),
+                pulled.indexed,
+            )
             if sasl_missing:
                 raise SyncFailed(
                     "mbsync cannot sign in with OAuth: Cyrus SASL's XOAUTH2 plugin is not "
@@ -358,14 +389,51 @@ class AccountWorker:
     def _track(self, proc: subprocess.Popen[str]) -> None:
         self._proc = proc
 
-    def _index_incrementally(self) -> None:
-        """Index what has arrived so far, tagging only the new messages."""
+    def _run_indexing(self, run: Callable[[], int], on_indexed: Callable[[int], None]) -> int:
+        """Run mbsync, indexing what it has written every INDEX_EVERY seconds.
+
+        A timer, not mbsync's output, decides when: isync prints its progress
+        counter only to a terminal, and through a pipe says nothing between
+        opening a folder and its final summary, which for a first download of
+        a large mailbox is hours (live, 2026-12-21). mbsync writes each message
+        to tmp/ and renames it into place, so the index never sees half a file.
+        """
+        done = threading.Event()
+
+        def index_while_running() -> None:
+            while not done.wait(self.INDEX_EVERY):
+                try:
+                    added = self._index_incrementally()
+                except Exception:  # never let the indexer take the sync down
+                    log.exception("Incremental index of %s crashed", self.svc.account.id)
+                    continue
+                if added:
+                    on_indexed(added)
+
+        indexer = threading.Thread(
+            target=index_while_running, name=f"index-{self.svc.account.id}", daemon=True
+        )
+        indexer.start()
+        try:
+            return run()
+        finally:
+            done.set()
+            indexer.join()
+
+    def _index_incrementally(self) -> int:
+        """Index what has arrived so far, tagging only the new messages.
+
+        Returns how many messages were new to the index.
+        """
         try:
             self.svc.nm.new()
+            added = self.svc.nm.count("tag:new", include_excluded=True)
             reconcile(self.svc.nm, self.svc.account, full=False)
             self.svc.invalidate_counts()
+            return added
         except NotmuchError as exc:
             log.warning("Incremental index of %s failed: %s", self.svc.account.id, exc)
+            return 0
 
     def _gmail_labels(self) -> None:
         from metomail.gmail import LabelSync
