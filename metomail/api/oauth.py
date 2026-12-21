@@ -207,6 +207,7 @@ def _create(
         topology=found["topology"],
         roles=found["roles"],
         separator=found["separator"],
+        prefix=found["prefix"],
         gmail_labels=bool(found["gmail_labels"]),
         save_sent=found["topology"] != "allmail",
         auth="oauth",

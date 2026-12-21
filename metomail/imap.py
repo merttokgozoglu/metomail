@@ -341,6 +341,7 @@ class ProbeResult:
     capabilities: list[str]
     folders: list[Folder]
     separator: str
+    prefix: str = ""  # of the user's own folders: "INBOX." on Courier and cPanel
     roles: dict[str, str] = field(default_factory=dict)
     topology: str = "folders"
     provider: str = "generic"
@@ -354,6 +355,7 @@ class ProbeResult:
             "provider": self.provider,
             "topology": self.topology,
             "separator": self.separator,
+            "prefix": self.prefix,
             "roles": self.roles,
             "gmail_labels": self.gmail,
             "folders": [
@@ -455,6 +457,27 @@ def resolve_roles(
     return roles, topology, provider
 
 
+_NAMESPACE = re.compile(rb'^\(\("((?:[^"\\]|\\.)*)" ')
+
+
+def _prefix(conn: imaplib.IMAP4) -> str:
+    """What the server puts before the names of the user's own folders (RFC
+    2342). isync leaves it out of the names on disk."""
+    if "NAMESPACE" not in conn.capabilities:
+        return ""
+    typ, data = conn.namespace()
+    m = _NAMESPACE.match(data[0]) if typ == "OK" and data and data[0] else None
+    return _unquote(b'"' + m[1] + b'"') if m else ""
+
+
+def folder_prefix(server: Server, password: str | Credential) -> str:
+    conn = connect(server, password)
+    try:
+        return _prefix(conn)
+    finally:
+        _logout(conn)
+
+
 def probe(server: Server, password: str | Credential) -> ProbeResult:
     conn = connect(server, password)
     try:
@@ -463,6 +486,7 @@ def probe(server: Server, password: str | Credential) -> ProbeResult:
         if typ != "OK":
             raise ImapError("The server did not list its folders", "protocol")
         folders, separator = parse_list(data)
+        prefix = _prefix(conn)
     finally:
         _logout(conn)
     roles, topology, provider = resolve_roles(folders, separator, caps)
@@ -470,6 +494,7 @@ def probe(server: Server, password: str | Credential) -> ProbeResult:
         capabilities=caps,
         folders=folders,
         separator=separator,
+        prefix=prefix,
         roles=roles,
         topology=topology,
         provider=provider,

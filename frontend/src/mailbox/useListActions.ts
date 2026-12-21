@@ -27,12 +27,12 @@ const LEAVE_TO: Partial<Record<Action, string>> = { archive: 'archive', trash: '
  *  where each message came from; this is the fallback, and Gmail's labels and
  *  searches keep the Inbox: where a message came from is not known there. */
 export function undoFor(action: Action, source: string | null, folder: string | undefined,
-                        account: { topology: string; roles: Record<string, string> }):
+                        account: { topology: string; roles: Record<string, string>; role_folders?: Record<string, string> }):
     { action: Action; folder?: string; source: string | null } | null {
   const now = action === 'move' ? (folder ? `folder:${folder}` : null) : (LEAVE_TO[action] ?? null)
   let from: string | null = null
   if (source?.startsWith('folder:')) from = source.slice('folder:'.length)
-  else if (source && source !== 'inbox' && account.topology === 'folders') from = account.roles[source] ?? null
+  else if (source && source !== 'inbox' && account.topology === 'folders') from = (account.role_folders ?? account.roles)[source] ?? null
   if (from && (LEAVE_TO[action] || action === 'move')) return { action: 'move', folder: from, source: now }
   if (action === 'move' && source === 'inbox') return { action: 'inbox', source: now }
   const undo = UNDO[action]

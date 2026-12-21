@@ -18,6 +18,7 @@ one sync:
 from __future__ import annotations
 
 import functools
+import imaplib
 import json
 import logging
 import subprocess
@@ -31,6 +32,7 @@ from typing import TYPE_CHECKING, Any
 from metomail import mbsync
 from metomail.actions import run_pending
 from metomail.gmail import begin_first_download, retire_inbox_mirror
+from metomail.imap import ImapError, folder_prefix
 from metomail.maildir import ensure_database, reconcile, write_notmuch_config
 from metomail.notmuch import NotmuchError
 from metomail.oauth import OAuthError
@@ -117,7 +119,8 @@ class SyncStatus:
 # indexed as it arrives (see AccountWorker._run_indexing). Holds the number of
 # failed syncs so far, or OVER while Gmail's own FIRST_DOWNLOAD outlives it.
 DOWNLOADING = ".metomail-downloading"
-OVER = -1
+OVER = -2
+OVER_141 = -1  # as 1.4.1 wrote it, also for a Gmail account whose All Mail it did not find
 
 
 class _PassCount:
@@ -241,6 +244,7 @@ class AccountWorker:
                 # mbsync mirrors the result. Changes queued while mbsync runs
                 # wake the worker again and go out on the next pass.
                 gmail = account.topology == "allmail"
+                self._learn_prefix()
                 if gmail:
                     begin_first_download(account, self.svc.nm.mail_dir)
                 self._downloading = self._first_download_running()
@@ -277,6 +281,24 @@ class AccountWorker:
                 st.pending = self.svc.store.count_pending_ops(account.id)
                 self.svc.invalidate_counts()
 
+    def _learn_prefix(self) -> None:
+        """Ask the server once, for an account from before 1.4.2, what it puts
+        before its folders' names."""
+        account = self.svc.account
+        if account.prefix is not None:
+            return
+        try:
+            account.prefix = folder_prefix(account.imap, self.svc.credential())
+        except (ImapError, OAuthError, OSError, imaplib.IMAP4.error) as exc:
+            if isinstance(exc, ImapError) and exc.kind == "auth":
+                # One refused login a sync is enough: some hosts lock out who
+                # tries more.
+                raise AuthFailed(self._auth_message()) from exc
+            # The sync that follows meets the same trouble, and says so.
+            log.warning("%s: could not ask for its folder prefix: %s", account.id, exc)
+            return
+        self.svc.accounts.save(account)
+
     def _apply_pending(self) -> None:
         self.status.phase = "pending"
         run_pending(self.svc)  # logs what it applied
@@ -311,12 +333,13 @@ class AccountWorker:
         st = self.status
         deadline = time.time() + self.MAX_RUN_SECONDS
         idle_passes = 0
+        waiting = mbsync.newcomers(self.svc.account, self.svc.nm.mail_dir)
         while time.time() < deadline and not self._stop.is_set():
             # Re-read each pass: switching between a password and Google sign-in
             # replaces the service (and deletes the old credential) mid-sync.
             account = self.svc.account
             self._check_credential()
-            config = mbsync.write_config(account, self.svc.accounts, self.rate.depth)
+            config = mbsync.write_config(account, self.svc.accounts, self.rate.depth, waiting)
             st.phase = "mbsync"
             pulled_before = st.pulled
             limited = False
@@ -390,6 +413,10 @@ class AccountWorker:
                 )
                 st.error_kind = "partial"
             self.rate.success()
+            if waiting:  # now that new mail is here, these as well
+                waiting = []
+                self._index_incrementally()
+                continue
             if st.pulled == pulled_before:
                 idle_passes += 1
                 if idle_passes >= 1:
@@ -415,7 +442,14 @@ class AccountWorker:
         marker = mail_dir / DOWNLOADING
         gmail = mbsync.first_download(mail_dir)
         if marker.exists():
-            if self._read_marker(marker) != OVER:
+            failed = self._read_marker(marker)
+            unseen = gmail and not mbsync.all_mail_synced(self.svc.account, mail_dir)
+            if failed == OVER_141 and unseen:
+                # Its All Mail has a name that is not plain ASCII, and the inbox
+                # was taken for all there is: the download only begins now.
+                failed = 0
+                marker.write_text("0")
+            if failed >= 0:
                 return True
             if gmail:  # over, though the mirror is not retired yet
                 return False

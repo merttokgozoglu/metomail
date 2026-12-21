@@ -153,3 +153,25 @@ def test_uid_sets_are_split_for_long_command_lines() -> None:
     assert [p.count(",") + 1 for p in parts] == [500, 500, 1]
     assert ",".join(parts).split(",") == uids
     assert list(_chunks([])) == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "prefix"),
+    [
+        (b'(("INBOX." ".")) NIL NIL', "INBOX."),
+        (b'(("" "/")) NIL NIL', ""),
+        (b'(("INBOX/" "/")("Archive/" "/")) (("user/" "/")) NIL', "INBOX/"),
+        (b"NIL NIL NIL", ""),
+        (None, ""),
+    ],
+)
+def test_the_prefix_of_the_users_own_folders(answer: bytes | None, prefix: str) -> None:
+    from metomail.imap import _prefix
+
+    class Conn:
+        capabilities = ("IMAP4REV1", "NAMESPACE") if answer else ("IMAP4REV1",)
+
+        def namespace(self) -> tuple[str, list[bytes | None]]:
+            return "OK", [answer]
+
+    assert _prefix(Conn()) == prefix  # type: ignore[arg-type]

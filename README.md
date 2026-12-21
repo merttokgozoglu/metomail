@@ -31,7 +31,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/at-a-glance-dark.svg">
-  <img src="docs/images/readme/at-a-glance-light.svg" alt="71 ms for a page of search results on a 431,000-message mailbox; a 6.1 GB index for 37 GB of mail; 740 tests on every change, 68 in a real browser; one container for amd64 and arm64" width="100%">
+  <img src="docs/images/readme/at-a-glance-light.svg" alt="71 ms for a page of search results on a 431,000-message mailbox; a 6.1 GB index for 37 GB of mail; 756 tests on every change, 68 in a real browser; one container for amd64 and arm64" width="100%">
 </picture>
 
 metomail mirrors your IMAP accounts to Maildir with mbsync, indexes them

@@ -17,7 +17,7 @@ from metomail.api import ctx_of, service_of
 from metomail.auth import SESSION_COOKIE
 from metomail.credentials import Credential, Password
 from metomail.imap import ImapError, probe
-from metomail.maildir import write_notmuch_config
+from metomail.maildir import role_folder, write_notmuch_config
 from metomail.oauth import OAuthError
 
 router = APIRouter(tags=["accounts"])
@@ -76,6 +76,9 @@ def _status(request: Request, account_id: str) -> dict[str, Any]:
 def _public(request: Request, account: Account) -> dict[str, Any]:
     data = account.public()
     data["status"] = _status(request, account.id)
+    # The folders of the roles as the actions name them; "roles" has them as
+    # the server spells them.
+    data["role_folders"] = {role: role_folder(account, role) for role in account.roles}
     return data
 
 
@@ -137,6 +140,7 @@ def create_account(body: CreateBody, request: Request) -> dict[str, Any]:
         topology=found["topology"],
         roles=found["roles"],
         separator=found["separator"],
+        prefix=found["prefix"],
         gmail_labels=bool(found["gmail_labels"]),
         save_sent=found["topology"] != "allmail",
     )
@@ -201,7 +205,8 @@ def update_account(account_id: str, body: UpdateBody, request: Request) -> dict[
         # Keep folders the user assigned unless the server now names its own.
         account.roles = {**account.roles, **found["roles"]}
         account.topology = found["topology"]
-        account.separator, account.gmail_labels = found["separator"], found["gmail_labels"]
+        account.separator, account.prefix = found["separator"], found["prefix"]
+        account.gmail_labels = found["gmail_labels"]
     if body.roles is not None:
         # Only real folders can be assigned; virtual views (all, flagged,
         # important) are Gmail's business and are never mirrored elsewhere.

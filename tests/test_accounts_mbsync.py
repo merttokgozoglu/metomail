@@ -170,10 +170,45 @@ def test_mbsync_output_parsing() -> None:
     )
 
 
-def test_local_folder_maps_separators() -> None:
-    acct = make(separator=".")
-    assert mbsync.local_folder(acct, "INBOX.Sent") == "INBOX/Sent"
-    assert mbsync.local_folder(acct, "inbox") == "INBOX"
+def test_folder_names_on_disk_and_on_the_server() -> None:
+    dotted = make(separator=".")
+    courier = make(separator=".", prefix="INBOX.")
+    for acct, server, local in (
+        (dotted, "INBOX.Sent", "INBOX/Sent"),
+        (dotted, "Work.2024", "Work/2024"),
+        (courier, "INBOX.Sent", "Sent"),
+        (courier, "INBOX.Work.2024", "Work/2024"),
+        (courier, "INBOX", "INBOX"),
+        (make(), "Work/2024", "Work/2024"),
+    ):
+        assert mbsync.local_folder(acct, server) == local
+        assert mbsync.server_folder(acct, local) == server
+    assert mbsync.local_folder(dotted, "inbox") == "INBOX"
+    # A new folder goes below INBOX on disk only when no namespace says so.
+    dotted.roles = courier.roles = {"inbox": "INBOX", "sent": "INBOX.Sent"}
+    assert mbsync.nested_under_inbox(dotted) and not mbsync.nested_under_inbox(courier)
+
+
+def test_a_virtual_folder_synced_before_goes_on(accounts: Accounts) -> None:
+    """Its copies here would otherwise stay as they were for good."""
+    acct = accounts.save(
+        make(roles={"inbox": "INBOX", "important": "&ANY-nemli", "flagged": "Starred"}),
+        imap_password="pw",
+    )
+    mail_dir = accounts.mail_dir(acct.id)
+    name = mbsync.local_folder(acct, "&ANY-nemli")
+    text = mbsync.render(acct, accounts)
+    assert f'!"{name}"' in text and '!"Starred"' in text
+    (mail_dir / name).mkdir(parents=True)
+    (mail_dir / name / mbsync.STATE).touch()
+    text = mbsync.render(acct, accounts)
+    assert f'!"{name}"' not in text and '!"Starred"' in text
+
+
+def test_an_account_from_before_has_no_prefix_yet() -> None:
+    data = make().to_dict()
+    del data["prefix"]
+    assert Account.from_dict(data).prefix is None
 
 
 def test_notmuch_config(accounts: Accounts) -> None:

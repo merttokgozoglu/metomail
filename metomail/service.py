@@ -26,7 +26,7 @@ from metomail import mime
 from metomail.accounts import Account, Accounts
 from metomail.credentials import Credential
 from metomail.maildir import ROLE_TAGS, notmuch_for, role_folder
-from metomail.mbsync import local_folder
+from metomail.mbsync import display_name, local_folder
 from metomail.notmuch import (
     Notmuch,
     NotmuchError,
@@ -770,7 +770,7 @@ class AccountService:
         folder_rows = [
             {
                 "name": f,
-                "display": _display_folder(self.account, f),
+                "display": display_name(f),
                 "query": folder_query(f),
                 "unread": next(counts),
             }
@@ -1105,12 +1105,6 @@ def _safe_id(mid: str) -> bool:
         return True
     except ValueError:
         return False
-
-
-def _display_folder(account: Account, folder: str) -> str:
-    from metomail.imap import decode_mutf7
-
-    return decode_mutf7(folder)
 
 
 __all__ = ["ROLE_TAGS", "AccountService", "escape_phrase", "local_folder"]

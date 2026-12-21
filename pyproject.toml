@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "metomail"
-version = "1.4.1"
+version = "1.4.2"
 description = "Self-hosted, local-first webmail: your IMAP mail on your disk, searched in milliseconds."
 readme = "README.md"
 license = "AGPL-3.0-or-later"

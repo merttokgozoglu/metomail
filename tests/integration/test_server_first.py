@@ -40,7 +40,7 @@ def test_a_refused_destination_keeps_the_original_and_sync_going(
     aid, me = account["id"], account["email"]
     ctx = app_client.app.state.ctx  # type: ignore[attr-defined]
     svc = ctx.service(aid)
-    svc.account.roles["archive"] = "Bad\x7fName"  # a name Dovecot will not create
+    svc.account.roles["archive"] = "x" * 300  # a name Dovecot will not create
     tid = threads(app_client, aid, "in:inbox")["threads"][0]["thread_id"]
     _act(app_client, aid, "archive", tid, "inbox")
     for _ in range(3):

@@ -28,6 +28,7 @@ def worker(tmp_path: Path) -> sync.AccountWorker:
             email="a@example.com",
             imap=Server("imap.example.com", 993, "ssl", "a"),
             roles={"inbox": "INBOX"},
+            prefix="",
         ),
         imap_password="pw",
     )
@@ -313,3 +314,48 @@ def test_a_failing_count_is_not_an_empty_index(
     assert worker.svc.nm.count("*") == 0  # what the old check relied on
     assert not worker._first_download_running()
     assert not (worker.svc.nm.mail_dir / sync.DOWNLOADING).exists()
+
+
+def test_a_folder_gmail_never_synced_waits_for_all_mail(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
+) -> None:
+    """After the upgrade to 1.4.2, "Messages envoyés" is found for the first
+    time: years of sent mail must not hold up what is new."""
+    account, mail_dir = worker.svc.account, worker.svc.nm.mail_dir
+    account.topology, account.gmail_labels = "allmail", False
+    account.roles = {"all": "Tous", "sent": "Messages envoy&AOk-s", "drafts": "Brouillons"}
+    for folder in ("Tous", "Brouillons"):
+        (mail_dir / folder).mkdir(parents=True)
+        (mail_dir / folder / mbsync.STATE).touch()
+    configs: list[str] = []
+
+    def run(config, group, on_event, timeout=0, ops=(), on_start=None):
+        configs.append(config.read_text())
+        return _settled(config, group, on_event)
+
+    monkeypatch.setattr(mbsync, "run", run)
+    worker.sync()
+    sent = mbsync.local_folder(account, "Messages envoy&AOk-s")
+    assert [f'"{sent}"' in text for text in configs] == [False, True]
+    assert all('"Tous"' in text and '"Brouillons"' in text for text in configs)
+    (mail_dir / sent).mkdir()
+    (mail_dir / sent / mbsync.STATE).touch()
+    configs.clear()
+    worker.sync()
+    assert len(configs) == 1 and f'"{sent}"' in configs[0]
+
+
+def test_a_refused_login_is_tried_once_a_sync(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
+) -> None:
+    from metomail.imap import ImapError
+
+    def refused(*a: object) -> str:
+        raise ImapError("The server rejected the password", "auth")
+
+    ran: list[int] = []
+    monkeypatch.setattr(sync, "folder_prefix", refused)
+    monkeypatch.setattr(mbsync, "run", lambda *a, **kw: ran.append(1) or 0)
+    worker.svc.account.prefix = None
+    worker.sync()
+    assert (worker.status.error_kind, ran) == ("auth", [])

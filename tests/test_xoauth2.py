@@ -141,6 +141,7 @@ def _oauth_account(
         email="me@gmail.com",
         imap=Server("imap.gmail.com", 993, "ssl", "me@gmail.com"),
         roles={"inbox": "INBOX"},
+        prefix="",
         provider="gmail",
         auth="oauth",
         **kw,  # type: ignore[arg-type]
@@ -380,6 +381,7 @@ def test_queued_changes_wait_while_the_password_file_is_missing(
             email="pw@example.com",
             imap=Server("imap.example.com", 993, "ssl", "pw"),
             roles={"inbox": "INBOX"},
+            prefix="",
         ),
         imap_password="pw",
     )

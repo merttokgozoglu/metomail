@@ -78,6 +78,9 @@ class Account:
     topology: Topology = "folders"
     roles: dict[str, str] = field(default_factory=dict)
     separator: str = "/"
+    # What the server puts before every folder of the user's ("INBOX."), by its
+    # NAMESPACE. None: not asked yet (accounts from before 1.4.2).
+    prefix: str | None = None
     gmail_labels: bool = False
     signature: str = ""
     sync_enabled: bool = True

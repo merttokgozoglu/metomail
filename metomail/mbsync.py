@@ -17,12 +17,13 @@ import re
 import shlex
 import subprocess
 import sys
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 import metomail
 from metomail.accounts import Account, Accounts
+from metomail.imap import decode_mutf7, encode_mutf7
 
 _SAFE_PATH = re.compile(r'^[^"\\\n\r]+$')
 
@@ -35,10 +36,17 @@ ALLMAIL_ROLES = ("sent", "drafts", "trash", "spam", "all")
 # Mail arrives oldest first, so INBOX is mirrored as well until it has caught
 # up (see gmail.retire_inbox_mirror).
 FIRST_DOWNLOAD = ".metomail-first-download"
+STATE = ".mbsyncstate"  # mbsync's, in every folder it synced
 
 
 def first_download(mail_dir: Path) -> bool:
     return (mail_dir / FIRST_DOWNLOAD).exists()
+
+
+def all_mail_synced(account: Account, mail_dir: Path) -> bool:
+    """Whether mbsync has begun on a Gmail account's All Mail."""
+    all_mail = account.roles.get("all")
+    return bool(all_mail) and (mail_dir / local_folder(account, all_mail or "") / STATE).exists()
 
 
 @functools.lru_cache(maxsize=1)
@@ -63,18 +71,35 @@ def _quote(value: str) -> str:
     return f'"{value}"'
 
 
-def _pattern(folder: str) -> str:
+def _pattern(account: Account, folder: str) -> str:
     # mbsync patterns treat * and % as wildcards; a literal folder name with
-    # either would need escaping that mbsync does not offer.
-    return _quote(folder)
+    # either would need escaping that mbsync does not offer. They are matched
+    # against the names as on disk: no prefix, "/" between folders.
+    return _quote(local_folder(account, folder))
+
+
+# isync 1.5 decodes the names of server folders (modified UTF-7, RFC 3501
+# §5.1.3): "G&APY-nderilmi&AV8-" is "Gönderilmiş" on disk and in its patterns.
+# Before, the server's spelling went for both.
+def _from_server(name: str) -> str:
+    return decode_mutf7(name) if version() >= (1, 5) else name
+
+
+def _to_server(name: str) -> str:
+    return encode_mutf7(name) if version() >= (1, 5) else name
 
 
 def local_folder(account: Account, server_name: str) -> str:
     """The Maildir folder (relative to the account's mail dir) for a server folder."""
     if server_name.upper() == "INBOX":
         return "INBOX"
+    prefix = account.prefix or ""
+    if prefix and server_name.upper().startswith(prefix.upper()):
+        # isync leaves out the prefix of the user's namespace: "INBOX.Sent" of
+        # Courier and cPanel is "Sent" on disk.
+        server_name = server_name[len(prefix) :]
     sep = account.separator or "/"
-    return server_name.replace(sep, "/") if sep != "/" else server_name
+    return _from_server(server_name.replace(sep, "/") if sep != "/" else server_name)
 
 
 def server_folder(account: Account, local: str) -> str:
@@ -82,7 +107,22 @@ def server_folder(account: Account, local: str) -> str:
     if local.upper() == "INBOX":
         return "INBOX"
     sep = account.separator or "/"
-    return local.replace("/", sep) if sep != "/" else local
+    name = _to_server(local)
+    return (account.prefix or "") + (name.replace("/", sep) if sep != "/" else name)
+
+
+def nested_under_inbox(account: Account) -> bool:
+    """Whether a new folder has to be made below INBOX, on disk too: on servers
+    that keep every folder there and have no namespace that says so."""
+    top = "INBOX" + (account.separator or "/")
+    return not account.prefix and any(
+        r != "inbox" and f.upper().startswith(top) for r, f in account.roles.items()
+    )
+
+
+def display_name(local: str) -> str:
+    """A Maildir folder's name as its owner reads it."""
+    return local if version() >= (1, 5) else decode_mutf7(local)
 
 
 def far_uid(folder_dir: Path, near_uid: int) -> tuple[int, int] | None:
@@ -111,9 +151,26 @@ def far_uid(folder_dir: Path, near_uid: int) -> tuple[int, int] | None:
     return None
 
 
-def channels(account: Account, first_download: bool = False) -> list[tuple[str, list[str]]]:
-    """(channel name, mbsync patterns) in sync order, already quoted."""
-    roles = account.roles
+def newcomers(account: Account, mail_dir: Path) -> list[str]:
+    """Sent and Drafts of a Gmail account that never synced though All Mail
+    did: 1.4.1 did not find those whose names are not plain ASCII ("Messages
+    envoyés"). They wait for All Mail, or no new mail showed until years of
+    sent mail had come down."""
+    if account.topology != "allmail" or not all_mail_synced(account, mail_dir):
+        return []
+    folders = [account.roles[r] for r in ("sent", "drafts") if account.roles.get(r)]
+    return [f for f in folders if not (mail_dir / local_folder(account, f) / STATE).exists()]
+
+
+def channels(
+    account: Account,
+    first_download: bool = False,
+    mail_dir: Path | None = None,
+    without: Collection[str] = (),
+) -> list[tuple[str, list[str]]]:
+    """(channel name, mbsync patterns) in sync order, already quoted, for all
+    folders but those ``without``."""
+    roles = {r: f for r, f in account.roles.items() if f not in without}
     if account.topology == "allmail":
         # Gmail's Inbox is a label: every inbox message is already in All Mail,
         # and mirroring INBOX as a folder would download it twice. Inbox state
@@ -123,15 +180,20 @@ def channels(account: Account, first_download: bool = False) -> list[tuple[str, 
         first += [roles[r] for r in ("sent", "drafts") if roles.get(r)]
         rest = [roles[r] for r in ALLMAIL_ROLES if roles.get(r) and roles[r] not in first]
         return [
-            (f"{account.id}-priority", [_pattern(f) for f in first]),
-            (f"{account.id}-rest", [_pattern(f) for f in rest]),
+            (f"{account.id}-priority", [_pattern(account, f) for f in first]),
+            (f"{account.id}-rest", [_pattern(account, f) for f in rest]),
         ]
     first = [roles[r] for r in PRIORITY_ROLES if roles.get(r)]
     # Virtual views (\All, \Flagged, \Important) duplicate real folders.
     virtual = [roles[r] for r in ("all", "flagged", "important") if roles.get(r)]
+    if mail_dir:
+        # One that was synced all the same (before 1.4.2, when its name did not
+        # match) goes on, or its copies here would stay as they are for good.
+        synced = [f for f in virtual if (mail_dir / local_folder(account, f) / STATE).exists()]
+        virtual = [f for f in virtual if f not in synced]
     return [
-        (f"{account.id}-priority", [_pattern(f) for f in first]),
-        (f"{account.id}-rest", ["*", *(f"!{_pattern(f)}" for f in first + virtual)]),
+        (f"{account.id}-priority", [_pattern(account, f) for f in first]),
+        (f"{account.id}-rest", ["*", *(f"!{_pattern(account, f)}" for f in first + virtual)]),
     ]
 
 
@@ -148,7 +210,12 @@ def pass_cmd(account: Account, accounts: Accounts) -> str:
     return "cat " + shlex.quote(str(accounts.password_file(account.id, "imap")))
 
 
-def render(account: Account, accounts: Accounts, pipeline_depth: int = 10) -> str:
+def render(
+    account: Account,
+    accounts: Accounts,
+    pipeline_depth: int = 10,
+    without: Collection[str] = (),
+) -> str:
     imap = account.imap
     mail_dir = accounts.mail_dir(account.id)
     tls = {"ssl": "IMAPS", "starttls": "STARTTLS", "none": "None"}[imap.security]
@@ -187,7 +254,7 @@ def render(account: Account, accounts: Accounts, pipeline_depth: int = 10) -> st
         "",
     ]
     group = []
-    for channel, patterns in channels(account, first_download(mail_dir)):
+    for channel, patterns in channels(account, first_download(mail_dir), mail_dir, without):
         if not patterns:
             continue
         lines += [
@@ -209,13 +276,18 @@ def render(account: Account, accounts: Accounts, pipeline_depth: int = 10) -> st
     return "\n".join(lines)
 
 
-def write_config(account: Account, accounts: Accounts, pipeline_depth: int = 10) -> Path:
+def write_config(
+    account: Account,
+    accounts: Accounts,
+    pipeline_depth: int = 10,
+    without: Collection[str] = (),
+) -> Path:
     path = accounts.mbsyncrc(account.id)
     path.parent.mkdir(parents=True, exist_ok=True)
-    content = render(account, accounts, pipeline_depth)
+    content = render(account, accounts, pipeline_depth, without)
     tmp = path.with_name(path.name + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(content)
     os.replace(tmp, path)
     return path

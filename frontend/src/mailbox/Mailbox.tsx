@@ -98,7 +98,7 @@ export function Mailbox({ account, accounts, statuses, config, prefs, allowed, t
                                                        .map(l => l.name))
   const labelNames = (sidebar?.labels ?? []).map(l => l.name)
   const folderNames = account.topology === 'folders'
-    ? [...Object.values(account.roles), ...(sidebar?.folders ?? []).map(f => f.name)]
+    ? [...Object.values(account.role_folders ?? account.roles), ...(sidebar?.folders ?? []).map(f => f.name)]
     : []
 
   return (

@@ -35,7 +35,7 @@ from typing import Any
 from metomail.accounts import Account
 from metomail.credentials import Credential
 from metomail.imap import _quote_mailbox, connect, decode_mutf7
-from metomail.mbsync import FIRST_DOWNLOAD, first_download, local_folder
+from metomail.mbsync import FIRST_DOWNLOAD, all_mail_synced, first_download, local_folder
 from metomail.notmuch import Notmuch, folder_query, id_query, validate_message_id, validate_tag
 
 log = logging.getLogger("metomail.gmail")
@@ -470,7 +470,7 @@ def begin_first_download(account: Account, mail_dir: Path) -> None:
     all_mail = account.roles.get("all")
     if not all_mail or (mail_dir / INBOX).exists():
         return
-    if not (mail_dir / local_folder(account, all_mail) / ".mbsyncstate").exists():
+    if not all_mail_synced(account, mail_dir):
         mail_dir.mkdir(parents=True, exist_ok=True)
         (mail_dir / FIRST_DOWNLOAD).touch()
 

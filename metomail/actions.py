@@ -42,7 +42,7 @@ from typing import TYPE_CHECKING, Any
 from metomail.accounts import Account
 from metomail.imap import ImapError, Outcome, WriteClient
 from metomail.maildir import role_folder
-from metomail.mbsync import far_uid, server_folder
+from metomail.mbsync import far_uid, nested_under_inbox, server_folder
 from metomail.notmuch import Notmuch, NotmuchError, id_query, validate_tag
 from metomail.oauth import OAuthError
 from metomail.store import Store
@@ -268,13 +268,8 @@ class Actions:
         existing = self._folder(role)
         if existing:
             return existing, None
-        sep = self.account.separator or "/"
-        nested = any(
-            r != "inbox" and f.upper().startswith("INBOX" + sep)
-            for r, f in self.account.roles.items()
-        )
         name = FALLBACK_NAMES[role]
-        return (f"INBOX/{name}" if nested else name), role
+        return (f"INBOX/{name}" if nested_under_inbox(self.account) else name), role
 
     def _move_copies(
         self,

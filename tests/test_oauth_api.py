@@ -27,6 +27,7 @@ FOUND = {
     "provider": "gmail",
     "topology": "allmail",
     "separator": "/",
+    "prefix": "",
     "roles": {"inbox": "INBOX", "all": "[Gmail]/All Mail", "sent": "[Gmail]/Sent Mail"},
     "gmail_labels": True,
     "folders": [],

@@ -4,6 +4,24 @@ All notable changes to metomail are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.4.2] - 2026-12-21
+
+Sent, Trash and the other special folders on many more servers.
+
+### Fixed
+
+- Folder names of many servers were not understood. The Sent, Drafts, Trash,
+  Spam and Archive views were empty, and mail could not be moved out of or into
+  such folders, where the server
+  - has names that are not plain ASCII ("Gönderilmiş Öğeler", "Envoyés"), or
+  - keeps every folder below INBOX, as Courier and most shared hosting
+    (cPanel) do.
+
+  A Gmail account whose All Mail is called "Tüm Postalar", say, only ever
+  showed its inbox: the rest is downloaded now, as is the Sent folder of a
+  Gmail account that calls it "Messages envoyés". Everywhere else the mail was
+  here already, and the next sync puts it in its place.
+
 ## [1.4.1] - 2026-12-21
 
 Tighter limits for agents, and a first download that fills in as it goes.

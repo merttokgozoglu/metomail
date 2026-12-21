@@ -31,7 +31,10 @@ export interface Account {
   smtp: Server | null
   provider: string
   topology: 'folders' | 'allmail'
+  /** Each role's folder as the server spells it. */
   roles: Record<string, string>
+  /** The same folders by the name to move mail to (and to show). */
+  role_folders?: Record<string, string>
   separator: string
   gmail_labels: boolean
   signature: string
