@@ -46,10 +46,12 @@ const OLD = token({ id: 't2', name: 'Old Cursor', prefix: 'mm_9f8e7d6c', scopes:
                     created: now - 400 * DAY, last_used: null, expires: now - 5 * DAY })
 const SECRET = 'mm_1a2b3c4dQw3rTyu1oPaSdFgHjKlZxCvBnM0123'
 
-function settings(tab: SettingsTab = 'agents', authEnabled: boolean | null = false, onClose: () => void = () => {}) {
+function settings(tab: SettingsTab = 'agents', authEnabled: boolean | null = false, onClose: () => void = () => {},
+                  agents?: { recipients_per_hour: number; max_recipients: number }) {
   // null: /api/config could not be loaded.
   const config = authEnabled === null ? null
-    : { version: 't', auth_enabled: authEnabled, translation: { enabled: false, host: null }, sync_interval: 60 }
+    : { version: 't', auth_enabled: authEnabled, translation: { enabled: false, host: null }, sync_interval: 60,
+        ...(agents ? { agents } : {}) }
   return render(<Settings accounts={[]} config={config} prefs={null} onPrefs={() => {}}
                           onAccountsChanged={async () => {}} onAllowedChanged={() => {}}
                           onAddAccount={() => {}} onSignOut={() => {}} onClose={onClose} initialTab={tab} />)
@@ -179,6 +181,37 @@ describe('Settings → Agents', () => {
     fireEvent.change(screen.getByLabelText('Your metomail password'), { target: { value: 'nope nope' } })
     fireEvent.click(createButton())
     await screen.findByText('The password is wrong')
+  })
+
+  it('says what an agent may send, and offers no Send when the server allows none', async () => {
+    api({ 'GET /agent-tokens': [200, { tokens: [] }] })
+    const { unmount } = settings('agents', false, () => {}, { recipients_per_hour: 50, max_recipients: 20 })
+    await screen.findByText('No agent tokens yet.')
+    fireEvent.click(screen.getByLabelText('Send mail as you'))
+    expect(screen.getByRole('note').textContent).toMatch(/at most 50 people\s+an hour, and 20 in one message/)
+    unmount()
+    api({ 'GET /agent-tokens': [200, { tokens: [] }] })
+    settings('agents', false, () => {}, { recipients_per_hour: 0, max_recipients: 20 })
+    await screen.findByText('No agent tokens yet.')
+    const send = screen.getByLabelText('Send mail as you') as HTMLInputElement
+    expect(send.disabled).toBe(true)
+    expect(screen.getByText(/Agents may not send on this server/)).toBeTruthy()
+  })
+
+  it('leaves the HTTP API off unless ticked, and lists it', async () => {
+    const calls = api({
+      'GET /agent-tokens': [200, { tokens: [token({ id: 's1', name: 'Script', scopes: ['read', 'api'] })] }],
+      'POST /agent-tokens': [201, { token: SECRET, info: token({ id: 'n2', name: 'Cron' }) }],
+    })
+    settings()
+    expect(await screen.findByText('Read, HTTP API')).toBeTruthy()
+    const box = screen.getByLabelText(/^Also the HTTP API/) as HTMLInputElement
+    expect(box.checked).toBe(false)
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Cron' } })
+    fireEvent.click(box)
+    fireEvent.click(createButton())
+    await screen.findByText('Copy it now: it is not shown again.')
+    expect(calls.find(c => c.method === 'POST')?.body).toMatchObject({ scopes: ['organize', 'draft', 'api'] })
   })
 
   it('sends only what was checked, and null for Never', async () => {

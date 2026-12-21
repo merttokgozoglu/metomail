@@ -115,6 +115,7 @@ class Notmuch:
         stdin: bytes | None = None,
         timeout: int | None = None,
         check: bool = False,
+        ok_codes: tuple[int, ...] = (0,),
     ) -> bytes:
         attempts = self._LOCK_RETRIES if args and args[0] in self._WRITERS else 1
         for attempt in range(attempts):
@@ -134,7 +135,7 @@ class Notmuch:
             if not locked or attempt == attempts - 1:
                 break
             time.sleep(0.25)
-        if proc.returncode != 0:
+        if proc.returncode not in ok_codes:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
             if check:
                 raise NotmuchError(f"notmuch {args[0]} failed: {err[:300]}")
@@ -165,8 +166,12 @@ class Notmuch:
     def initialized(self) -> bool:
         return (self.mail_dir / ".notmuch").is_dir()
 
-    def new(self, timeout: int = 3600) -> str:
-        return self.text("new", "--quiet", timeout=timeout, check=True)
+    def new(self, timeout: int = 3600, files_moving: bool = False) -> str:
+        """Index new and moved files. ``files_moving``: something (mbsync) is
+        renaming files meanwhile, and exit 75 (a file vanished mid-scan) is
+        not a failure: the rest was indexed, and the next run sees the file."""
+        ok = (0, 75) if files_moving else (0,)
+        return self.text("new", "--quiet", timeout=timeout, check=True, ok_codes=ok)
 
     # --- reading ----------------------------------------------------------
 

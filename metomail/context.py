@@ -26,7 +26,7 @@ class AppContext:
         self.settings = settings
         self.store = Store(settings.db_path)
         self.auth = Auth(self.store, enabled=settings.auth_enabled)
-        self.agents = AgentTokens(self.store)
+        self.agents = AgentTokens(self.store, settings.agent_recipients_per_hour)
         self.accounts = Accounts(self.store, settings)
         self.engine = SyncEngine(settings.sync_interval)
         self.translator = Translator.from_env()

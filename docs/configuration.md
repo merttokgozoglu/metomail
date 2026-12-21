@@ -11,6 +11,7 @@ UI and stored in the data directory.
 | `METOMAIL_PORT` | `9700` | Port to listen on. |
 | `METOMAIL_TRUSTED_PROXIES` | `127.0.0.1,::1,gateway` in the container, `127.0.0.1,::1` otherwise | Comma-separated addresses or networks whose `X-Forwarded-For` / `X-Forwarded-Proto` headers are believed. `gateway` means the container's default gateway, i.e. a reverse proxy running on the Docker host. For a proxy in another container, use its address or network. |
 | `METOMAIL_SYNC_INTERVAL` | `300` | Seconds between background syncs per account. `0` syncs only on demand. Your own actions always sync within seconds. |
+| `METOMAIL_AGENT_RECIPIENTS_PER_HOUR` | `50` | People one [agent token](agents.md) may send to in an hour, through MCP and the HTTP API together (a message goes to at most 20). `0`: agents never send. Your own sending is not limited. |
 | `METOMAIL_AUTH` | `true` | Set to `false` to disable the login. Only loopback host names (`localhost`, `127.0.0.1`) are then accepted, to stop DNS-rebinding attacks. Never expose such an instance. |
 | `METOMAIL_TRANSLATE_URL` | unset | A [LibreTranslate](https://libretranslate.com)-compatible server. When set, messages can be translated; the text of a translated message is sent there. |
 | `METOMAIL_TRANSLATE_KEY` | unset | API key for that server, if it needs one. |

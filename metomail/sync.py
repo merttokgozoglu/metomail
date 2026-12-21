@@ -113,6 +113,13 @@ class SyncStatus:
         }
 
 
+# Set while an account's mail comes down for the first time: mail is then
+# indexed as it arrives (see AccountWorker._run_indexing). Holds the number of
+# failed syncs so far, or OVER while Gmail's own FIRST_DOWNLOAD outlives it.
+DOWNLOADING = ".metomail-downloading"
+OVER = -1
+
+
 class _PassCount:
     """New mail in one mbsync pass, counted two ways; the status shows the larger.
 
@@ -133,7 +140,7 @@ class _PassCount:
             self._show()
 
     def reported(self, n: int) -> None:
-        # A terminal gets a running total; keep the largest.
+        # mbsync's own count, from its summary; keep the largest seen.
         with self._lock:
             self._reported = max(self._reported, n)
             self._show()
@@ -153,6 +160,7 @@ class SyncFailed(Exception):
 class AccountWorker:
     MAX_RUN_SECONDS = 6 * 3600
     INDEX_EVERY = 30
+    FAILED_SYNCS = 3  # syncs that pull nothing and fail, which end a first download
 
     def __init__(self, svc: AccountService, interval: int):
         self.svc = svc
@@ -161,6 +169,8 @@ class AccountWorker:
         self.lock = threading.Lock()  # held for the whole sync: owns the Maildir
         self._wake = threading.Event()
         self._stop = threading.Event()
+        self._downloading = False  # set at the start of each sync
+        self._caught_up = False  # a pass of this sync found nothing to pull
         self._thread: threading.Thread | None = None
         self._proc: subprocess.Popen[str] | None = None
         self.rate = AdaptiveRate(svc.accounts.dir(svc.account.id) / "rate.json")
@@ -233,8 +243,11 @@ class AccountWorker:
                 gmail = account.topology == "allmail"
                 if gmail:
                     begin_first_download(account, self.svc.nm.mail_dir)
+                self._downloading = self._first_download_running()
+                self._caught_up = False
                 self._apply_pending()
                 settled = self._mbsync_passes()
+                self._end_download(settled)
                 st.phase = "indexing"
                 self.svc.nm.new()
                 if gmail and retire_inbox_mirror(account, self.svc.nm, settled):
@@ -380,6 +393,7 @@ class AccountWorker:
             if st.pulled == pulled_before:
                 idle_passes += 1
                 if idle_passes >= 1:
+                    self._caught_up = True  # nothing left to pull, maybe with a failure
                     return code == 0
             else:
                 idle_passes = 0
@@ -389,21 +403,95 @@ class AccountWorker:
     def _track(self, proc: subprocess.Popen[str]) -> None:
         self._proc = proc
 
+    def _first_download_running(self) -> bool:
+        """Whether this account's mail is still coming down for the first time.
+
+        Our marker says so. It is set when a sync starts on an empty index, or
+        on a Gmail account whose first download is under way (its own marker,
+        which also keeps the INBOX mirror); it stays over a restart, and
+        `_end_download` ends it.
+        """
+        mail_dir = self.svc.nm.mail_dir
+        marker = mail_dir / DOWNLOADING
+        gmail = mbsync.first_download(mail_dir)
+        if marker.exists():
+            if self._read_marker(marker) != OVER:
+                return True
+            if gmail:  # over, though the mirror is not retired yet
+                return False
+            marker.unlink(missing_ok=True)
+        elif gmail:
+            marker.touch()
+            return True
+        try:
+            # Strict: a count that fails is not an empty index (Notmuch.count
+            # reads a failure as 0, and would mark a settled account).
+            out = self.svc.nm.text("count", "--exclude=false", "--", "*", check=True).strip()
+        except NotmuchError:
+            return False
+        empty = out == "0"
+        if empty:
+            mail_dir.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+        return empty
+
+    def _end_download(self, settled: bool) -> None:
+        """End the first download when it is over, at the end of a sync.
+
+        Over means that mbsync found nothing left to pull and reported no
+        failure. A folder that can never be read would keep it from that for
+        good, so it is also over after FAILED_SYNCS syncs that pulled nothing
+        and failed. Too early costs little (mail shows between mbsync runs
+        instead of every 30 s); too late risks labels, see `_run_indexing`.
+        """
+        marker = self.svc.nm.mail_dir / DOWNLOADING
+        if not self._downloading or not marker.exists():
+            return
+        if not settled:
+            if not self._caught_up or self.status.pulled:
+                return  # still coming down
+            failed = self._read_marker(marker) + 1
+            if failed < self.FAILED_SYNCS:
+                marker.write_text(str(failed))
+                return
+            log.info("%s: first download over; a folder keeps failing", self.svc.account.id)
+        if mbsync.first_download(self.svc.nm.mail_dir):
+            marker.write_text(str(OVER))  # or Gmail's marker would start it again
+        else:
+            marker.unlink(missing_ok=True)
+
+    @staticmethod
+    def _read_marker(marker: Path) -> int:
+        """Failed syncs so far, or OVER; 0 for a new or unreadable marker."""
+        try:
+            return int(marker.read_text())
+        except (OSError, ValueError):
+            return 0
+
     def _run_indexing(self, run: Callable[[], int], on_indexed: Callable[[int], None]) -> int:
-        """Run mbsync, indexing what it has written every INDEX_EVERY seconds.
+        """Run mbsync, indexing what it has written every INDEX_EVERY seconds
+        during a first download; otherwise just run it.
 
         A timer, not mbsync's output, decides when: isync prints its progress
         counter only to a terminal, and through a pipe says nothing between
         opening a folder and its final summary, which for a first download of
         a large mailbox is hours (live, 2026-12-21). mbsync writes each message
         to tmp/ and renames it into place, so the index never sees half a file.
+
+        Only during a first download: a `notmuch new` racing mbsync's rename
+        of a file from new/ to cur/ (the user read it elsewhere) can miss the
+        file in both and drop the message, with its labels, from the index.
+        Until the first download settles there are no labels of the user's to
+        lose; afterwards indexing waits for mbsync, as it did before.
         """
+        if not self._downloading:
+            return run()
         done = threading.Event()
 
         def index_while_running() -> None:
-            while not done.wait(self.INDEX_EVERY):
+            while not done.wait(self.INDEX_EVERY) and not self._stop.is_set():
                 try:
-                    added = self._index_incrementally()
+                    added = self._index_incrementally(files_moving=True)
                 except Exception:  # never let the indexer take the sync down
                     log.exception("Incremental index of %s crashed", self.svc.account.id)
                     continue
@@ -420,13 +508,13 @@ class AccountWorker:
             done.set()
             indexer.join()
 
-    def _index_incrementally(self) -> int:
+    def _index_incrementally(self, files_moving: bool = False) -> int:
         """Index what has arrived so far, tagging only the new messages.
 
         Returns how many messages were new to the index.
         """
         try:
-            self.svc.nm.new()
+            self.svc.nm.new(files_moving=files_moving)
             added = self.svc.nm.count("tag:new", include_excluded=True)
             reconcile(self.svc.nm, self.svc.account, full=False)
             self.svc.invalidate_counts()

@@ -67,6 +67,14 @@ def _int(name: str, default: int) -> int:
         raise ValueError(f"{name} must be an integer, got {raw!r}") from exc
 
 
+def _count(name: str, default: int) -> int:
+    """A count that cannot be negative: -1 does not mean "unlimited" here."""
+    value = _int(name, default)
+    if value < 0:
+        raise ValueError(f"{name} cannot be negative, got {value}")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     data_dir: Path = field(default_factory=_default_data_dir)
@@ -77,6 +85,8 @@ class Settings:
     trusted_proxies: tuple[str, ...] = ("127.0.0.1", "::1")
     auth_enabled: bool = True
     sync_interval: int = 300
+    # People one agent token may send to in an hour; 0: agents never send.
+    agent_recipients_per_hour: int = 50
     log_level: str = "info"
     frontend_dir: Path | None = None
 
@@ -111,6 +121,7 @@ class Settings:
             or ("127.0.0.1", "::1"),
             auth_enabled=_flag("METOMAIL_AUTH", True),
             sync_interval=max(0, _int("METOMAIL_SYNC_INTERVAL", 300)),
+            agent_recipients_per_hour=_count("METOMAIL_AGENT_RECIPIENTS_PER_HOUR", 50),
             log_level=os.environ.get("METOMAIL_LOG_LEVEL", "info").strip().lower() or "info",
             frontend_dir=Path(frontend) if frontend else None,
         )

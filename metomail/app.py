@@ -201,6 +201,21 @@ def create_app(settings: Settings | None = None, start_sync: bool = True) -> Fas
                     status_code=401,
                     headers={"WWW-Authenticate": 'Bearer realm="metomail"'},
                 )
+            if path != MCP_PATH and not agent.allows("api"):
+                log.info(
+                    "Agent %r (%s): refused %s %s, the token is for MCP only",
+                    agent.name,
+                    agent.prefix,
+                    request.method,
+                    path,
+                )
+                return JSONResponse(
+                    {
+                        "detail": "This token is for MCP only: make one with "
+                        "'Also the HTTP API' ticked in Settings -> Agents"
+                    },
+                    status_code=403,
+                )
             if path != MCP_PATH:
                 scope = route_scope(request.method, path)
                 if scope is None:

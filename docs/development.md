@@ -100,8 +100,13 @@ python3 -m http.server --directory _site 8787
   more steps despite successful SASL authentication" and then aborts (exit
   134); a missing SASL plugin shows as "selected SASL mechanism(s) not
   available". `mbsync.parse_line` maps both.
-- Xapian allows one writer: a `notmuch tag` during `notmuch new` fails at
-  once. `metomail/notmuch.py` retries writers briefly.
+- Xapian allows one writer. With notmuch 0.39 a `notmuch tag` during
+  `notmuch new` waits for the lock (older versions failed at once, which
+  `metomail/notmuch.py` still retries), so a long index run delays UI actions.
+- `notmuch new` exits 75 when a file vanishes while it scans (mbsync renamed
+  it); the rest is indexed. During a first download metomail indexes while
+  mbsync runs and accepts that; otherwise it indexes only between runs,
+  since a rename from `new/` to `cur/` mid-scan can drop a message.
 - notmuch's `folder:` matches if *any* file of a message is in the folder,
   which is what tag reconciliation relies on for Gmail's duplicate copies.
 - The upstream `dovecot/dovecot:2.3` image is amd64-only; the dev image is

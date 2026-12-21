@@ -9,7 +9,12 @@ limited to what the user ticked when creating it, revocable at once.
 * ``organize``: archive, label, mark read or unread, star, move to Trash or
   Spam, move to a folder. Never "delete forever".
 * ``draft``: save a message in the account's Drafts folder.
-* ``send``: send mail as the account.
+* ``send``: send mail as the account, to at most MAX_RECIPIENTS people a
+  message and ``agent_recipients_per_hour`` people an hour per token (a
+  misled agent cannot mass-mail).
+* ``api``: use the HTTP API as well, with the scopes above. Without it a
+  token reaches ``/mcp`` only, whose tools never hand out raw messages or
+  attachments and send plain text; the HTTP API can do both.
 
 Tokens are random 256-bit values shown once; the store keeps a SHA-256 of
 each (a leaked database does not hand out working tokens) and a short prefix
@@ -22,15 +27,17 @@ from __future__ import annotations
 import hashlib
 import re
 import secrets
+import threading
 import time
 import unicodedata
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
 from metomail.store import Store
 
-SCOPES = ("read", "organize", "draft", "send")
-GRANTABLE = ("organize", "draft", "send")
+SCOPES = ("read", "organize", "draft", "send", "api")
+GRANTABLE = ("organize", "draft", "send", "api")
 EXPIRY_DAYS = (30, 90, 365)
 TOKEN_PREFIX = "mm_"  # noqa: S105 - the visible start of every token, not a secret
 MAX_TOKENS = 50
@@ -120,8 +127,9 @@ def _clean_name(name: object) -> str:
 
 
 class AgentTokens:
-    def __init__(self, store: Store):
+    def __init__(self, store: Store, recipients_per_hour: int = 50):
         self.store = store
+        self.sends = SendLimit(recipients_per_hour)
 
     def create(
         self, name: object, scopes: object, expires_days: object = None
@@ -215,6 +223,60 @@ def _row(r: Any) -> AgentToken:
         expires=r["expires"],
         last_used=r["last_used"],
     )
+
+
+MAX_RECIPIENTS = 20  # people one message from an agent may go to
+
+
+class Charge:
+    """One message's recipients counted against a token's hour."""
+
+    __slots__ = ("at", "count")
+
+    def __init__(self, at: float, count: int):
+        self.at, self.count = at, count
+
+
+class SendLimit:
+    """People each token may send to in an hour: a sliding window of
+    recipients, not messages, since one message with a long Bcc would
+    otherwise count as one. Kept in memory: a restart starts it afresh, which
+    no agent can cause."""
+
+    WINDOW = 3600.0
+
+    def __init__(self, per_hour: int):
+        self.per_hour = max(0, per_hour)
+        self._sent: dict[str, deque[Charge]] = {}
+        self._lock = threading.Lock()
+
+    def take(self, token_id: str, count: int) -> tuple[int, Charge | None]:
+        """Charge ``count`` recipients to ``token_id``: (0, the charge) when the
+        message may go, otherwise (seconds until it may, None), nothing charged."""
+        now = time.monotonic()
+        with self._lock:
+            sent = self._sent.setdefault(token_id, deque())
+            while sent and now - sent[0].at >= self.WINDOW:
+                sent.popleft()
+            over = sum(c.count for c in sent) + count - self.per_hour
+            if over > 0:
+                freed = 0
+                for c in sent:
+                    freed += c.count
+                    if freed >= over:
+                        return max(1, int(self.WINDOW - (now - c.at)) + 1), None
+                return int(self.WINDOW), None  # more than an hour allows at all
+            charge = Charge(now, count)
+            sent.append(charge)
+            return 0, charge
+
+    def give_back(self, token_id: str, charge: Charge) -> None:
+        """A charged message that certainly did not leave: that charge, and no
+        other, is taken off."""
+        with self._lock:
+            sent = self._sent.get(token_id)
+            if sent and charge in sent:
+                sent.remove(charge)
 
 
 def bearer(authorization: str | None) -> str | None:

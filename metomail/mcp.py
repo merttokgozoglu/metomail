@@ -27,7 +27,14 @@ from fastapi.responses import JSONResponse
 from metomail import __version__, smtp
 from metomail.actions import ActionError, Actions
 from metomail.agents import AgentToken
-from metomail.api.mail import after_send, apply_action, outgoing, save_draft
+from metomail.api.mail import (
+    SendRefused,
+    after_send,
+    apply_action,
+    charge_send,
+    outgoing,
+    save_draft,
+)
 from metomail.context import AppContext
 from metomail.mime import unescape_header
 from metomail.notmuch import NotmuchError
@@ -262,7 +269,7 @@ def _read(ctx: AppContext, agent: AgentToken, args: dict[str, Any]) -> dict[str,
     most = _int(args, "max_messages", DEFAULT_MESSAGES, 1, MAX_MESSAGES)
     skip = _int(args, "offset", 0, 0, 1_000_000)
     try:
-        found = svc.get_thread(thread_id)
+        found = svc.get_thread(thread_id, without_files=True)
     except ValueError as exc:
         raise ToolError(str(exc)) from exc
     if found is None:
@@ -276,7 +283,7 @@ def _read(ctx: AppContext, agent: AgentToken, args: dict[str, Any]) -> dict[str,
     shown = every[start:end]
     messages = []
     for m in shown:
-        body = m["body_text"] or ""
+        body = m["body_text"] or ""  # the reader's text without files (get_thread)
         files = svc.attachments(m["id"]) if m["has_attachment"] else []
         messages.append(
             {
@@ -415,10 +422,18 @@ def _send(ctx: AppContext, agent: AgentToken, args: dict[str, Any]) -> dict[str,
     payload = _message_payload(svc, args)
     try:
         out = outgoing(payload, [])
+    except smtp.SendError as exc:
+        raise ToolError(str(exc)) from exc
+    try:
+        charge = charge_send(ctx, agent.id, out)
+    except SendRefused as exc:
+        raise ToolError(str(exc)) from exc
+    try:
         msg, refused = smtp.send(svc.account, svc.accounts, out)
     except smtp.SendError as exc:
-        if exc.kind == "uncertain":
+        if exc.kind == "uncertain":  # it may have left: it stays counted
             raise ToolError(f"{exc} Do not send it again without asking the user.") from exc
+        ctx.agents.sends.give_back(agent.id, charge)
         raise ToolError(str(exc)) from exc
     after_send(svc, out, msg)
     count = len(out.to + out.cc + out.bcc)
@@ -729,7 +744,12 @@ async def _handle(
     if method == "ping":
         return _success(request_id, {}), 200
     if method == "tools/list":
-        tools = [t.listing() for t in TOOLS if agent.allows(t.scope)]
+        sending = ctx.agents.sends.per_hour > 0  # 0: agents may not send at all
+        tools = [
+            t.listing()
+            for t in TOOLS
+            if agent.allows(t.scope) and (sending or t.name != "send_message")
+        ]
         return _success(request_id, {"tools": tools}), 200
     if method == "tools/call":
         try:

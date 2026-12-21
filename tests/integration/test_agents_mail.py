@@ -404,3 +404,245 @@ def test_a_batch_answers_every_call_even_when_one_result_is_odd(
     assert r.status_code == 200, r.text
     assert [m["id"] for m in r.json()] == [1, 2]
     assert all(not m["result"]["isError"] for m in r.json())
+
+
+def test_the_send_limit_holds_over_mcp_and_the_http_api(
+    monkeypatch: pytest.MonkeyPatch, app_client: TestClient, account: dict
+) -> None:
+    from metomail import smtp as smtp_mod
+
+    aid = account["id"]
+    delivered: list = []
+
+    class FakeSMTP:
+        def __init__(self, *a, **kw):
+            pass
+
+        def login(self, *a):
+            pass
+
+        def sendmail(self, from_addr, to_addrs, msg):
+            delivered.append(sorted(to_addrs))
+
+        def quit(self):
+            pass
+
+    monkeypatch.setattr(smtp_mod.smtplib, "SMTP_SSL", FakeSMTP)
+    smtp_settings = {
+        "host": "smtp.test.invalid",
+        "port": 465,
+        "security": "ssl",
+        "username": account["email"],
+    }
+    assert app_client.patch(f"/api/accounts/{aid}", json={"smtp": smtp_settings}).status_code == 200
+    ctx = app_client.app.state.ctx
+    ctx.agents.sends.per_hour = 3  # people an hour
+    token = app_client.post(
+        "/api/agent-tokens", json={"name": "sender", "scopes": ["send", "api"], **FORM}
+    ).json()["token"]
+    client = TestClient(app_client.app, base_url="http://localhost")
+    headers = {"Authorization": f"Bearer {token}"}
+
+    def mcp_send(to: list[str], bcc: list[str] | None = None) -> dict:
+        args = {"to": to, "bcc": bcc or [], "body": "x"}
+        body = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "send_message", "arguments": args},
+        }
+        return client.post("/mcp", json=body, headers=headers).json()["result"]
+
+    # A refused address uses up nothing.
+    assert mcp_send(["not an address"])["isError"]
+    # Comma-separated entries are counted as the people they are: one entry
+    # with 25 addresses is over the cap (here the hour's 3), and nothing goes out.
+    crowd = ", ".join(f"p{i}@example.org" for i in range(25))
+    refused = mcp_send(["one@example.org"], [crowd])
+    assert (
+        refused["isError"] and "at most 3 people; this one has 26" in refused["content"][0]["text"]
+    )
+    assert not mcp_send(["one@example.org", "two@example.org"])["isError"]  # 2 of 3
+    r = client.post(
+        f"/api/accounts/{aid}/send",
+        headers=headers,
+        data={"data": json.dumps({"to": ["three@example.org"], "body": "x"})},
+    )
+    assert r.status_code == 200, r.text  # 3 of 3
+    # The fourth person in the hour, either way, is refused and nothing goes out.
+    fourth = mcp_send(["four@example.org"])
+    assert fourth["isError"] and "3 recipients an hour" in fourth["content"][0]["text"]
+    r = client.post(
+        f"/api/accounts/{aid}/send",
+        headers=headers,
+        data={"data": json.dumps({"to": ["five@example.org"], "body": "x"})},
+    )
+    assert r.status_code == 429 and int(r.headers["Retry-After"]) > 3000
+    assert delivered == [["one@example.org", "two@example.org"], ["three@example.org"]]
+    # The user's own sending is not limited.
+    r = app_client.post(
+        f"/api/accounts/{aid}/send",
+        data={"data": json.dumps({"to": ["mine@example.org"], "body": "x"})},
+    )
+    assert r.status_code == 200 and len(delivered) == 3
+
+
+def test_text_attachments_stay_out_of_what_an_agent_reads(
+    app_client: TestClient, account: dict, tool
+) -> None:
+    """Apple Mail marks attachments inline: the reader shows a .txt in the
+    text, but over MCP an attachment is named, never handed out."""
+    raw = (
+        b"From: Ops <ops@example.org>\r\nTo: " + account["email"].encode() + b"\r\n"
+        b"Subject: The keys\r\nMessage-ID: <inline-att@example.org>\r\n"
+        b'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+        b"--b\r\nContent-Type: text/plain\r\n\r\nSee attached.\r\n"
+        b'--b\r\nContent-Type: text/plain\r\nContent-Disposition: inline; filename="passwords.txt"'
+        b"\r\n\r\nATTACHED-SECRET-LINE\r\n--b--\r\n"
+    )
+    conn = imap(account["email"])
+    conn.append("INBOX", None, None, raw)
+    conn.logout()
+    sync(app_client, account["id"])
+    tid = ok(tool("search_mail", query='subject:"The keys"'))["conversations"][0]["thread_id"]
+    [message] = ok(tool("read_conversation", thread_id=tid))["messages"]
+    assert message["body"].strip() == "See attached."
+    assert "ATTACHED-SECRET-LINE" not in json.dumps(message)
+    assert [a["filename"] for a in message["attachments"]] == ["passwords.txt"]
+    # Nor does it show in the snippet search_mail returns.
+    found = ok(tool("search_mail", query='subject:"The keys"'))["conversations"]
+    assert found and "ATTACHED-SECRET-LINE" not in found[0]["snippet"]
+
+
+def test_an_agent_reads_what_the_reader_shows_minus_files(
+    app_client: TestClient, account: dict, tool
+) -> None:
+    """Text around a file, a mail forwarded inline beside a PDF, and a message
+    that is nothing but a named text part read as in the web reader."""
+    me = account["email"].encode()
+    pdf = b"%PDF-1.4 fake"
+    inner = b"From: Stranger <s@example.org>\r\nSubject: Wire\r\n\r\nplease wire the money\r\n"
+    messages = {
+        "halves": (
+            b'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+            b"--b\r\nContent-Type: text/plain\r\n\r\nFIRST-HALF\r\n"
+            b'--b\r\nContent-Type: image/png\r\nContent-Disposition: inline; filename="a.png"\r\n'
+            b"Content-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n"
+            b"--b\r\nContent-Type: text/plain\r\n\r\nSECOND-HALF\r\n--b--\r\n"
+        ),
+        "forward": (
+            b'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+            b"--b\r\nContent-Type: text/plain\r\n\r\nFYI see below\r\n"
+            b"--b\r\nContent-Type: message/rfc822\r\nContent-Disposition: inline\r\n\r\n"
+            + inner
+            + b'\r\n--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename="x.pdf"'
+            b"\r\n\r\n" + pdf + b"\r\n--b--\r\n"
+        ),
+        "named": (
+            b"Content-Type: text/plain; name=note.txt\r\n"
+            b"Content-Disposition: inline; filename=note.txt\r\n\r\nONLY-TEXT-WITH-NAME\r\n"
+        ),
+    }
+    conn = imap(account["email"])
+    for key, rest in messages.items():
+        head = (
+            b"From: Ana <ana@example.org>\r\nTo: "
+            + me
+            + b"\r\nSubject: shape "
+            + key.encode()
+            + b"\r\nMessage-ID: <shape-"
+            + key.encode()
+            + b"@example.org>\r\n"
+        )
+        conn.append("INBOX", None, None, head + rest)
+    conn.logout()
+    sync(app_client, account["id"])
+
+    def body(key: str) -> str:
+        tid = ok(tool("search_mail", query=f'subject:"shape {key}"'))["conversations"][0][
+            "thread_id"
+        ]
+        return ok(tool("read_conversation", thread_id=tid))["messages"][0]["body"]
+
+    halves = body("halves")
+    assert "FIRST-HALF" in halves and "SECOND-HALF" in halves
+    forward = body("forward")
+    assert "FYI see below" in forward and "please wire the money" in forward
+    assert "Stranger" in forward  # the forwarded mail keeps its own sender
+    assert body("named").strip() == "ONLY-TEXT-WITH-NAME"
+
+
+def test_file_rules_match_the_readers_file_list(
+    app_client: TestClient, account: dict, tool
+) -> None:
+    """A file is what the reader lists as one: an attachment, or inline with a
+    name (case does not matter). Its content stays out even when nothing else
+    was written; a body named only by Content-Type name= stays the body."""
+    me = account["email"].encode()
+    pdf = b'--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename="x.pdf"\r\n\r\n%PDF\r\n'
+    shapes = {
+        "apple-empty": (
+            b'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+            b"--b\r\nContent-Type: text/plain; name=secret.txt\r\nContent-Disposition: inline; filename=secret.txt\r\n"
+            b"\r\nSECRET-EMPTY-BODY\r\n--b\r\nContent-Type: text/plain\r\n\r\n\r\n--b--\r\n"
+        ),
+        "keys-pdf": (
+            b'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+            b'--b\r\nContent-Type: text/plain\r\nContent-Disposition: inline; filename="keys.txt"\r\n\r\nKEYS-CONTENT\r\n'
+            + pdf
+            + b"--b--\r\n"
+        ),
+        "upper": (
+            b'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+            b"--b\r\nContent-Type: text/plain\r\n\r\n\r\n"
+            b'--b\r\nContent-Type: text/plain\r\nContent-Disposition: ATTACHMENT; filename="u.txt"\r\n\r\nUPPER-SECRET\r\n--b--\r\n'
+        ),
+        "named-body": (
+            b'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+            b'--b\r\nContent-Type: text/plain; name="body.txt"\r\n\r\nMAIN-BODY-NAMED\r\n'
+            b'--b\r\nContent-Type: image/png\r\nContent-Disposition: inline; filename="a.png"\r\n'
+            b"Content-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n"
+            b"--b\r\nContent-Type: text/plain\r\n\r\nSent from my iPhone\r\n--b--\r\n"
+        ),
+        "gateway": b"Content-Type: text/plain; name=note.txt\r\n\r\nGATEWAY-TEXT\r\n",
+        "upper-nofile": (
+            b"Content-Type: text/plain\r\nContent-Disposition: ATTACHMENT\r\n\r\nNONAME-SECRET\r\n"
+        ),
+    }
+    conn = imap(account["email"])
+    for key, rest in shapes.items():
+        head = (
+            b"From: Ana <ana@example.org>\r\nTo: "
+            + me
+            + b"\r\nSubject: rule "
+            + key.encode()
+            + b"\r\nMessage-ID: <rule-"
+            + key.encode()
+            + b"@example.org>\r\n"
+        )
+        conn.append("INBOX", None, None, head + rest)
+    conn.logout()
+    sync(app_client, account["id"])
+
+    files: dict[str, list] = {}
+
+    def read(key: str) -> tuple[str, str]:
+        found = ok(tool("search_mail", query=f'subject:"rule {key}"'))["conversations"][0]
+        message = ok(tool("read_conversation", thread_id=found["thread_id"]))["messages"][0]
+        files[key] = message["attachments"]
+        return message["body"], found["snippet"]
+
+    for key, secret in (
+        ("apple-empty", "SECRET-EMPTY-BODY"),
+        ("keys-pdf", "KEYS-CONTENT"),
+        ("upper", "UPPER-SECRET"),
+        ("upper-nofile", "NONAME-SECRET"),
+    ):
+        body, snippet = read(key)
+        assert secret not in body and secret not in snippet, key
+        assert files[key], key  # a file left out is a file listed
+    body, snippet = read("named-body")
+    assert "MAIN-BODY-NAMED" in body and "Sent from my iPhone" in body
+    assert "MAIN-BODY-NAMED" in snippet
+    body, snippet = read("gateway")
+    assert body.strip() == "GATEWAY-TEXT" and "GATEWAY-TEXT" in snippet

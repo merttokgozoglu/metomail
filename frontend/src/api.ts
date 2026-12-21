@@ -161,6 +161,8 @@ export interface ServerConfig {
   auth_enabled: boolean
   translation: { enabled: boolean; host: string | null }
   sync_interval: number
+  /** What an agent token may send: people an hour (0: agents never send) and per message. */
+  agents?: { recipients_per_hour: number; max_recipients: number }
 }
 
 export interface TranslateRule {
@@ -538,7 +540,7 @@ export const updateImagePolicy = (change: ImagePolicyChange) =>
 
 // --- agent tokens (the MCP endpoint at /mcp) ---------------------------------
 
-export type AgentScope = 'read' | 'organize' | 'draft' | 'send'
+export type AgentScope = 'read' | 'organize' | 'draft' | 'send' | 'api'
 
 export interface AgentToken {
   id: string

@@ -34,7 +34,7 @@ MONO = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
 # Measured (see the comments): change only with a new measurement.
 SEARCH_MS = 71  # a page of Inbox results, 431k messages, 156,631 threads (journal, 7 Dec 2026)
 MAIL_GB, INDEX_GB, MESSAGES, BUILD_MIN = 37, 6.1, 427_000, 53  # first index build on NVMe
-TESTS = {"backend": 511, "UI": 139, "browser": 68}  # one run of the full suite, 20 Dec 2026
+TESTS = {"backend": 531, "UI": 141, "browser": 68}  # one run of the full suite, 21 Dec 2026
 GMAIL_GB_PER_DAY = 2.5  # Google's published IMAP download limit (not measured here)
 
 

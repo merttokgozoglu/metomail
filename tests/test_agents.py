@@ -172,8 +172,8 @@ def test_route_table() -> None:
 
 
 def test_tokens_reach_only_what_they_may(app_client: TestClient, agent: TestClient) -> None:
-    reader = make_token(app_client, [])
-    organizer = make_token(app_client, ["organize"])
+    reader = make_token(app_client, ["api"])
+    organizer = make_token(app_client, ["organize", "api"])
     assert agent.get("/api/accounts", headers=auth(reader)).status_code == 200
     # No CSRF token, no cookie, no Origin: the token is enough.
     r = agent.post(
@@ -450,7 +450,7 @@ def test_rest_writes_by_tokens_are_logged_and_narrow(
     app_client: TestClient, agent: TestClient, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.INFO)
-    token = make_token(app_client, ["organize"])
+    token = make_token(app_client, ["organize", "api"])
     r = agent.post(
         "/api/accounts/nope/actions",
         json={"action": "archive", "query": "*"},
@@ -513,7 +513,7 @@ def test_agent_text_cannot_forge_log_lines(
     ]
     assert refused and all("\n" not in m for m in refused)
     # Refusals at the HTTP layer are logged too.
-    reader = make_token(app_client, [])
+    reader = make_token(app_client, ["api"])
     agent.post("/api/accounts/x/actions", json={"action": "archive"}, headers=auth(reader))
     agent.get("/api/preferences", headers=auth(reader))
     assert "refused POST /api/accounts/x/actions, the token lacks organize" in caplog.text
@@ -546,3 +546,124 @@ def test_an_answer_that_cannot_be_written_becomes_an_error_for_its_id() -> None:
     }
     good = _success(8, {"text": "ok"})
     assert _encodable(good) is good
+
+
+# --- HTTP API permission and the send limit ----------------------------------------------
+
+
+def test_tokens_are_for_mcp_unless_the_http_api_is_allowed(
+    app_client: TestClient, agent: TestClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    mcp_only = make_token(app_client, ["organize", "draft", "send"])
+    for method, path in [
+        ("GET", "/api/accounts"),
+        ("GET", "/api/accounts/a1/message/raw"),
+        ("GET", "/api/accounts/a1/message/part"),
+        ("POST", "/api/accounts/a1/send"),
+        ("POST", "/api/accounts/a1/actions"),
+    ]:
+        r = agent.request(method, path, json={}, headers=auth(mcp_only))
+        assert r.status_code == 403, (method, path)
+        assert "MCP only" in r.json()["detail"]
+    assert "the token is for MCP only" in caplog.text
+    # MCP itself is unaffected, and the tools do not depend on it.
+    tools = {t["name"] for t in rpc(agent, mcp_only, "tools/list").json()["result"]["tools"]}
+    assert tools == {t.name for t in TOOLS}
+    scripted = make_token(app_client, ["api"])
+    assert agent.get("/api/accounts", headers=auth(scripted)).status_code == 200
+    listed = {
+        t["prefix"]: t["scopes"] for t in app_client.get("/api/agent-tokens").json()["tokens"]
+    }
+    assert listed[scripted[:11]] == ["read", "api"]
+    assert listed[mcp_only[:11]] == ["read", "organize", "draft", "send"]
+
+
+def test_the_send_limit_counts_recipients_in_a_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    from metomail.agents import SendLimit
+
+    now = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    limit = SendLimit(5)
+    wait, first = limit.take("a", 3)
+    assert wait == 0 and first is not None
+    now[0] += 600
+    wait, second = limit.take("a", 2)
+    assert wait == 0 and second is not None
+    # Full: the next person waits until the first charge (3 people) expires.
+    wait, none = limit.take("a", 1)
+    assert none is None and 2990 <= wait <= 3001
+    assert limit.take("b", 5)[0] == 0  # per token
+    # More than an hour allows at all.
+    assert limit.take("c", 6) == (3600, None)
+    # A message that did not leave gives back exactly its own charge.
+    limit.give_back("a", first)
+    wait, third = limit.take("a", 3)
+    assert wait == 0 and third is not None
+    # second and third were charged at t=1600: full until t=5200, free after.
+    now[0] += 3000
+    assert limit.take("a", 1)[0] == 601
+    now[0] += 601
+    assert limit.take("a", 5)[0] == 0
+
+
+def test_agents_may_be_kept_from_sending(tmp_path: Path) -> None:
+    from metomail import smtp
+    from metomail.api.mail import SendRefused, charge_send
+
+    settings = Settings(data_dir=tmp_path / "data", sync_interval=0, agent_recipients_per_hour=0)
+    app = create_app(settings, start_sync=False)
+    with TestClient(app, base_url="http://localhost") as client:
+        ctx = app.state.ctx
+        with pytest.raises(SendRefused) as refused:
+            charge_send(ctx, "x", smtp.Outgoing(to=["a@example.org"]))
+        assert refused.value.status == 403 and refused.value.retry_after is None
+        token = ctx.agents.create("sender", ["send"])[0]
+        tools = {t["name"] for t in rpc(client, token, "tools/list").json()["result"]["tools"]}
+        assert "send_message" not in tools and "create_draft" not in tools
+
+
+def test_one_message_goes_to_at_most_twenty_people(tmp_path: Path) -> None:
+    from metomail import smtp
+    from metomail.api.mail import SendRefused, charge_send
+
+    app = create_app(Settings(data_dir=tmp_path / "data", sync_interval=0), start_sync=False)
+    with TestClient(app, base_url="http://localhost"):
+        ctx = app.state.ctx
+        many = smtp.Outgoing(
+            to=[f"p{i}@example.org" for i in range(15)], bcc=[f"q{i}@example.org" for i in range(6)]
+        )
+        with pytest.raises(SendRefused) as refused:
+            charge_send(ctx, "x", many)
+        assert refused.value.status == 400 and "at most 20 people" in str(refused.value)
+        assert charge_send(ctx, "x", smtp.Outgoing(to=["a@example.org"] * 20)) is not None
+
+
+def test_counts_cannot_be_negative(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("METOMAIL_AGENT_RECIPIENTS_PER_HOUR", "-1")
+    with pytest.raises(ValueError, match="cannot be negative"):
+        Settings.from_env()
+
+
+def test_the_server_says_what_agents_may_send(app_client: TestClient) -> None:
+    config = app_client.get("/api/config").json()
+    assert config["agents"] == {"recipients_per_hour": 50, "max_recipients": 20}
+
+
+def test_a_low_hourly_share_also_caps_one_message(tmp_path: Path) -> None:
+    from metomail import smtp
+    from metomail.api.mail import SendRefused, charge_send
+
+    settings = Settings(
+        data_dir=tmp_path / "data",
+        sync_interval=0,
+        agent_recipients_per_hour=10,
+        auth_enabled=False,
+    )
+    app = create_app(settings, start_sync=False)
+    with TestClient(app, base_url="http://localhost") as client:
+        ctx = app.state.ctx
+        with pytest.raises(SendRefused) as refused:
+            charge_send(ctx, "x", smtp.Outgoing(to=[f"p{i}@example.org" for i in range(15)]))
+        assert refused.value.status == 400 and "at most 10 people" in str(refused.value)
+        assert client.get("/api/config").json()["agents"]["max_recipients"] == 10

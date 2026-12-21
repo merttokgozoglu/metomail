@@ -135,3 +135,181 @@ def test_an_outage_does_not_use_up_attempts(
         assert actions.run_pending(worker.svc) == (0, 0)
     [op] = store.pending_ops("a")
     assert op["attempts"] == 0
+
+
+def _settled(config, group, on_event, timeout=0, ops=(), on_start=None):
+    """An mbsync run that finds nothing to pull, with the summary that says so."""
+    on_event(mbsync.parse_line("Channels: 1    Boxes: 1    Far: +0 *0 #0 -0    Near: +0"))
+    return 0
+
+
+def _deliver(nm, name: str, mid: str) -> None:
+    cur = nm.mail_dir / "INBOX" / "cur"
+    cur.mkdir(parents=True, exist_ok=True)
+    for d in ("new", "tmp"):
+        (cur.parent / d).mkdir(exist_ok=True)
+    (cur / name).write_bytes(
+        f"From: s@example.test\nSubject: {mid}\nMessage-ID: <{mid}>\n\nbody\n".encode()
+    )
+
+
+def test_a_settled_account_indexes_only_between_mbsync_runs(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
+) -> None:
+    # Indexing while mbsync renames files (new/ to cur/ when mail is read
+    # elsewhere) can drop a message, with its labels, from the index. Once the
+    # first download has settled, nothing indexes while mbsync runs.
+    monkeypatch.setattr(worker, "INDEX_EVERY", 0.05)
+    nm = worker.svc.nm
+    _deliver(nm, "0.x:2,S", "old@example.test")
+    monkeypatch.setattr(mbsync, "run", _settled)
+    worker.sync()  # the first sync: settles at once, nothing to pull
+    assert not (nm.mail_dir / sync.DOWNLOADING).exists()
+    calls: list[bool] = []
+    real = worker._index_incrementally
+    monkeypatch.setattr(
+        worker,
+        "_index_incrementally",
+        lambda files_moving=False: (calls.append(files_moving), real(files_moving))[1],
+    )
+
+    runs: list[int] = []
+
+    def slow_run(config, group, on_event, timeout=0, ops=(), on_start=None):
+        if runs:  # the next pass finds nothing more
+            return _settled(config, group, on_event)
+        runs.append(1)
+        _deliver(nm, "1.x:2,S", "late@example.test")
+        time.sleep(0.4)  # eight ticks' worth
+        on_event(mbsync.parse_line("Channels: 1    Boxes: 1    Far: +0 *0 #0 -0    Near: +1"))
+        return 0
+
+    monkeypatch.setattr(mbsync, "run", slow_run)
+    worker.sync()
+    assert True not in calls  # no tick ran during mbsync
+    assert nm.count("tag:inbox") == 2  # and the mail arrived all the same
+
+
+def test_the_first_download_marker_survives_a_restart_and_goes_when_settled(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
+) -> None:
+    nm = worker.svc.nm
+    marker = nm.mail_dir / sync.DOWNLOADING
+
+    def interrupted(config, group, on_event, timeout=0, ops=(), on_start=None):
+        _deliver(nm, "1.x:2,S", "first@example.test")
+        return 137  # mbsync killed mid-download (a restart): nothing settled
+
+    monkeypatch.setattr(mbsync, "run", interrupted)
+    worker.sync()
+    assert worker.status.state == "error"
+    monkeypatch.setattr(mbsync, "run", _settled)
+    nm.new()  # what the next sync's index finds on disk
+    assert marker.exists() and nm.count("*") == 1
+    # With mail already indexed, the marker still says the download goes on.
+    assert worker._first_download_running()
+    worker.sync()
+    assert not marker.exists() and not worker._first_download_running()
+
+
+def test_notmuch_new_tolerates_files_moving_when_told(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
+) -> None:
+    from metomail.notmuch import NotmuchError
+
+    class Done:
+        returncode, stdout, stderr = 75, b"", b"Unexpected error with file x"
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: Done())
+    nm = worker.svc.nm
+    assert nm.new(files_moving=True) == ""
+    with pytest.raises(NotmuchError):
+        nm.new()
+
+
+def _failing(config, group, on_event, timeout=0, ops=(), on_start=None):
+    """A folder that cannot be read: exit 1, nothing pulled."""
+    on_event(mbsync.parse_line("Channels: 1    Boxes: 1    Far: +0 *0 #0 -0    Near: +0"))
+    return 1
+
+
+def test_a_folder_that_keeps_failing_ends_the_first_download_after_three_syncs(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
+) -> None:
+    nm = worker.svc.nm
+    marker = nm.mail_dir / sync.DOWNLOADING
+    _deliver(nm, "0.x:2,S", "first@example.test")
+    marker.touch()  # a first download under way
+    monkeypatch.setattr(mbsync, "run", _failing)
+    worker.sync()
+    worker.sync()
+    assert worker._first_download_running()  # a failure that may pass
+    assert worker.status.error_kind == "partial"
+    worker.sync()
+    assert not marker.exists() and not worker._first_download_running()
+
+
+def test_a_first_download_that_makes_progress_goes_on_through_failures(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
+) -> None:
+    # A server that cuts the connection off after a while (throttling): every
+    # sync pulls some mail and then fails.
+    nm = worker.svc.nm
+    n = 0
+
+    def throttled(config, group, on_event, timeout=0, ops=(), on_start=None):
+        nonlocal n
+        n += 1
+        if n % 2 == 0:  # the pass after the one that pulled
+            return _failing(config, group, on_event)
+        _deliver(nm, f"{n}.x:2,S", f"m{n}@example.test")
+        on_event(mbsync.parse_line("Channels: 1    Boxes: 1    Far: +0 *0 #0 -0    Near: +1"))
+        return 1
+
+    monkeypatch.setattr(mbsync, "run", throttled)
+    for _ in range(5):
+        worker.sync()
+    assert nm.count("*") == 5
+    assert worker._first_download_running()
+
+
+@pytest.mark.parametrize("run, syncs", [(_settled, 1), (_failing, 3)])
+def test_gmails_own_marker_does_not_restart_a_first_download_that_is_over(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker, run, syncs: int
+) -> None:
+    # FIRST_DOWNLOAD outlives the download while the INBOX mirror still holds
+    # mail that All Mail lacks, or while a folder keeps failing.
+    nm = worker.svc.nm
+    _deliver(nm, "0.x:2,S", "first@example.test")
+    (nm.mail_dir / mbsync.FIRST_DOWNLOAD).touch()
+    monkeypatch.setattr(mbsync, "run", run)
+    assert worker._first_download_running()
+    for _ in range(syncs):
+        assert worker._first_download_running()
+        worker.sync()
+    assert not worker._first_download_running()
+    worker.sync()
+    assert not worker._first_download_running()
+    # Once Gmail's marker goes, nothing of ours is left behind.
+    (nm.mail_dir / mbsync.FIRST_DOWNLOAD).unlink()
+    assert not worker._first_download_running()
+    assert not (nm.mail_dir / sync.DOWNLOADING).exists()
+
+
+def test_a_failing_count_is_not_an_empty_index(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
+) -> None:
+    # Notmuch.count reads a failure as 0; the first-download check must not.
+    import metomail.notmuch as notmuch_mod
+
+    real = notmuch_mod.subprocess.run
+
+    def run(argv, *a, **kw):
+        if argv[:2] == ["notmuch", "count"]:
+            return subprocess.CompletedProcess(argv, 1, b"", b"Error opening database")
+        return real(argv, *a, **kw)
+
+    monkeypatch.setattr(notmuch_mod.subprocess, "run", run)
+    assert worker.svc.nm.count("*") == 0  # what the old check relied on
+    assert not worker._first_download_running()
+    assert not (worker.svc.nm.mail_dir / sync.DOWNLOADING).exists()

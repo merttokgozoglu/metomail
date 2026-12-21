@@ -4,16 +4,40 @@ All notable changes to metomail are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.4.1] - 2026-12-21
+
+Tighter limits for agents, and a first download that fills in as it goes.
+
+### Security
+
+- The HTTP API is a permission of its own for agent tokens, off by default
+  (**Also the HTTP API** in Settings → Agents). In 1.4.0 any token reached
+  it with its scopes, which is more than its MCP tools do: a read token could
+  download raw messages and attachments, a send token could send
+  attachments. Without the permission a token reaches `/mcp` only. Tokens
+  made with 1.4.0 keep working over MCP; one that scripts the HTTP API needs
+  to be made again with the box ticked.
+- Agents send to at most 20 people a message and 50 people an hour per token,
+  over MCP and the HTTP API together (`METOMAIL_AGENT_RECIPIENTS_PER_HOUR`;
+  `0` keeps agents from sending). In 1.4.0 nothing slowed an agent allowed to
+  send. Your own sending is not limited.
+- `read_conversation` and the snippets of `search_mail` no longer pass on the
+  content of a text file that a mail program marked "inline" (Apple Mail
+  does): it is named, like any attachment. The rest of the text reads as in
+  the web reader, a mail forwarded inline with its own sender.
 
 ### Fixed
 
-- A first download of a large mailbox shows mail as it arrives again. The
-  inbox stayed empty and the progress at "0 new" until mbsync had finished
+- The first download of a large mailbox shows mail as it arrives. The inbox
+  stayed empty and the progress at "0 new" until mbsync had finished
   everything, which for tens of thousands of messages takes hours: isync
   reports its progress only to a terminal, so metomail never saw any and
-  never indexed in between. It now indexes every 30 seconds while mbsync
-  runs, whatever mbsync prints, and counts what it indexed as progress.
+  never indexed in between. During a first download it now indexes every 30
+  seconds while mbsync runs, and counts what it indexed as progress. Later
+  syncs index between mbsync runs, as before: indexing while mbsync renames
+  files could drop a message, with its labels, from the index. (Özcan Oğuz)
+- A file without a name whose mail program wrote `ATTACHMENT` in capitals
+  appears in the message's file list.
 
 ## [1.4.0] - 2026-12-20
 

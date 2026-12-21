@@ -73,6 +73,7 @@ export function Settings(props: Props) {
           {/* Asked unless the server says sign-in is off: with /api/config not loaded, a hidden
               field made every create fail as "The password is wrong". */}
           {tab === 'agents' && <Agents askPassword={props.config?.auth_enabled !== false}
+                                       sending={props.config?.agents ?? null}
                                        onHoldingSecret={onHoldingSecret} />}
         </div>
       </div>
@@ -465,7 +466,9 @@ const EXPIRY: [AgentTokenInput['expires_days'], string][] = [
 
 /** "Read, organize, drafts": what a token may do, in a fixed order. Reading is always allowed. */
 function scopeSummary(scopes: AgentScope[]): string {
-  const words: [AgentScope, string][] = [['organize', 'organize'], ['draft', 'drafts'], ['send', 'send']]
+  const words: [AgentScope, string][] = [
+    ['organize', 'organize'], ['draft', 'drafts'], ['send', 'send'], ['api', 'HTTP API'],
+  ]
   return ['Read', ...words.filter(([s]) => scopes.includes(s)).map(([, w]) => w)].join(', ')
 }
 
@@ -474,8 +477,8 @@ const day = (seconds: number) =>
 
 const errorText = (e: unknown, fallback: string) => (e instanceof Error && e.message) || fallback
 
-function Agents({ askPassword, onHoldingSecret }: {
-  askPassword: boolean; onHoldingSecret: (on: boolean) => void
+function Agents({ askPassword, sending, onHoldingSecret }: {
+  askPassword: boolean; sending: AgentSending | null; onHoldingSecret: (on: boolean) => void
 }) {
   const [tokens, setTokens] = useState<AgentToken[] | null>(null)
   const [created, setCreated] = useState<CreatedToken | null>(null)
@@ -563,7 +566,7 @@ function Agents({ askPassword, onHoldingSecret }: {
       </p>
       {error && <div className="form-error" role="alert" ref={errorRef}>{error}</div>}
       {created ? <NewAgentToken {...created} onDone={() => { setCreated(null); setFocusName(true) }} />
-               : <AgentTokenForm askPassword={askPassword} onCreated={onCreated} onError={setError}
+               : <AgentTokenForm askPassword={askPassword} sending={sending} onCreated={onCreated} onError={setError}
                                  onBusy={setCreating} focusName={focusName} />}
       <div className="settings-subsection">
         <h3 className="settings-subtitle" ref={heading} tabIndex={-1}>Tokens</h3>
@@ -602,14 +605,20 @@ function Agents({ askPassword, onHoldingSecret }: {
   )
 }
 
-function AgentTokenForm({ askPassword, onCreated, onError, onBusy, focusName }: {
-  askPassword: boolean; onCreated: (r: CreatedToken) => void; onError: (text: string) => void
+type AgentSending = NonNullable<ServerConfig['agents']>
+
+function AgentTokenForm({ askPassword, sending, onCreated, onError, onBusy, focusName }: {
+  askPassword: boolean; sending: AgentSending | null; onCreated: (r: CreatedToken) => void; onError: (text: string) => void
   onBusy: (busy: boolean) => void; focusName: boolean
 }) {
   const [name, setName] = useState('')
   const [organize, setOrganize] = useState(true)
   const [draft, setDraft] = useState(true)
   const [send, setSend] = useState(false)
+  const sendingOff = sending?.recipients_per_hour === 0
+  // Off by default: through /mcp alone an agent gets plain text and no
+  // files; the HTTP API also hands out raw messages and sends attachments.
+  const [httpApi, setHttpApi] = useState(false)
   const [expires, setExpires] = useState<AgentTokenInput['expires_days']>(90)
   // The login password again: a session left open somewhere must not be
   // enough to hand out a token that outlives it.
@@ -622,7 +631,8 @@ function AgentTokenForm({ askPassword, onCreated, onError, onBusy, focusName }: 
     const scopes: AgentTokenInput['scopes'] = []
     if (organize) scopes.push('organize')
     if (draft) scopes.push('draft')
-    if (send) scopes.push('send')
+    if (send && !sendingOff) scopes.push('send')
+    if (httpApi) scopes.push('api')
     setBusy(true)
     onBusy(true)
     try {
@@ -657,18 +667,28 @@ function AgentTokenForm({ askPassword, onCreated, onError, onBusy, focusName }: 
           Write drafts (saved to your Drafts folder)
         </label>
         <label className="check">
-          <input type="checkbox" checked={send} onChange={e => setSend(e.target.checked)} />
+          <input type="checkbox" checked={send && !sendingOff} disabled={sendingOff}
+                 onChange={e => setSend(e.target.checked)} />
           Send mail as you
         </label>
-        {send && (
+        {sendingOff && (
+          <p className="muted small">Agents may not send on this server
+            (<code>METOMAIL_AGENT_RECIPIENTS_PER_HOUR</code> is 0).</p>
+        )}
+        {send && !sendingOff && (
           <div className="provider-note warn" role="note">
             <span aria-hidden="true" className="material-icons-outlined">warning</span>
             <div>
               An agent that can send can be talked into sending by the mail it reads. Turn this on only
-              for an agent you watch.
+              for an agent you watch.{sending && ` It sends to at most ${sending.recipients_per_hour} people
+              an hour, and ${sending.max_recipients} in one message.`}
             </div>
           </div>
         )}
+        <label className="check">
+          <input type="checkbox" checked={httpApi} onChange={e => setHttpApi(e.target.checked)} />
+          Also the HTTP API, for scripts (raw messages, attachments, sending with attachments)
+        </label>
       </fieldset>
       <label className="field"><span>Expires</span>
         <select value={expires ?? 'never'}

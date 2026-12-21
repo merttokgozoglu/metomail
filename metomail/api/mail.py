@@ -14,7 +14,9 @@ from starlette.datastructures import UploadFile
 
 from metomail import smtp
 from metomail.actions import ACTIONS, ActionError, Actions
+from metomail.agents import MAX_RECIPIENTS, Charge
 from metomail.api import ctx_of, service_of
+from metomail.context import AppContext
 from metomail.maildir import role_folder
 from metomail.mime import INLINE_IMAGE_TYPES
 from metomail.notmuch import id_query
@@ -332,16 +334,62 @@ async def send(account_id: str, request: Request) -> dict[str, Any]:
                     value.content_type or "application/octet-stream",
                 )
             )
+    agent = getattr(request.state, "agent", None)
+    charge = None
     try:
         out = outgoing(payload, files)
+        if agent is not None:
+            try:
+                charge = charge_send(ctx_of(request), agent.id, out)
+            except SendRefused as exc:
+                headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+                raise HTTPException(
+                    status_code=exc.status, detail=str(exc), headers=headers
+                ) from exc
         msg, refused = await asyncio.to_thread(smtp.send, svc.account, svc.accounts, out)
     except smtp.SendError as exc:
+        if agent is not None and charge is not None and exc.kind != "uncertain":
+            ctx_of(request).agents.sends.give_back(agent.id, charge)  # it did not leave
         status = 400 if exc.kind == "input" else 502
         raise HTTPException(
             status_code=status, detail={"message": str(exc), "kind": exc.kind}
         ) from exc
     after_send(svc, out, msg)
     return {"ok": True, "message_id": msg["Message-ID"], "refused": refused}
+
+
+class SendRefused(Exception):
+    """An agent's message that may not go: why, the HTTP status, and when to
+    try again."""
+
+    def __init__(self, message: str, status: int, retry_after: int | None = None):
+        super().__init__(message)
+        self.status, self.retry_after = status, retry_after
+
+
+def charge_send(ctx: AppContext, token_id: str, out: smtp.Outgoing) -> Charge:
+    """Count the recipients of a message an agent is about to send (raises
+    SendRefused). Give the charge back if the message certainly did not leave."""
+    limit = ctx.agents.sends
+    people = len(out.to + out.cc + out.bcc)
+    if not limit.per_hour:
+        raise SendRefused("Agents may not send mail on this server", 403)
+    cap = min(MAX_RECIPIENTS, limit.per_hour)  # an hour's share caps one message too
+    if people > cap:
+        raise SendRefused(
+            f"A message from an agent goes to at most {cap} people; this one has {people}",
+            400,
+        )
+    wait, charge = limit.take(token_id, people)
+    if charge is None:
+        minutes = max(1, -(-wait // 60))
+        raise SendRefused(
+            f"Send limit reached: {limit.per_hour} recipients an hour for this token. Try again "
+            f"in {minutes} minute{'s' if minutes != 1 else ''}, or ask the user to send it.",
+            429,
+            wait,
+        )
+    return charge
 
 
 def after_send(svc: AccountService, out: smtp.Outgoing, msg: EmailMessage) -> None:

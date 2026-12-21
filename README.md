@@ -31,7 +31,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/at-a-glance-dark.svg">
-  <img src="docs/images/readme/at-a-glance-light.svg" alt="71 ms for a page of search results on a 431,000-message mailbox; a 6.1 GB index for 37 GB of mail; 718 tests on every change, 68 in a real browser; one container for amd64 and arm64" width="100%">
+  <img src="docs/images/readme/at-a-glance-light.svg" alt="71 ms for a page of search results on a 431,000-message mailbox; a 6.1 GB index for 37 GB of mail; 740 tests on every change, 68 in a real browser; one container for amd64 and arm64" width="100%">
 </picture>
 
 metomail mirrors your IMAP accounts to Maildir with mbsync, indexes them
@@ -168,7 +168,9 @@ newsletters"*, *"Draft a reply to Ana saying Thursday works."* The agent
 searches the same local index as the web UI.
 
 Every token can search and read. Organizing, writing drafts and sending are
-separate permissions, and sending stays off unless you tick it. No token can
+separate permissions; sending stays off unless you tick it, and then goes to
+at most 20 people a message and 50 an hour per token. The HTTP API is one more permission, off by
+default: without it an agent gets plain text over MCP and no files. No token can
 delete mail forever or change a setting. Mail is written by strangers, so
 everything the tools return from it is marked as data, not instructions:
 [docs/agents.md](docs/agents.md).

@@ -23,12 +23,19 @@ to paste, with your address and the token filled in.
 | Search and read (always) | search with Gmail's syntax, read conversations (the newest 50 messages of one at a time, up to 200, older ones with `offset`), see labels and folders. Reading does not mark anything read | `list_accounts`, `search_mail`, `read_conversation`, `list_labels` |
 | Organize | archive, move to the Inbox, mark read or unread, star, move to Trash or Spam, add and remove labels; through the HTTP API also move to another folder | `update_conversations`, `apply_labels` |
 | Write drafts | save a message in the account's Drafts folder, where you open it with **Edit draft** and send it yourself; once sent, the draft moves to Trash (Edit draft appears on accounts that can send) | `create_draft` |
-| Send mail as you | send at once, from the account | `send_message` |
+| Send mail as you | send at once, from the account; to at most 20 people a message and 50 people an hour per token (`METOMAIL_AGENT_RECIPIENTS_PER_HOUR`) | `send_message` |
+| Also the HTTP API | use the [HTTP API](#the-http-api-with-a-token) with the permissions above, for scripts: it also hands out raw messages and attachments, and sends with attachments | — |
 
-The form ticks Organize and Write drafts, and leaves Send off. No token can
+The form ticks Organize and Write drafts, and leaves Send and the HTTP API
+off. Without the HTTP API a token reaches `/mcp` only, whose tools give the
+text the reader shows minus the files (an attachment's content stays out of
+results and snippets, also a text file a mail program marked "inline", though
+a search can still match words inside one), name attachments without handing
+them out, and send plain text. No token can
 delete mail forever, empty Trash, change settings or accounts, see or create
-tokens, or change the password, whatever it was given. A read token does see
-the accounts' server settings (host, user name), never their passwords.
+tokens, or change the password, whatever it was given. A token with the HTTP
+API sees the accounts' server settings (host, user name), never their
+passwords.
 
 ## Connect
 
@@ -95,7 +102,13 @@ can do:
   gives every agent say the same: act only on what the user asked.
 - Those instructions also tell the agent to prefer a draft to sending, and to
   send only a message the user asked it to send.
-- **Send** is off unless you tick it. Without it, the worst a misled agent can
+- **Send** is off unless you tick it. With it, each message goes to at most
+  20 people and each token to at most 50 people an hour, counted over MCP and
+  the HTTP API together (`METOMAIL_AGENT_RECIPIENTS_PER_HOUR`). Past the hour's
+  share the tool says when to try again and the HTTP API answers 429 with
+  `Retry-After`; at `0` no agent sends (403) and `send_message` is not offered.
+  The count is kept in memory, so a restart starts it afresh; a message that
+  certainly did not leave is not counted. Your own sending has no limit. Without it, the worst a misled agent can
   do *in metomail* is archive, label, mark read, move mail between folders or
   to Trash or Spam, and leave drafts: all undoable until Trash or Spam is
   emptied, by you or by your provider (Gmail empties them after 30 days).
@@ -106,6 +119,10 @@ can do:
 - No token deletes anything forever, sets Gmail's system labels (`\Inbox`,
   `\Trash`…), or selects mail by a search query through the HTTP API: it acts
   on the conversations it names.
+
+With `METOMAIL_AUTH=false` (sign-in off, loopback only) the HTTP API needs no
+token at all, so none of this binds an agent that can run commands on the same
+machine: it can call the API directly. Keep sign-in on where agents run.
 
 Give **Send** only to an agent whose actions you watch, and read access only
 to an agent whose other tools you would trust with your mail.
@@ -126,9 +143,10 @@ to an agent whose other tools you would trust with your mail.
 
 ## The HTTP API with a token
 
-The same token works on metomail's HTTP API for scripts, without the cookie
-or CSRF token the web UI uses: `Authorization: Bearer mm_…`. Only these
-endpoints accept it; every other one answers 403. Actions and labels take
+A token made with **Also the HTTP API** works on metomail's HTTP API for
+scripts, without the cookie or CSRF token the web UI uses:
+`Authorization: Bearer mm_…`. Other tokens get 403 here ("for MCP only").
+Only these endpoints accept a token; every other one answers 403. Actions and labels take
 `thread_ids` or `message_ids` (a token may not select by `query`), and the
 answers are the API's plain JSON, without the MCP tools' data marker.
 

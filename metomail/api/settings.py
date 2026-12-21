@@ -6,6 +6,7 @@ from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
 from metomail import __version__, prefs
+from metomail.agents import MAX_RECIPIENTS
 from metomail.api import ctx_of
 
 router = APIRouter(tags=["settings"])
@@ -31,6 +32,10 @@ def config(request: Request) -> dict[str, Any]:
             "host": ctx.translator.host if ctx.translator else None,
         },
         "sync_interval": ctx.settings.sync_interval,
+        "agents": {
+            "recipients_per_hour": ctx.agents.sends.per_hour,
+            "max_recipients": min(MAX_RECIPIENTS, ctx.agents.sends.per_hour),
+        },
     }
 
 

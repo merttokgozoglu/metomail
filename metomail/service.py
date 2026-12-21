@@ -417,7 +417,9 @@ class AccountService:
 
     # --- reading -------------------------------------------------------------------
 
-    def get_thread(self, thread_id: str) -> dict[str, Any] | None:
+    def get_thread(self, thread_id: str, without_files: bool = False) -> dict[str, Any] | None:
+        """A conversation. ``without_files``: its text as the reader shows it
+        minus the attachments, for agents (see _format)."""
         validate_thread_id(thread_id)
         messages = self.nm.show(f"thread:{thread_id}")
         if not messages:
@@ -430,7 +432,7 @@ class AccountService:
             "thread_id": thread_id,
             "subject": messages[0].get("headers", {}).get("Subject") or "(no subject)",
             "tags": sorted(tags),
-            "messages": [self._format(m) for m in messages],
+            "messages": [self._format(m, without_files) for m in messages],
         }
 
     def get_message(self, message_id: str) -> dict[str, Any] | None:
@@ -445,10 +447,16 @@ class AccountService:
             "messages": [self._format(msg)],
         }
 
-    def _format(self, msg: dict[str, Any]) -> dict[str, Any]:
+    def _format(self, msg: dict[str, Any], without_files: bool = False) -> dict[str, Any]:
+        """A message for the reader. ``without_files``: body_text leaves out
+        text parts that carry a file name (an "inline" .txt from Apple Mail is
+        shown in the reader but is a file, whose content an agent without the
+        HTTP API must not get), unless the message has no other text."""
         headers = msg.get("headers", {})
         html_parts: list[str] = []
         text_parts: list[str] = []
+        filed_text: list[str] = []  # a single-part message's named text, when without_files
+        single = _single_part(msg.get("body", []))
         calendar_parts: list[str] = []
         attachments = False
         needs_raw = False
@@ -463,11 +471,17 @@ class AccountService:
                 text_parts.append(part["text"])
                 shown.append(("html", part["html"]))
                 continue
-            if part.get("content-disposition") == "attachment" or part.get("filename"):
+            if _is_attachment(part) or part.get("filename"):
                 attachments = True
                 if str(part.get("filename", "")).lower().endswith(".ics"):
                     needs_raw = True
             content = part.get("content")
+            if without_files and ctype in ("text/plain", "text/html") and _is_file(part):
+                # A file, as the reader's file list sees it: its content stays
+                # out of what an agent reads, unless it is the whole message.
+                if isinstance(content, str) and single and not _is_attachment(part):
+                    filed_text.append(content if ctype == "text/plain" else html_to_text(content))
+                continue
             if ctype == "text/html" and part.get("content-disposition") != "attachment":
                 html_parts.append(part.get("content", ""))
                 if isinstance(content, str):
@@ -517,6 +531,10 @@ class AccountService:
             # nothing at all (compose audit).
             source = "\n".join(p for p in html_parts if isinstance(p, str))
             body_text = html_to_text(source[: QUOTABLE_TEXT * 4], lines=True)[:QUOTABLE_TEXT]
+        if without_files and not body_text.strip() and filed_text:
+            # A message that is nothing but one named inline text part (some
+            # gateways send one): that text is the message, not a file beside it.
+            body_text = "\n".join(filed_text)
         date = headers.get("Date", "")
         sender = _addresses(headers.get("From", ""))
         out: dict[str, Any] = {
@@ -628,22 +646,8 @@ class AccountService:
         def ids(value: str) -> list[str]:
             return [f"<{t}>" for t in _BRACKETED.findall(value) if _usable_id(t)]
 
-        # Every part is the body or a file, never neither: the files are those
-        # Forward would attach (mime.list_attachments, an "inline" CSV from
-        # Apple Mail included), and the body is the text the sender wrote.
         files = mime.list_attachments(raw)
-        listed = {f["index"] for f in files}
-        text, markup = "", ""
-        for index, part, inside in mime.iter_parts(raw):
-            if inside or part.is_multipart() or index in listed:
-                continue
-            kind = part.get_content_type()
-            if kind == "text/plain" and not text:
-                text = mime.part_text(part)
-            elif kind == "text/html" and not markup:
-                markup = mime.part_text(part)
-        if not text.strip() and markup:
-            text = html_to_text(markup[: QUOTABLE_TEXT * 4], lines=True)[:QUOTABLE_TEXT]
+        text = _written_text(raw, files)
 
         parent = ids(header("In-Reply-To"))
         chain = ids(header("References"))[-MAX_REFERENCES:]
@@ -904,6 +908,25 @@ MAX_REFERENCES = 20
 DRAFT_HEADER = 20_000  # characters of a draft's To, Cc or Bcc read back
 
 
+def _written_text(raw: mime.EmailMessage, files: list[dict[str, Any]]) -> str:
+    """Every part is the body or a file, never neither: the files are those
+    Forward would attach (mime.list_attachments, an "inline" CSV from Apple
+    Mail included), and the body is the text the sender wrote."""
+    listed = {f["index"] for f in files}
+    text, markup = "", ""
+    for index, part, inside in mime.iter_parts(raw):
+        if inside or part.is_multipart() or index in listed:
+            continue
+        kind = part.get_content_type()
+        if kind == "text/plain" and not text:
+            text = mime.part_text(part)
+        elif kind == "text/html" and not markup:
+            markup = mime.part_text(part)
+    if not text.strip() and markup:
+        text = html_to_text(markup[: QUOTABLE_TEXT * 4], lines=True)[:QUOTABLE_TEXT]
+    return text
+
+
 class DraftUnreadable(ValueError):
     """A draft that cannot be continued in the editor (answered as a 400)."""
 
@@ -1016,11 +1039,36 @@ def _forward_header(headers: Any) -> dict[str, Any]:
     }
 
 
+def _is_attachment(part: dict[str, Any]) -> bool:
+    return str(part.get("content-disposition") or "").lower() == "attachment"
+
+
+def _is_file(part: dict[str, Any]) -> bool:
+    """A part the reader lists as a file (mime.list_attachments' rule): an
+    attachment, or inline with a file name. A Content-Type name= alone is not:
+    some programs name the body itself."""
+    disposition = str(part.get("content-disposition") or "").lower()
+    return disposition == "attachment" or (disposition == "inline" and bool(part.get("filename")))
+
+
+def _single_part(body: list[Any]) -> bool:
+    """A message whose body is one part, not a multipart."""
+    return (
+        len(body) == 1
+        and isinstance(body[0], dict)
+        and not str(body[0].get("content-type", "")).lower().startswith("multipart/")
+    )
+
+
 def _snippet_text(parts: list[Any]) -> str:
     texts: list[str] = []
     htmls: list[str] = []
+    single = _single_part(parts)
     for p in parts_in_order(parts):
-        if p.get("content-disposition") == "attachment":
+        # Files stay out, also an "inline" text file (Apple Mail), whose start
+        # would otherwise show as the message's snippet; a message that is one
+        # named inline part keeps it as its text.
+        if _is_attachment(p) or (_is_file(p) and not single):
             continue
         ctype = p.get("content-type", "")
         if ctype == "text/plain" and isinstance(p.get("content"), str):
