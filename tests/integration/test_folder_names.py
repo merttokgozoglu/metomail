@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 
 from metomail import importer
 from metomail.imap import encode_mutf7
+from metomail.mbsync import local_part
 from tests.conftest import sync
 from tests.integration import seed
 from tests.integration.conftest import HOST, PASSWORD, PORT, imap
@@ -120,7 +121,8 @@ def test_an_import_finds_the_mail_in_folders_of_any_language(
     assert _there(user, SENT, "sent") == 1
     assert _there(user, "INBOX", "binned") == 1
     assert _there(user, WORK, "new") == 1
-    assert svc.nm.count('folder:"Müşteri A&B"') == 1
+    # isync before 1.5 names the folder on disk as the server does.
+    assert svc.nm.count(f'folder:"{local_part(WORK)}"') == 1
 
 
 @pytest.mark.parametrize("since", ["new", "before 1.4.2"])
