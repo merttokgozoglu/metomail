@@ -6,9 +6,11 @@ import logging
 import shutil
 import threading
 
+from metomail import outbox
 from metomail.accounts import Account, Accounts
 from metomail.agents import AgentTokens
 from metomail.auth import Auth
+from metomail.importer import ImportJobs
 from metomail.maildir import write_notmuch_config
 from metomail.oauth import Flows
 from metomail.service import AccountService
@@ -32,12 +34,14 @@ class AppContext:
         self.translator = Translator.from_env()
         self.start_sync = start_sync
         self.oauth_flows = Flows()
+        self.imports = ImportJobs()
         self._services: dict[str, AccountService] = {}
         self._lock = threading.Lock()
 
     def start(self) -> None:
         self._clean_leftovers()
         for account in self.accounts.all():
+            outbox.tidy(self.accounts.dir(account.id) / "outbox")
             self.attach(account)
 
     # Credentials of an account whose record is gone (its deletion could not
@@ -54,12 +58,14 @@ class AppContext:
                 log.info("Removed %s, left by an interrupted deletion", path.name)
         for path in self.settings.accounts_dir.iterdir():
             if path.is_dir() and not path.name.startswith(".") and path.name not in known:
+                self.accounts.empty_outbox(path.name)
                 for name in self._SECRETS:
                     if (path / name).exists():
                         (path / name).unlink()
                         log.warning("Removed %s of the deleted account %s", name, path.name)
 
     def stop(self) -> None:
+        self.imports.stop()
         self.engine.stop()
         self.store.close()
 
@@ -80,7 +86,11 @@ class AppContext:
         return svc
 
     def detach(self, account_id: str) -> threading.Lock | None:
-        """Stop an account's sync worker. Returns the lock that owns its Maildir."""
+        """Stop an account's sync worker and import. Returns the lock that owns
+        its Maildir."""
+        if not self.imports.cancel(account_id):
+            log.error("The import into %s did not stop in time", account_id)
+        self.imports.forget(account_id)
         worker = self.engine.remove(account_id)
         with self._lock:
             self._services.pop(account_id, None)

@@ -39,7 +39,7 @@ def test_queued_server_changes_run_before_mbsync(
     monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
 ) -> None:
     order: list[str] = []
-    monkeypatch.setattr(sync, "run_pending", lambda svc: order.append("pending") or (0, 0))
+    monkeypatch.setattr(sync, "run_pending", lambda *a, **kw: order.append("pending") or (0, 0))
 
     def fake_run(config, group, on_event, timeout=0, ops=(), on_start=None):
         order.append("mbsync")

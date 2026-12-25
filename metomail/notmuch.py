@@ -210,12 +210,16 @@ class Notmuch:
         return [str(m) for m in data] if isinstance(data, list) else []
 
     def search_files(
-        self, query: str, limit: int | None = None, include_excluded: bool = True
+        self,
+        query: str,
+        limit: int | None = None,
+        include_excluded: bool = True,
+        check: bool = False,
     ) -> list[str]:
         args = ["search", "--output=files", self._exclude(include_excluded)]
         if limit:
             args.append(f"--limit={limit}")
-        return [line for line in self.text(*args, "--", query).splitlines() if line]
+        return [line for line in self.text(*args, "--", query, check=check).splitlines() if line]
 
     def count(self, query: str, threads: bool = False, include_excluded: bool = False) -> int:
         args = ["count", self._exclude(include_excluded)]

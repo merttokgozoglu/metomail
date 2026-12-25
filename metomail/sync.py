@@ -13,6 +13,9 @@ one sync:
 4. index, and bring folder-derived tags in line with the files (skipped
    while changes are still queued, so it cannot undo them);
 5. for Gmail, import label changes.
+
+A local archive has no server: its worker indexes, applies queued changes to
+the Maildir itself, indexes again and reconciles tags.
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ from metomail.actions import run_pending
 from metomail.gmail import begin_first_download, retire_inbox_mirror
 from metomail.imap import ImapError, folder_prefix
 from metomail.maildir import ensure_database, reconcile, write_notmuch_config
+from metomail.mbsync import DOWNLOADING, OVER, OVER_141
 from metomail.notmuch import NotmuchError
 from metomail.oauth import OAuthError
 
@@ -115,14 +119,6 @@ class SyncStatus:
         }
 
 
-# Set while an account's mail comes down for the first time: mail is then
-# indexed as it arrives (see AccountWorker._run_indexing). Holds the number of
-# failed syncs so far, or OVER while Gmail's own FIRST_DOWNLOAD outlives it.
-DOWNLOADING = ".metomail-downloading"
-OVER = -2
-OVER_141 = -1  # as 1.4.1 wrote it, also for a Gmail account whose All Mail it did not find
-
-
 class _PassCount:
     """New mail in one mbsync pass, counted two ways; the status shows the larger.
 
@@ -174,6 +170,9 @@ class AccountWorker:
         self._stop = threading.Event()
         self._downloading = False  # set at the start of each sync
         self._caught_up = False  # a pass of this sync found nothing to pull
+        # What mbsync could not sync: folders by name, or something else.
+        self._broken: set[str] = set()
+        self._elsewhere = False
         self._thread: threading.Thread | None = None
         self._proc: subprocess.Popen[str] | None = None
         self.rate = AdaptiveRate(svc.accounts.dir(svc.account.id) / "rate.json")
@@ -239,7 +238,16 @@ class AccountWorker:
             account, accounts = self.svc.account, self.svc.accounts
             try:
                 write_notmuch_config(account, accounts)
+                mail_dir = self.svc.nm.mail_dir
+                new = not (mail_dir / ".notmuch").exists()
+                if new and not account.local and mbsync.has_mail(mail_dir):
+                    # The index is built anew from the files, which takes a while.
+                    (mail_dir / DOWNLOADING).touch()
                 ensure_database(self.svc.nm)
+                if account.local:
+                    self._sync_local()
+                    st.state, st.last_success = "idle", time.time()
+                    return
                 # Server changes first (moves, deletions, Sent copies), then
                 # mbsync mirrors the result. Changes queued while mbsync runs
                 # wake the worker again and go out on the next pass.
@@ -249,14 +257,19 @@ class AccountWorker:
                     begin_first_download(account, self.svc.nm.mail_dir)
                 self._downloading = self._first_download_running()
                 self._caught_up = False
+                began = time.time()
                 self._apply_pending()
+                sent = time.time()  # what went up until now comes down with this sync
+                self._broken, self._elsewhere = set(), False
                 settled = self._mbsync_passes()
                 self._end_download(settled)
                 st.phase = "indexing"
                 self.svc.nm.new()
                 if gmail and retire_inbox_mirror(account, self.svc.nm, settled):
                     self.svc.nm.new()
-                pending_left = self.svc.store.count_pending_ops(account.id)
+                # Imported messages still to upload are not here yet: no reason
+                # to put off bringing tags in line with the folders.
+                pending_left = self.svc.store.count_pending_ops(account.id, imports=False)
                 reconcile(self.svc.nm, account, full=pending_left == 0)
                 if account.topology == "allmail" and account.gmail_labels:
                     st.phase = "labels"
@@ -264,6 +277,8 @@ class AccountWorker:
                 st.state, st.last_success = "idle", time.time()
                 if st.error_kind != "partial":
                     st.error = ""
+                if self.svc.account is account:  # and not meanwhile at another server
+                    self._note_state(st.error, settled, began, sent)
             except AuthFailed as exc:
                 st.state, st.error, st.error_kind = "error", str(exc), "auth"
             except SyncFailed as exc:
@@ -281,6 +296,37 @@ class AccountWorker:
                 st.pending = self.svc.store.count_pending_ops(account.id)
                 self.svc.invalidate_counts()
 
+    def _sync_local(self) -> None:
+        """A local archive: its queued changes are made to the Maildir. Index
+        first, so they find the files that arrived since the last run."""
+        st, nm, account = self.status, self.svc.nm, self.svc.account
+        st.phase = "indexing"
+        nm.new()
+        self._apply_pending()
+        st.phase = "indexing"
+        nm.new()
+        pending_left = self.svc.store.count_pending_ops(account.id)
+        reconcile(nm, account, full=pending_left == 0)
+
+    def _note_state(self, error: str, settled: bool, began: float, sent: float) -> None:
+        """For imports, which ask whether what is here is also on the server."""
+        store, account_id = self.svc.store, self.svc.account.id
+        mail_dir = self.svc.nm.mail_dir
+        # A name that is no folder here was misread: all of it is in doubt.
+        known = self._broken and all((mail_dir / f).is_dir() for f in self._broken)
+        named = bool(known) and not self._elsewhere
+        if settled or (named and self._caught_up):
+            store.set_meta(f"fetched:{account_id}", str(sent))
+        if error:
+            before = json.loads(store.get_meta(f"partial:{account_id}") or "{}").get("folders")
+            # Since when: what goes up to such a folder later is there for all
+            # one can know here.
+            folders = {f: (before or {}).get(f, began) for f in self._broken} if named else None
+            state = {"error": error, "folders": folders}
+            store.set_meta(f"partial:{account_id}", json.dumps(state))
+        elif settled:
+            store.delete_meta(f"partial:{account_id}")
+
     def _learn_prefix(self) -> None:
         """Ask the server once, for an account from before 1.4.2, what it puts
         before its folders' names."""
@@ -288,7 +334,7 @@ class AccountWorker:
         if account.prefix is not None:
             return
         try:
-            account.prefix = folder_prefix(account.imap, self.svc.credential())
+            account.prefix = folder_prefix(account.server, self.svc.credential())
         except (ImapError, OAuthError, OSError, imaplib.IMAP4.error) as exc:
             if isinstance(exc, ImapError) and exc.kind == "auth":
                 # One refused login a sync is enough: some hosts lock out who
@@ -301,7 +347,15 @@ class AccountWorker:
 
     def _apply_pending(self) -> None:
         self.status.phase = "pending"
-        run_pending(self.svc)  # logs what it applied
+        svc = self.svc
+
+        def stop() -> bool:  # also when another server or credential was set meanwhile
+            return self._stop.is_set() or self.svc is not svc
+
+        # It logs what it applied. An import's uploads are spread over syncs, so
+        # that new mail comes in between: while they go well, the next sync
+        # follows this one at once.
+        run_pending(svc, stop, more=self.kick)
         self.status.pending = self.svc.store.count_pending_ops(self.svc.account.id)
 
     def _check_credential(self) -> None:
@@ -366,6 +420,11 @@ class AccountWorker:
                     connect_error = connect_error or ev.value
                 elif ev.kind == "error":
                     first_error = first_error or ev.value
+                    folder = mbsync.failed_folder(ev.value)
+                    if folder:
+                        self._broken.add(folder)
+                    else:
+                        self._elsewhere = True
                 elif ev.kind == "folder":
                     st.folder = ev.value
                 elif ev.kind == "far_count":
@@ -391,7 +450,7 @@ class AccountWorker:
                 )
             if connect_error and code != 0:
                 # mbsync exits 1 for these too; that is no partial sync.
-                raise SyncFailed(f"Cannot reach {account.imap.host}: {connect_error}")
+                raise SyncFailed(f"Cannot reach {account.server.host}: {connect_error}")
             if limited:
                 st.rate_limited = True
                 self.rate.limited()
@@ -442,7 +501,7 @@ class AccountWorker:
         marker = mail_dir / DOWNLOADING
         gmail = mbsync.first_download(mail_dir)
         if marker.exists():
-            failed = self._read_marker(marker)
+            failed = mbsync.read_marker(marker)
             unseen = gmail and not mbsync.all_mail_synced(self.svc.account, mail_dir)
             if failed == OVER_141 and unseen:
                 # Its All Mail has a name that is not plain ASCII, and the inbox
@@ -464,6 +523,9 @@ class AccountWorker:
         except NotmuchError:
             return False
         empty = out == "0"
+        if empty and mbsync.has_state(self.svc.account, mail_dir):
+            # Synced before: there is no mail, or it was never indexed.
+            empty = mbsync.has_mail(mail_dir)
         if empty:
             mail_dir.mkdir(parents=True, exist_ok=True)
             marker.touch()
@@ -484,7 +546,7 @@ class AccountWorker:
         if not settled:
             if not self._caught_up or self.status.pulled:
                 return  # still coming down
-            failed = self._read_marker(marker) + 1
+            failed = mbsync.read_marker(marker) + 1
             if failed < self.FAILED_SYNCS:
                 marker.write_text(str(failed))
                 return
@@ -493,14 +555,6 @@ class AccountWorker:
             marker.write_text(str(OVER))  # or Gmail's marker would start it again
         else:
             marker.unlink(missing_ok=True)
-
-    @staticmethod
-    def _read_marker(marker: Path) -> int:
-        """Failed syncs so far, or OVER; 0 for a new or unreadable marker."""
-        try:
-            return int(marker.read_text())
-        except (OSError, ValueError):
-            return 0
 
     def _run_indexing(self, run: Callable[[], int], on_indexed: Callable[[int], None]) -> int:
         """Run mbsync, indexing what it has written every INDEX_EVERY seconds
@@ -567,7 +621,7 @@ class AccountWorker:
                 self.svc.account,
                 self.svc.nm,
                 self.svc.credential(),
-                busy=lambda: self.svc.store.count_pending_ops(account_id) > 0,
+                busy=lambda: self.svc.store.count_pending_ops(account_id, imports=False) > 0,
             ).run()
         except (ImapError, OAuthError, OSError, RuntimeError) as exc:
             log.warning("Gmail label import for %s failed: %s", self.svc.account.id, exc)

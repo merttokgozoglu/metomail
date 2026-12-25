@@ -10,10 +10,13 @@ called "Tüm Postalar" never synced any mail.
 from __future__ import annotations
 
 import dataclasses
+import os
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+from metomail import importer
 from metomail.imap import encode_mutf7
 from tests.conftest import sync
 from tests.integration import seed
@@ -88,6 +91,36 @@ def test_folders_in_any_language_have_their_views_and_take_moves(
     # Out of a folder of the user's own.
     act("trash", "work", f"folder:{folders[WORK]}")
     assert (_there(user, WORK, "work"), _there(user, TRASH, "work")) == (0, 1)
+
+
+def test_an_import_finds_the_mail_in_folders_of_any_language(
+    app_client: TestClient, user: str, tmp_path: Path
+) -> None:
+    """The account's own Sent mail is not uploaded again, and mail that is only
+    in its Trash comes back."""
+    _put(user, SENT, "sent")
+    _put(user, "INBOX", "here")
+    _put(user, TRASH, "binned")
+    roles = {"sent": encode_mutf7(SENT), "trash": encode_mutf7(TRASH)}
+    aid = _account(app_client, user, roles=roles)
+    assert sync(app_client, aid)["state"] == "idle"
+    svc = app_client.app.state.ctx.service(aid)  # type: ignore[attr-defined]
+    files = {SENT: ["sent"], "INBOX": ["here", "binned"], WORK: ["new"]}
+    for folder, mids in files.items():
+        for i, mid in enumerate(mids):
+            path = tmp_path / "old" / folder / "cur" / f"170000000{i}.M1.old:2,S"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            head = f"From: a@x.test\nTo: {user}\nSubject: {mid}\nMessage-ID: <{mid}@x.test>\n"
+            path.write_text(f"{head}\n{mid}\n")
+            os.utime(path, (1_700_000_000, 1_700_000_000))
+        (tmp_path / "old" / folder / "new").mkdir()
+    report = importer.run_import(svc, tmp_path / "old")
+    assert (report.imported, report.duplicates) == (2, 2), report.to_dict()
+    assert sync(app_client, aid)["state"] == "idle"
+    assert _there(user, SENT, "sent") == 1
+    assert _there(user, "INBOX", "binned") == 1
+    assert _there(user, WORK, "new") == 1
+    assert svc.nm.count('folder:"Müşteri A&B"') == 1
 
 
 @pytest.mark.parametrize("since", ["new", "before 1.4.2"])
@@ -182,7 +215,7 @@ def test_an_all_mail_that_1_4_1_did_not_find_is_a_first_download(
 ) -> None:
     """1.4.1 took the inbox for all there was, and noted the download as over."""
     from metomail import mbsync
-    from metomail.sync import DOWNLOADING, OVER_141
+    from metomail.mbsync import DOWNLOADING, OVER_141
 
     _put(user, "Tüm Postalar", "one")
     roles = {"all": encode_mutf7("Tüm Postalar")}

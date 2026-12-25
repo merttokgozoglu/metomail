@@ -168,10 +168,12 @@ function Accounts({ accounts, onAccountsChanged, onAddAccount }: Props) {
       {accounts.map(a => (
         <div key={a.id} className="account-card">
           <button className="account-card-head" onClick={() => setEditing(e => e === a.id ? null : a.id)}>
-            <span aria-hidden="true" className="material-icons-outlined">{a.topology === 'allmail' ? 'mark_email_read' : 'mail'}</span>
+            <span aria-hidden="true" className="material-icons-outlined">
+              {a.kind === 'local' ? 'inventory_2' : a.topology === 'allmail' ? 'mark_email_read' : 'mail'}
+            </span>
             <span className="grow">
               <strong>{a.email}</strong>
-              <span className="muted small"> · {a.imap.host}{a.status?.state === 'error' ? ' · sync failing'
+              <span className="muted small"> · {a.imap?.host ?? 'local archive'}{a.status?.state === 'error' ? ' · sync failing'
                 : a.status?.error_kind === 'partial' ? ' · some messages not syncing' : ''}</span>
             </span>
             <span aria-hidden="true" className="material-icons-outlined">{editing === a.id ? 'expand_less' : 'expand_more'}</span>
@@ -218,6 +220,17 @@ function AccountEditor({ account, google, onChanged }: {
     save({ name, signature })
   }
 
+  const remove = async (wipe: boolean) => {
+    setMessage(null)
+    try {
+      const { kept } = await api.deleteAccount(account.id, wipe)
+      if (kept) alert(`Messages that never reached the mail server were kept on the metomail server, in ${kept}`)
+      await onChanged()
+    } catch (e) {
+      setMessage({ ok: false, text: e instanceof Error ? e.message : 'Could not remove the account' })
+    }
+  }
+
   return (
     <form className="account-editor" onSubmit={submit}>
       {message && <div className={message.ok ? 'form-ok' : 'form-error'} ref={messageRef}
@@ -226,24 +239,54 @@ function AccountEditor({ account, google, onChanged }: {
         <input value={name} onChange={e => setName(e.target.value)} /></label>
       <label className="field"><span>Signature</span>
         <textarea rows={3} value={signature} onChange={e => setSignature(e.target.value)} /></label>
-      <Row label="Save sent mail to Sent"
-           hint="Turn off if your provider files sent mail itself (Gmail does).">
-        <Toggle on={account.save_sent} label="Save sent mail"
-                onChange={v => save({ save_sent: v })} />
-      </Row>
-      <Row label="Sync this account">
-        <Toggle on={account.sync_enabled} label="Sync" onChange={v => save({ sync_enabled: v })} />
-      </Row>
+      {account.kind !== 'local' && (
+        <>
+          <Row label="Save sent mail to Sent"
+               hint="Turn off if your provider files sent mail itself (Gmail does).">
+            <Toggle on={account.save_sent} label="Save sent mail"
+                    onChange={v => save({ save_sent: v })} />
+          </Row>
+          <Row label="Sync this account">
+            <Toggle on={account.sync_enabled} label="Sync" onChange={v => save({ sync_enabled: v })} />
+          </Row>
+        </>
+      )}
       <div className="form-actions">
         <button className="btn-primary" type="submit" disabled={busy}>Save</button>
       </div>
 
+      {!!account.unfiled && (
+        <div className="form-error" role="status">
+          The mail server refused {account.unfiled === 1 ? 'a message' : `${account.unfiled} messages`} (copies
+          of sent mail, or imported mail). Nothing is lost: they are kept on the metomail server, in{' '}
+          <code>accounts/{account.id}/outbox/failed</code> in its data directory.
+        </div>
+      )}
+
+      <ImportPanel account={account} onChanged={onChanged} />
+
+      {account.kind === 'local' ? (
+        <div className="settings-subsection">
+          <div className="muted small">
+            A local archive: no mail server, and its mail is kept on this server only.
+            Archiving, moving and deleting change the archive itself.
+          </div>
+          <div className="form-actions">
+            <button className="btn-danger" type="button" onClick={async () => {
+              if (!confirm(`Remove the local archive ${account.email} from metomail?`)) return
+              const wipe = confirm('Also delete its mail? It exists only on this server and cannot be '
+                + 'brought back except by importing it again. Choose Cancel to keep it on disk.')
+              await remove(wipe)
+            }}>Remove archive</button>
+          </div>
+        </div>
+      ) : (<>
       <div className="settings-subsection">
         {account.auth === 'oauth' ? (
           <>
             <p className="small">
               <span aria-hidden="true" className="material-icons-outlined inline-icon">verified_user</span>
-              Signs in with Google as <strong>{account.imap.username}</strong>. If access was revoked or
+              Signs in with Google as <strong>{account.imap?.username}</strong>. If access was revoked or
               has expired, sign in again; mail and folders stay as they are.
             </p>
             <div className="form-actions">
@@ -281,40 +324,232 @@ function AccountEditor({ account, google, onChanged }: {
         </div>
       </div>
 
-      {account.auth === 'password' && (
-        <ServerEditor account={account} busy={busy}
+      {account.auth === 'password' && account.imap && (
+        <ServerEditor account={account} server={account.imap} busy={busy}
                       onSave={update => save(update, 'Server settings checked and saved')} />
       )}
 
       <div className="settings-subsection">
         <div className="muted small">
-          IMAP {account.imap.host}:{account.imap.port} ({account.imap.security}) ·
+          IMAP {account.imap?.host}:{account.imap?.port} ({account.imap?.security}) ·
           SMTP {account.smtp ? `${account.smtp.host}:${account.smtp.port}` : 'not configured'} ·
           {account.topology === 'allmail' ? ' Gmail labels' : ' folders'}
         </div>
         <div className="form-actions">
           <button className="btn-danger" type="button" onClick={async () => {
             if (!confirm(`Remove ${account.email} from metomail? Nothing on the mail server is deleted.`)) return
-            const wipe = confirm('Also delete the local copy of this mailbox? Choose Cancel to keep it on disk.')
-            await api.deleteAccount(account.id, wipe)
-            await onChanged()
+            await remove(confirm('Also delete the local copy of this mailbox? Choose Cancel to keep it on disk.'))
           }}>Remove account</button>
         </div>
       </div>
+      </>)}
     </form>
+  )
+}
+
+const ROLE_NAMES: Record<string, string> = {
+  inbox: 'Inbox', sent: 'Sent', drafts: 'Drafts', archive: 'Archive', spam: 'Spam', trash: 'Trash',
+}
+const KIND_NAMES: Record<api.ImportKind, string> = { tuta: 'Tuta export', maildir: 'Maildir backup' }
+
+/** How an import into an account goes: asked at once, then for as long as the
+ *  import or its uploads run. A request that fails (a phone changing networks)
+ *  is no answer: the next one asks again. */
+function useImportStatus(account: string, onEnd: () => Promise<unknown>) {
+  const [report, setReport] = useState<api.ImportReport | null>(null)
+  const asked = useRef(0)
+  const take = useCallback(async (question: Promise<api.ImportReport>) => {
+    const number = ++asked.current
+    const answer = await question
+    // An answer to an older question says how it was before the import began.
+    if (number === asked.current) setReport(answer)
+  }, [])
+
+  const running = report?.state === 'running'
+  const active = running || !!report?.uploading
+  const every = !report || running ? 1000 : active ? 5000 : 0
+  useEffect(() => { take(api.importStatus(account)).catch(() => {}) }, [account, take])
+  useEffect(() => {
+    if (!every) return
+    let asking = false
+    const timer = setInterval(() => {
+      if (asking) return
+      asking = true
+      take(api.importStatus(account)).catch(() => {}).finally(() => { asking = false })
+    }, every)
+    return () => clearInterval(timer)
+  }, [account, every, take])
+
+  const end = useRef(onEnd)
+  useEffect(() => { end.current = onEnd }, [onEnd])
+  const before = useRef({ running, active })
+  useEffect(() => {
+    const { running: ran, active: was } = before.current
+    before.current = { running, active }
+    if ((ran && !running) || (was && !active)) end.current()
+  }, [running, active])
+  return { report, running, take }
+}
+
+/** How the last import went, by name: the source picked above may be another.
+ *  It may go only when all of its mail is in this archive, or on the server. */
+function ImportResult({ report }: { report: api.ImportReport }) {
+  const { state, uploading = 0, refused = 0 } = report
+  if (state === 'idle' && !uploading) return null
+  const counts = [
+    `${report.imported} imported`, `${report.duplicates} already there`, `${report.skipped} skipped`,
+    report.gone && `${report.gone} of those deleted here since`,
+    report.unreadable && `${report.unreadable} could not be read`,
+    report.failed && `${report.failed} could not be stored`,
+    report.unsettled && `${report.unsettled} still being written`,
+  ].filter(Boolean).join(', ')
+  const bad = state !== 'idle' && (!report.whole || refused > 0)
+  return (
+    <div className={bad ? 'form-error' : uploading ? 'small' : 'form-ok'} role="status">
+      {state !== 'idle' && (
+        <div>
+          Last import: <strong>{report.source}</strong>
+          {!!report.finished && `, ${new Date(report.finished * 1000).toLocaleString()}`}
+        </div>
+      )}
+      {state === 'error' && <div>Import failed: {report.error}</div>}
+      {state === 'stopped' && <div>Import stopped after {report.done} of {report.total} messages.</div>}
+      {state === 'interrupted' && (
+        <div>It was interrupted: metomail restarted, or its command was ended.</div>
+      )}
+      {state !== 'idle' && <div>{counts}.</div>}
+      {!!report.errors?.length && state !== 'idle' && (
+        <ul className="import-folders small">{report.errors.map((e, i) => <li key={i}>{e}</li>)}</ul>
+      )}
+      {uploading > 0 && (
+        <div>
+          Uploading to the mail server: {uploading} still to go.
+          {report.waiting && <> Waiting: {report.waiting}</>}
+        </div>
+      )}
+      {refused > 0 && state !== 'idle' && <div>The mail server refused {refused} imported messages; see above.</div>}
+      {state !== 'idle' && !report.whole && (
+        <div>Not all of {report.source} is in: keep it. Importing it again adds nothing twice.</div>
+      )}
+      {!bad && (uploading ? <div>Keep the export until this is through.</div>
+        : <div>All mail of {report.source} is {report.queued ? 'on the mail server' : 'in this archive'}.</div>)}
+    </div>
+  )
+}
+
+/** Importing a Tuta export or a Maildir backup the server can read, from its
+ *  import folder. Into a local archive the mail is stored at once; into an
+ *  IMAP account it is uploaded to the server with the next syncs. */
+function ImportPanel({ account, onChanged }: { account: Account; onChanged: () => Promise<unknown> }) {
+  const [list, setList] = useState<{ directory: string; sources: api.ImportSource[] } | null>(null)
+  const [choice, setChoice] = useState('')
+  const [error, setError] = useState<string | null>(null)
+  const [starting, setStarting] = useState(false)
+  const { report, running, take } = useImportStatus(account.id, onChanged)
+  // Open while an import runs and once one has finished, until closed: tied
+  // to "running" alone, it folded away the moment the result came in.
+  const [open, setOpen] = useState(false)
+  useEffect(() => { if (running) setOpen(true) }, [running])
+
+  const load = useCallback(() => {
+    setError(null)
+    api.importSources()
+      .then(r => {
+        setList(r)
+        setChoice(c => r.sources.some(s => s.name === c && s.kind) ? c : r.sources.find(s => s.kind)?.name ?? '')
+      })
+      .catch(e => setError(e instanceof Error ? e.message : 'Could not list the import folder'))
+  }, [])
+  useEffect(load, [load])
+
+  const start = async () => {
+    setError(null)
+    setStarting(true)
+    try {
+      await take(api.startImport(account.id, choice))
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not start the import')
+      take(api.importStatus(account.id)).catch(() => {}) // one may be running already
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  const source = list?.sources.find(s => s.name === choice)
+  return (
+    <details className="settings-subsection import-panel" open={open}
+             onToggle={e => setOpen(e.currentTarget.open)}>
+      <summary className="settings-subtitle">Import mail</summary>
+      <p className="muted small">
+        Put a Tuta export (the folder Tuta&apos;s desktop app writes) or a Maildir backup of an old
+        server in <code>{list?.directory ?? 'the import folder'}</code> on the metomail server, then
+        pick it here. Importing it again adds nothing twice.{' '}
+        {account.kind === 'local' ? 'The messages are stored in this archive.'
+          : 'The messages are uploaded to your mail server with the next sync.'}
+      </p>
+      {error && <div className="form-error" role="alert">{error}</div>}
+      {list && list.sources.length === 0 && <p className="small">Nothing in the import folder yet.</p>}
+      {list && list.sources.length > 0 && (
+        <label className="field">
+          <span>Source</span>
+          <select value={choice} disabled={running} onChange={e => setChoice(e.target.value)}>
+            {list.sources.map(s => (
+              <option key={s.name} value={s.name} disabled={!s.kind}>
+                {s.name} — {s.kind ? `${KIND_NAMES[s.kind]}, ${s.messages} messages` : 'no mail found'}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {!running && list?.sources.filter(s => s.error).map(s => (
+        <p key={s.name} className="muted small">{s.name}: {s.error}</p>
+      ))}
+      {source?.kind && !running && (<>
+        {source.inside && <p className="small">Found in <code>{source.inside}</code>:</p>}
+        <ul className="import-folders small">
+          {source.folders.map(f => (
+            <li key={f.role ?? `/${f.folder}`}>
+              {f.label} → {f.role ? ROLE_NAMES[f.role] ?? f.role : `folder “${f.folder}”`} ({f.messages})
+            </li>
+          ))}
+        </ul>
+        {!!source.notes?.length && (
+          <ul className={`import-folders small${source.complete === false ? ' form-error' : ''}`}>
+            {source.notes.map(n => <li key={n}>{n}</li>)}
+          </ul>
+        )}
+      </>)}
+      {running && report && (
+        <div className="import-progress">
+          <progress aria-label="Import progress" max={report.total || 1} value={report.done ?? 0} />
+          <span className="small">Importing {report.source}: {report.done} of {report.total}</span>
+        </div>
+      )}
+      {report && !running && <ImportResult report={report} />}
+      <div className="form-actions">
+        <button type="button" className="btn-secondary" onClick={load} disabled={running}>Refresh</button>
+        {running ? (
+          <button type="button" className="btn-secondary" onClick={() => api.stopImport(account.id)}>Stop</button>
+        ) : (
+          <button type="button" className="btn-primary" onClick={start} disabled={!source?.kind || starting}>
+            {starting ? 'Starting…' : 'Import'}
+          </button>
+        )}
+      </div>
+    </details>
   )
 }
 
 /** The account's servers, editable after it was added (the product audit
  *  found no way to fix a port or add sending later). The server checks the
  *  IMAP and SMTP logins before saving. */
-function ServerEditor({ account, busy, onSave }: {
-  account: Account; busy: boolean; onSave: (update: api.AccountUpdate) => Promise<unknown>
+function ServerEditor({ account, server, busy, onSave }: {
+  account: Account; server: api.Server; busy: boolean; onSave: (update: api.AccountUpdate) => Promise<unknown>
 }) {
-  const [imap, setImap] = useState<api.Server>(account.imap)
+  const [imap, setImap] = useState<api.Server>(server)
   const [sending, setSending] = useState(!!account.smtp)
   const [smtp, setSmtp] = useState<api.Server>(account.smtp ?? {
-    host: `smtp.${account.email.split('@')[1] ?? ''}`, port: 465, security: 'ssl', username: account.imap.username,
+    host: `smtp.${account.email.split('@')[1] ?? ''}`, port: 465, security: 'ssl', username: server.username,
   })
   const [smtpPassword, setSmtpPassword] = useState('')
   const same = (a: api.Server, b: api.Server | null) =>

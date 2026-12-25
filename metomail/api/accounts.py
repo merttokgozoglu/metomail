@@ -51,6 +51,11 @@ class CreateBody(TestBody):
     name: str = Field(default="", max_length=200)
 
 
+class LocalBody(BaseModel):
+    email: str = Field(max_length=254)
+    name: str = Field(default="", max_length=200)
+
+
 class UpdateBody(BaseModel):
     name: str | None = Field(default=None, max_length=200)
     signature: str | None = Field(default=None, max_length=10_000)
@@ -76,6 +81,8 @@ def _status(request: Request, account_id: str) -> dict[str, Any]:
 def _public(request: Request, account: Account) -> dict[str, Any]:
     data = account.public()
     data["status"] = _status(request, account.id)
+    # Messages the mail server refused to take, kept in the data directory.
+    data["unfiled"] = len(ctx_of(request).accounts.unfiled(account.id))
     # The folders of the roles as the actions name them; "roles" has them as
     # the server spells them.
     data["role_folders"] = {role: role_folder(account, role) for role in account.roles}
@@ -156,6 +163,20 @@ def create_account(body: CreateBody, request: Request) -> dict[str, Any]:
     return _public(request, account)
 
 
+@router.post("/accounts/local", status_code=201)
+def create_local_account(body: LocalBody, request: Request) -> dict[str, Any]:
+    """A local archive: no server, filled by importing exports and backups
+    (Tuta, old Maildirs). The address is what it is shown and searched as."""
+    ctx = ctx_of(request)
+    try:
+        account = ctx.accounts.create_local(body.email.strip(), body.name.strip())
+    except AccountError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    write_notmuch_config(account, ctx.accounts)
+    ctx.attach(account)
+    return _public(request, account)
+
+
 @router.get("/accounts/{account_id}")
 def get_account(account_id: str, request: Request) -> dict[str, Any]:
     return _public(request, service_of(request, account_id).account)
@@ -166,6 +187,12 @@ def update_account(account_id: str, body: UpdateBody, request: Request) -> dict[
     ctx = ctx_of(request)
     # Work on a copy: a rejected change must not linger in the running server.
     account = copy.deepcopy(service_of(request, account_id).account)
+    if account.local and (
+        body.imap or body.smtp or body.password or body.smtp_password or body.roles
+    ):
+        raise HTTPException(
+            status_code=400, detail="A local archive has no mail server or folders to assign"
+        )
     for name in ("name", "signature", "sync_enabled", "save_sent"):
         value = getattr(body, name)
         if value is not None:
@@ -189,8 +216,9 @@ def update_account(account_id: str, body: UpdateBody, request: Request) -> dict[
             candidate.validate()
         except AccountError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+    moved = False
     if body.imap is not None or body.password:
-        server = body.imap.to_server() if body.imap else account.imap
+        server = body.imap.to_server() if body.imap else account.server
         # A new password also switches an account that signed in with Google.
         try:
             credential = (
@@ -201,6 +229,8 @@ def update_account(account_id: str, body: UpdateBody, request: Request) -> dict[
                 status_code=422, detail={"message": str(exc), "kind": exc.kind}
             ) from exc
         found = _probe(server, credential)
+        old = account.server
+        moved = (server.host, server.username) != (old.host, old.username)
         account.imap = server
         # Keep folders the user assigned unless the server now names its own.
         account.roles = {**account.roles, **found["roles"]}
@@ -236,6 +266,12 @@ def update_account(account_id: str, body: UpdateBody, request: Request) -> dict[
         ctx.accounts.save(account, imap_password=body.password or None, smtp_password=smtp_password)
     except AccountError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if moved:
+        # What was imported went to the other server, and what is here may be
+        # nowhere on this one, until a sync says so.
+        ctx.store.forget_imports(account_id, uploaded=True)
+        state = {"error": "the mail server was changed, and has not synced yet", "folders": None}
+        ctx.store.set_meta(f"partial:{account_id}", json.dumps(state))
     write_notmuch_config(account, ctx.accounts)
     svc = ctx.attach(account)
     svc.kick()
@@ -245,24 +281,35 @@ def update_account(account_id: str, body: UpdateBody, request: Request) -> dict[
 @router.delete("/accounts/{account_id}")
 def delete_account(account_id: str, request: Request, delete_mail: bool = False) -> dict[str, Any]:
     ctx = ctx_of(request)
-    service_of(request, account_id)
+    svc = service_of(request, account_id)
+    # An import stops first: it would otherwise go on remembering messages and
+    # queueing uploads for an account whose records are gone, and writing
+    # into a Maildir being removed. One run by the command line cannot be
+    # stopped from here.
+    if not ctx.imports.cancel(account_id) or ctx.imports.busy(svc):
+        raise HTTPException(
+            status_code=409, detail="An import into this account is still running; try again"
+        )
     # Forget the record first, so no request can bring a worker back to life
     # while this one waits for the running sync to stop.
-    ctx.accounts.forget(account_id)
+    ctx.accounts.forget(svc.account, delete_mail)
     lock = ctx.detach(account_id)
     if lock is not None and not lock.acquire(timeout=60):
         log.error("Sync of %s did not stop; its files are left in place", account_id)
+        kept = ctx.accounts.empty_outbox(account_id, svc.account)
         raise HTTPException(
             status_code=409,
             detail="The account was removed, but its sync did not stop in time; "
-            "its files are kept and can be deleted after a restart",
+            "its files are kept and can be deleted after a restart"
+            + (f". What never reached the mail server is in {kept}" if kept else ""),
         )
     try:
-        ctx.accounts.delete(account_id, delete_mail=delete_mail)
+        kept = ctx.accounts.delete(svc.account, delete_mail=delete_mail)
     finally:
         if lock is not None:
             lock.release()
-    return {"ok": True}
+    # Where messages went that the server never took (Sent copies, imports).
+    return {"ok": True, "kept": str(kept) if kept else None}
 
 
 @router.post("/accounts/order")

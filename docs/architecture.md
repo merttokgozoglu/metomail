@@ -80,6 +80,27 @@ Probing the server once, when an account is added, decides between:
   incrementally via CONDSTORE; Gmail labels named like a system tag (e.g.
   "Spam") become "Spam (label)".
 
+## Local archives and imports
+
+A **local archive** is an account with no server (`kind: "local"`), for Tuta,
+which offers no IMAP, and for Maildir backups of servers that are gone. Its
+Maildir is the source of truth: the same queue of moves and deletions is
+applied to its files by `localstore.LocalClient`, which offers
+`WriteClient`'s interface: found by Message-ID in one folder, all of the
+files there that share it, and a move is one `rename` per file. Its sync is:
+index, apply the queue, index, reconcile.
+
+`sources.py` reads a Tuta export or a Maildir backup as (folder, file,
+flags), maps folder names to roles and names what it cannot read.
+`importer.py` decides by content what the account already has, and either
+delivers the files into a
+local archive (written to `tmp/`, linked into `cur/`) or queues an `APPEND`
+of each to an IMAP account's server, like a Sent copy. Those wait in a lane
+of their own: a sync applies your changes first and then uploads for two
+minutes before mbsync has its turn. A digest of every
+imported message is kept in the `imported_messages` table so an import never repeats
+itself ([import.md](import.md)).
+
 ## Accounts and isolation
 
 Each account has its own Maildir and its own notmuch database. A malformed or
@@ -133,6 +154,10 @@ never the session, settings or "delete forever".
 | `mbsync.py` | generated mbsync config, running mbsync |
 | `maildir.py` | notmuch config, folder-derived tags |
 | `sync.py` | per-account workers |
+| `localstore.py` | a local archive's Maildir: delivery, and the queue applied to its files |
+| `sources.py` | finding the folders and files of Tuta exports and Maildir backups |
+| `importer.py` | importing them: what is new, and where it goes |
+| `outbox.py` | messages on their way to a server, and those it refused, as files |
 | `actions.py` | archive, trash, spam, move, flags, labels |
 | `service.py` | reading: thread lists, threads, sidebar, attachments |
 | `notmuch.py` | safe wrapper around the notmuch CLI |

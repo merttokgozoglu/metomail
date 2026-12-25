@@ -27,7 +27,8 @@ export interface Account {
   id: string
   email: string
   name: string
-  imap: Server
+  /** null for a local archive, which has no server. */
+  imap: Server | null
   smtp: Server | null
   provider: string
   topology: 'folders' | 'allmail'
@@ -41,8 +42,12 @@ export interface Account {
   sync_enabled: boolean
   save_sent: boolean
   auth: 'password' | 'oauth'
+  /** 'local': a local archive, filled by importing exports and backups. */
+  kind: 'imap' | 'local'
   created: number
   status: SyncStatus
+  /** Messages the mail server refused to take, kept in the data directory. */
+  unfiled?: number
 }
 
 export interface Thread {
@@ -394,7 +399,77 @@ export function googleReturn(location: { search: string; href: string }): string
 export const updateAccount = (id: string, update: AccountUpdate) =>
   request<Account>('PATCH', acct(id), update)
 export const deleteAccount = (id: string, deleteMail: boolean) =>
-  request<{ ok: boolean }>('DELETE', `${acct(id)}?delete_mail=${deleteMail}`)
+  request<{ ok: boolean; kept?: string | null }>('DELETE', `${acct(id)}?delete_mail=${deleteMail}`)
+export const createLocalAccount = (email: string, name: string) =>
+  post<Account>('/accounts/local', { email, name })
+
+// --- importing exports and backups ----------------------------------------------
+
+export type ImportKind = 'tuta' | 'maildir'
+
+export interface ImportSourceFolder {
+  label: string
+  role: string | null
+  folder: string | null
+  messages: number
+}
+
+export interface ImportSource {
+  name: string
+  /** null: neither .eml files nor Maildir folders were found in it. */
+  kind: ImportKind | null
+  messages: number
+  /** Where in it the mailbox was found; '' for the folder itself. */
+  inside?: string
+  folders: ImportSourceFolder[]
+  /** What will not be read (links, folders nested too deep, no permission). */
+  notes?: string[]
+  /** Whether every folder that may hold mail can be read. */
+  complete?: boolean
+  /** Why there is nothing to import. */
+  error?: string
+}
+
+/** The running or last import into an account, by the server or the command line. */
+export interface ImportReport {
+  state: 'idle' | 'running' | 'done' | 'stopped' | 'error' | 'interrupted'
+  source?: string
+  kind?: ImportKind
+  total?: number
+  done?: number
+  imported?: number
+  duplicates?: number
+  /** Of those, how many the account no longer has. */
+  gone?: number
+  skipped?: number
+  /** Files without permission to read, or that could not be stored. */
+  unreadable?: number
+  failed?: number
+  unsettled?: number
+  /** The messages wait in the account's queue for upload (IMAP accounts). */
+  queued?: boolean
+  folders?: Record<string, number>
+  errors?: string[]
+  error?: string
+  /** Everything in the source is in the account, or on its way to the server. */
+  whole?: boolean
+  /** When it ended, in seconds since 1970. */
+  finished?: number
+  /** Imported messages still waiting for upload, of this import or an earlier one. */
+  uploading?: number
+  /** Why they wait: what the mail server said last. */
+  waiting?: string
+  /** Imported messages the mail server refused for good. */
+  refused?: number
+}
+
+export const importSources = () =>
+  get<{ directory: string; sources: ImportSource[] }>('/import/sources')
+export const importStatus = (account: string) => get<ImportReport>(`${acct(account)}/import`)
+export const startImport = (account: string, source: string) =>
+  post<ImportReport>(`${acct(account)}/import`, { source })
+export const stopImport = (account: string) =>
+  request<{ ok: boolean }>('DELETE', `${acct(account)}/import`)
 export const syncAccount = (id: string) => post(`${acct(id)}/sync`)
 
 export function subscribeSync(onStatus: (s: Record<string, SyncStatus>) => void): () => void {

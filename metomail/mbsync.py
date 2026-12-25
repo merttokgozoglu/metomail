@@ -43,6 +43,55 @@ def first_download(mail_dir: Path) -> bool:
     return (mail_dir / FIRST_DOWNLOAD).exists()
 
 
+# Set while an account's mail comes down for the first time: mail is then
+# indexed as it arrives (sync.AccountWorker._run_indexing), and nothing is
+# imported yet. Holds the number of failed syncs so far, or OVER while Gmail's
+# own FIRST_DOWNLOAD outlives it.
+DOWNLOADING = ".metomail-downloading"
+OVER = -2
+OVER_141 = -1  # as 1.4.1 wrote it, also for a Gmail account whose All Mail it did not find
+
+
+def read_marker(marker: Path) -> int:
+    """Failed syncs so far, or OVER; 0 for a new or unreadable marker."""
+    try:
+        return int(marker.read_text())
+    except (OSError, ValueError):
+        return 0
+
+
+def has_synced(account: Account, mail_dir: Path) -> bool:
+    """Whether the account's first download is over: its index then knows what
+    the server has."""
+    marker = mail_dir / DOWNLOADING
+    if marker.exists():
+        return read_marker(marker) < 0
+    if first_download(mail_dir):
+        return False
+    return has_state(account, mail_dir)
+
+
+_BOX = re.compile(r"\b(?:far|near) side box (.+?)(?: \(at UID \d+\))?(?:: | cannot be opened)")
+
+
+def failed_folder(error: str) -> str | None:
+    """The local folder an mbsync error is about: one that no longer matches
+    the server's. None when it says nothing of one."""
+    found = _BOX.search(error)
+    return found[1] if found else None
+
+
+def has_mail(mail_dir: Path) -> bool:
+    """Whether any message is on disk, in the index or not."""
+    return any(True for sub in ("new", "cur") for _ in mail_dir.rglob(f"{sub}/*"))
+
+
+def has_state(account: Account, mail_dir: Path) -> bool:
+    """Whether mbsync has run for the account's main folder."""
+    main = [account.roles.get(r) for r in ("inbox", "all")]
+    return any((mail_dir / local_folder(account, f) / STATE).exists() for f in main if f)
+
+
 def all_mail_synced(account: Account, mail_dir: Path) -> bool:
     """Whether mbsync has begun on a Gmail account's All Mail."""
     all_mail = account.roles.get("all")
@@ -118,6 +167,11 @@ def nested_under_inbox(account: Account) -> bool:
     return not account.prefix and any(
         r != "inbox" and f.upper().startswith(top) for r, f in account.roles.items()
     )
+
+
+def local_part(name: str) -> str:
+    """One part of a Maildir folder's name, for a folder called ``name``."""
+    return name if version() >= (1, 5) else encode_mutf7(name)
 
 
 def display_name(local: str) -> str:
@@ -216,7 +270,7 @@ def render(
     pipeline_depth: int = 10,
     without: Collection[str] = (),
 ) -> str:
-    imap = account.imap
+    imap = account.server  # a local archive has no server, and no mbsync
     mail_dir = accounts.mail_dir(account.id)
     tls = {"ssl": "IMAPS", "starttls": "STARTTLS", "none": "None"}[imap.security]
     name = account.id

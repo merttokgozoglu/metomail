@@ -31,7 +31,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/readme/at-a-glance-dark.svg">
-  <img src="docs/images/readme/at-a-glance-light.svg" alt="71 ms for a page of search results on a 431,000-message mailbox; a 6.1 GB index for 37 GB of mail; 756 tests on every change, 68 in a real browser; one container for amd64 and arm64" width="100%">
+  <img src="docs/images/readme/at-a-glance-light.svg" alt="71 ms for a page of search results on a 431,000-message mailbox; a 6.1 GB index for 37 GB of mail; 952 tests on every change, 68 in a real browser; one container for amd64 and arm64" width="100%">
 </picture>
 
 metomail mirrors your IMAP accounts to Maildir with mbsync, indexes them
@@ -188,6 +188,7 @@ everything the tools return from it is marked as data, not instructions:
         <li>Any IMAP server; several accounts, each with its own Maildir and index</li>
         <li>Two-way sync: read, star, archive, delete, spam, move, undo; changes from other clients come back on the next sync</li>
         <li>Gmail labels, both ways</li>
+        <li>Tuta (which has no IMAP) and old Maildir backups, imported into a local archive or uploaded to an IMAP account</li>
         <li>AI agents through MCP, each with its own token and permissions</li>
         <li>Light and dark themes, a phone layout</li>
         <li>No traffic beyond your IMAP and SMTP servers (plus Google's token endpoint for Google sign-in and a LibreTranslate server if you add one)</li>
@@ -258,6 +259,7 @@ All of them, the data directory and the command line:
 | [Deployment, TLS, backups](docs/deployment.md) | [Search syntax](docs/search.md) | [Development](docs/development.md) |
 | [Configuration](docs/configuration.md) | [Google sign-in](docs/oauth.md) | [Changelog](CHANGELOG.md) |
 | | [Agents and MCP](docs/agents.md) | |
+| | [Importing Tuta and Maildir backups](docs/import.md) | |
 
 ## Contributing
 

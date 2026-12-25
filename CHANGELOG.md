@@ -4,6 +4,46 @@ All notable changes to metomail are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.5.0] - 2026-12-25
+
+Tuta mail and old Maildir backups can now be brought into metomail.
+
+### Added
+
+- Local archives: accounts with no mail server, for Tuta (which offers no
+  IMAP) and for mail of servers that are gone. Archive, move, delete and
+  undo work on the archive's own Maildir, through the same queue and rules
+  as on a server. Adding a Tuta address offers one.
+- Importing Tuta's mail export (folders of `.eml` files, with the names of
+  Inbox, Sent and so on known in 20 languages) and Maildir backups
+  (Maildir++, Courier's `INBOX.` folders, folders in folders, modified UTF-7
+  names; read, starred and answered state kept), from **Settings → Accounts →
+  Import mail** (from the import folder, `METOMAIL_IMPORT_DIR`, only) and with
+  `metomail import` ([docs/import.md](docs/import.md)). Into a local archive
+  the mail is stored at once; into an IMAP account it is uploaded to the
+  server, keeping the day each message arrived, while new mail and your own
+  changes go first. The mailbox is found at any depth of a backup, and what
+  cannot be read is named; metomail says "all mail is in" only when it is.
+  Importing again adds nothing twice, and mail deleted after an import does
+  not come back. (Both by Özcan Oğuz)
+
+### Changed
+
+- Queued server changes are applied in full on each sync instead of the
+  first 500.
+- Messages the mail server keeps refusing (a Sent copy, an imported message)
+  are counted in Settings → Accounts, and what an account's server never took
+  is moved to `<data>/unfiled/` when the account is removed. Until now it was
+  kept in the account's directory without a word, and deleted with it.
+
+### Fixed
+
+- A folder that exists on the server only as the parent of others, or whose
+  name contains `%` or `*`, is created before mail is moved or filed there.
+- Removing an account and keeping its mail, then adding another one that gets
+  the same id (`me@example.com`, `me@example.org`), no longer hands the kept
+  mail to the new account.
+
 ## [1.4.2] - 2026-12-21
 
 Sent, Trash and the other special folders on many more servers.

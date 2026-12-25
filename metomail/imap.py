@@ -25,7 +25,7 @@ import socket
 import ssl
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from metomail.accounts import Server
 from metomail.credentials import Bearer, Credential, as_credential, xoauth2
@@ -504,6 +504,7 @@ def probe(server: Server, password: str | Credential) -> ProbeResult:
 # --- Gmail operations -------------------------------------------------------------
 
 
+_NEWLINE = re.compile(rb"\r\n|\r|\n")
 _MESSAGE_ID = re.compile(rb"^message-id:[ \t]*(?:\r?\n[ \t]+)?<([^<>\s]+)>", re.I | re.M)
 
 
@@ -512,6 +513,16 @@ def message_id_of(raw: bytes) -> str | None:
     head = re.split(rb"\r?\n\r?\n", raw, maxsplit=1)[0]
     m = _MESSAGE_ID.search(head)
     return m.group(1).decode("utf-8", errors="replace") if m else None
+
+
+def decode_reply(data: Any) -> str:
+    """What a server said, for a message or a log line."""
+    parts = [d.decode("utf-8", "replace") if isinstance(d, bytes) else str(d) for d in data or []]
+    return " ".join(parts).strip()
+
+
+def _same_folder(a: str, b: str) -> bool:
+    return a == b or (a.upper() == "INBOX" and b.upper() == "INBOX")
 
 
 def _chunks(uids: list[str], size: int = 500) -> Iterator[str]:
@@ -594,13 +605,24 @@ class WriteClient:
         if folder in self._known:
             return
         typ, data = self.conn.list('""', _quote_mailbox(folder))
-        if typ != "OK" or not [d for d in data if d]:
-            typ, data = self.conn.create(_quote_mailbox(folder))
-            if typ != "OK":
-                raise ImapError(f"The server refused to create {decode_mutf7(folder)}", "protocol")
-            with contextlib.suppress(imaplib.IMAP4.error):
-                self.conn.subscribe(_quote_mailbox(folder))
+        # LIST takes "*" and "%" in a name for wildcards, and also names a
+        # folder that is only the parent of others and holds no mail.
+        listed = parse_list(data)[0] if typ == "OK" else []
+        if not any(f.selectable and _same_folder(f.name, folder) for f in listed):
+            self._create(folder)
         self._known.add(folder)
+
+    def _create(self, folder: str) -> None:
+        typ, data = self.conn.create(_quote_mailbox(folder))
+        if typ != "OK":
+            reason = decode_reply(data)
+            if "exist" in reason.lower() and "not exist" not in reason.lower():
+                return  # listed under another spelling: "Inbox/Work", or "work"
+            raise ImapError(
+                f"The server refused to create {decode_mutf7(folder)}: {reason}", "protocol"
+            )
+        with contextlib.suppress(imaplib.IMAP4.error):
+            self.conn.subscribe(_quote_mailbox(folder))
 
     # --- finding -------------------------------------------------------------
 
@@ -747,21 +769,87 @@ class WriteClient:
         self._expunge(uid)
         return Outcome.DONE
 
-    def append(self, folder: str, raw: bytes, flags: str = "(\\Seen)") -> None:
-        """Store ``raw`` in ``folder`` unless an earlier attempt already did.
+    def append(
+        self,
+        folder: str,
+        raw: bytes,
+        flags: str = "(\\Seen)",
+        date: float | None = None,
+        unless: Literal["message-id", "same", "never"] = "message-id",
+    ) -> None:
+        """Store ``raw`` in ``folder``. ``date`` (a Unix time) becomes its
+        INTERNALDATE, the date servers and clients sort by: an imported message
+        keeps the day it arrived.
 
-        A crash between the upload and finishing the queued change, or a reply
-        lost to a timeout after the server stored the message, ran the change
-        again and filed a second Sent copy (robustness audit)."""
+        ``unless`` the folder has it: a message with its Message-ID, or the
+        same message, byte for byte (an imported one that was tried before:
+        different mail can share a Message-ID). A crash between the upload and
+        finishing the queued change, or a reply lost to a timeout after the
+        server stored the message, ran the change again and filed a second
+        copy (robustness audit)."""
         self.ensure(folder)
         mid = message_id_of(raw)
-        if mid and self.select(folder) and self.find(mid):
+        there = False
+        if unless == "same":
+            there = self.select(folder) and self._holds(raw, mid)
+        elif unless == "message-id":
+            there = bool(mid and self.select(folder) and self.find(mid))
+        if there:
             log.info("%s already holds this message; not filing it twice", decode_mutf7(folder))
             return
-        with socket_timeout(self.conn.sock, upload_timeout(len(raw))):
-            typ, data = self.conn.append(_quote_mailbox(folder), flags, None, raw)
+        typ, data = self._append(folder, raw, flags, date)
+        if typ != "OK" and "TRYCREATE" in decode_reply(data).upper():
+            self._create(folder)
+            typ, data = self._append(folder, raw, flags, date)
         if typ != "OK":
-            raise ImapError(f"The server refused to store the message: {data}", "protocol")
+            raise ImapError(
+                f"The server refused to store the message: {decode_reply(data)}", "protocol"
+            )
+
+    def _append(
+        self, folder: str, raw: bytes, flags: str, date: float | None
+    ) -> tuple[str, list[Any]]:
+        with socket_timeout(self.conn.sock, upload_timeout(len(raw))):
+            when = imaplib.Time2Internaldate(date) if date else None
+            return self.conn.append(_quote_mailbox(folder), flags, when, raw)
+
+    def _holds(self, raw: bytes, mid: str | None) -> bool:
+        """Whether the selected folder has this very message. Found by its
+        Message-ID, or by its size when it has none, then compared."""
+        sent = _NEWLINE.sub(b"\r\n", raw)  # as imaplib sends it
+        if mid and mid.isascii():
+            uids = self.find(mid)
+        else:
+            near = ("LARGER", str(len(sent) - 1), "SMALLER", str(len(sent) + 1))
+            typ, data = self.conn.uid("SEARCH", *near)
+            uids = data[0].split() if typ == "OK" and data and data[0] else []
+        for uid, size in self._fetch_sizes(uids).items():
+            if size != len(sent):
+                continue
+            typ, data = self.conn.uid("FETCH", uid, "(BODY.PEEK[])")
+            bodies = [d[1] for d in data if isinstance(d, tuple)] if typ == "OK" else []
+            if not bodies:
+                # Unknown is neither yes (the message would be lost) nor no
+                # (it would be stored twice): try the change again later.
+                raise ImapError("The server did not show a message to compare with", "protocol")
+            if bodies[0] == sent:
+                return True
+        return False
+
+    def _fetch_sizes(self, uids: list[bytes]) -> dict[str, int]:
+        if not uids:
+            return {}
+        sizes: dict[str, int] = {}
+        for chunk in _chunks([u.decode() for u in uids]):
+            typ, data = self.conn.uid("FETCH", chunk, "(UID RFC822.SIZE)")
+            if typ != "OK":
+                raise ImapError("The server did not tell the sizes of messages", "protocol")
+            for item in data:
+                line = item[0] if isinstance(item, tuple) else item or b""
+                uid, size = re.search(rb"UID (\d+)", line), re.search(rb"RFC822\.SIZE (\d+)", line)
+                if uid and size:
+                    sizes[uid[1].decode()] = int(size[1])
+        return sizes
 
     def gmail_restore(self, trash_or_spam: list[str], message_id: str) -> str:
         """Back to the Inbox: moved out of Trash or Spam when it is in either

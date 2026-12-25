@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { ApiError, createAccount, detectAccount, googleConfig, type Account, type OAuthClientConfig,
-         type Security, type Server, type Suggestion } from './api'
+import { ApiError, createAccount, createLocalAccount, detectAccount, googleConfig, type Account,
+         type OAuthClientConfig, type Security, type Server, type Suggestion } from './api'
 import { GoogleClientSetup, GoogleSignInButton } from './GoogleSignIn'
 
 interface Props {
@@ -26,9 +26,21 @@ export function useRevealed<T extends HTMLElement>(message: unknown) {
   return ref
 }
 
-export function AccountForm({ onCreated, onCancel, first }: Props) {
-  const [step, setStep] = useState<'email' | 'details'>('email')
+export function AccountForm(props: Props) {
+  // 'local': a local archive, with no server (Tuta exports, old Maildir backups).
+  const [kind, setKind] = useState<'imap' | 'local'>('imap')
+  // The address typed so far goes along from one form to the other.
   const [email, setEmail] = useState('')
+  return kind === 'local'
+    ? <LocalArchiveForm {...props} email={email} setEmail={setEmail} onImap={() => setKind('imap')} />
+    : <ImapAccountForm {...props} email={email} setEmail={setEmail} onLocal={() => setKind('local')} />
+}
+
+interface Address { email: string; setEmail: (email: string) => void }
+
+function ImapAccountForm({ onCreated, onCancel, first, onLocal, email, setEmail }:
+  Props & Address & { onLocal: () => void }) {
+  const [step, setStep] = useState<'email' | 'details'>('email')
   const [name, setName] = useState('')
   const [password, setPassword] = useState('')
   const [suggestion, setSuggestion] = useState<Suggestion | null>(null)
@@ -47,6 +59,8 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
   useEffect(() => { googleConfig().then(setGoogle).catch(() => {}) }, [])
 
   const isGoogle = suggestion?.provider === 'gmail'
+  // Tuta has no IMAP at all: nothing to sign in to, only a local archive to offer.
+  const noImap = suggestion?.provider === 'tuta'
   // With a client configured, Google sign-in comes first for Gmail; without
   // one, an app password does (KARAR-30 O3).
   const chosen = method ?? (isGoogle && google?.configured ? 'google' : 'password')
@@ -72,7 +86,8 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
 
   const connect = async (e: FormEvent) => {
     e.preventDefault()
-    if (!imap || chosen === 'google') return
+    // Enter submits a form with one text field even without a button (Tuta).
+    if (noImap || !imap || chosen === 'google') return
     setError(null)
     setBusy(true)
     try {
@@ -132,16 +147,23 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
                 {!suggestion.known && (
                   <div>We guessed the server settings below; check them if connecting fails.</div>
                 )}
+                {suggestion.provider === 'tuta' && (
+                  <button type="button" className="link-btn" onClick={onLocal}>
+                    Keep a local archive for Tuta mail
+                  </button>
+                )}
               </div>
             </div>
 
-            <label className="field">
-              <span>Your name <em>(shown to recipients)</em></span>
-              <input value={name} onChange={e => setName(e.target.value)} autoComplete="name"
-                     placeholder="Ada Lovelace" />
-            </label>
+            {!noImap && (
+              <label className="field">
+                <span>Your name <em>(shown to recipients)</em></span>
+                <input value={name} onChange={e => setName(e.target.value)} autoComplete="name"
+                       placeholder="Ada Lovelace" />
+              </label>
+            )}
 
-            {chosen === 'google' && (
+            {!noImap && chosen === 'google' && (
               <div className="google-choice">
                 {google?.configured ? (
                   <GoogleSignInButton email={email.trim()} name={name.trim()}
@@ -156,7 +178,7 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
               </div>
             )}
 
-            {chosen === 'password' && (
+            {!noImap && chosen === 'password' && (
               <>
                 <label className="field">
                   <span>Password</span>
@@ -172,14 +194,14 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
               </>
             )}
 
-            {chosen === 'password' && (
+            {!noImap && chosen === 'password' && (
               <button type="button" className="link-btn" onClick={() => setAdvanced(a => !a)}>
                 <span aria-hidden="true" className="material-icons-outlined">{advanced ? 'expand_less' : 'expand_more'}</span>
                 Server settings
               </button>
             )}
 
-            {chosen === 'password' && advanced && imap && (
+            {!noImap && chosen === 'password' && advanced && imap && (
               <div className="server-settings">
                 <ServerFields title="Incoming (IMAP)" value={imap} onChange={setImap}
                               defaults={{ ssl: 993, starttls: 143, none: 143 }} />
@@ -205,7 +227,7 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
 
         <div className="form-actions">
           {onCancel && <button type="button" className="btn-secondary" onClick={onCancel}>Cancel</button>}
-          {(step === 'email' || chosen === 'password') && (
+          {(step === 'email' || (chosen === 'password' && !noImap)) && (
             <button type="submit" className="btn-primary"
                     disabled={busy || (step === 'details' && suggestion?.supported === false)}>
               {busy ? (step === 'email' ? 'Looking up…' : 'Connecting…')
@@ -217,6 +239,74 @@ export function AccountForm({ onCreated, onCancel, first }: Props) {
           Passwords and Google sign-ins are stored on this server only, readable by the metomail
           process, and are used to talk to your mail provider.
         </p>
+        <p className="muted small">
+          No IMAP, or a server that is gone?{' '}
+          <button type="button" className="link-btn inline" onClick={onLocal}>
+            Keep a local archive
+          </button>{' '}
+          for Tuta exports and Maildir backups.
+        </p>
+      </form>
+    </div>
+  )
+}
+
+/** A mailbox with no server: its mail comes from imports (Tuta's export, Maildir
+ *  backups of old servers), and stays on this server only. */
+function LocalArchiveForm({ onCreated, onCancel, first, onImap, email, setEmail }:
+  Props & Address & { onImap: () => void }) {
+  const [name, setName] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const errorRef = useRevealed<HTMLDivElement>(error)
+
+  const create = async (e: FormEvent) => {
+    e.preventDefault()
+    setError(null)
+    setBusy(true)
+    try {
+      onCreated(await createLocalAccount(email.trim(), name.trim()))
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Something went wrong')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="onboarding">
+      <form className="onboarding-card" onSubmit={create}>
+        <div className="onboarding-head">
+          <span aria-hidden="true" className="material-icons-outlined">inventory_2</span>
+          <div>
+            <h2>{first ? 'Start with a local archive' : 'Add a local archive'}</h2>
+            <p className="muted">
+              A mailbox with no mail server: you fill it by importing Tuta&apos;s mail export or
+              Maildir backups of old servers (Settings → Accounts → Import mail). Its mail is kept
+              on this server only.
+            </p>
+          </div>
+        </div>
+        {error && <div className="form-error" role="alert" ref={errorRef}><strong>{error}</strong></div>}
+        <label className="field">
+          <span>Email address <em>(the archive&apos;s own)</em></span>
+          <input type="email" value={email} onChange={e => setEmail(e.target.value)}
+                 placeholder="you@tuta.com" autoComplete="email" autoFocus required />
+        </label>
+        <label className="field">
+          <span>Your name</span>
+          <input value={name} onChange={e => setName(e.target.value)} autoComplete="name"
+                 placeholder="Ada Lovelace" />
+        </label>
+        <div className="form-actions">
+          <button type="button" className="btn-secondary" onClick={onCancel ?? onImap}>
+            {onCancel ? 'Cancel' : 'Back'}
+          </button>
+          <button type="submit" className="btn-primary" disabled={busy}>
+            {busy ? 'Creating…' : 'Create archive'}
+          </button>
+        </div>
+        <button type="button" className="link-btn" onClick={onImap}>Add an IMAP account instead</button>
       </form>
     </div>
   )

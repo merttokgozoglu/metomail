@@ -20,6 +20,7 @@ from metomail.agents import TOKEN_PREFIX, bearer, route_scope
 from metomail.api import accounts as accounts_api
 from metomail.api import agents as agents_api
 from metomail.api import auth as auth_api
+from metomail.api import imports as imports_api
 from metomail.api import mail as mail_api
 from metomail.api import oauth as oauth_api
 from metomail.api import settings as settings_api
@@ -292,6 +293,7 @@ def create_app(settings: Settings | None = None, start_sync: bool = True) -> Fas
     app.include_router(oauth_api.router, prefix="/api")
     app.include_router(settings_api.router, prefix="/api")
     app.include_router(agents_api.router, prefix="/api")
+    app.include_router(imports_api.router, prefix="/api")
     app.include_router(mcp.router)
 
     frontend = settings.frontend_dir or _default_frontend()

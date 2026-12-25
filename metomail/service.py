@@ -25,6 +25,7 @@ from urllib.parse import quote
 from metomail import mime
 from metomail.accounts import Account, Accounts
 from metomail.credentials import Credential
+from metomail.localstore import Beside
 from metomail.maildir import ROLE_TAGS, notmuch_for, role_folder
 from metomail.mbsync import display_name, local_folder
 from metomail.notmuch import (
@@ -97,6 +98,7 @@ class AccountService:
         self._counts_lock = threading.Lock()
         self._counting: set[str] = set()  # background thread counts in flight
         self._folders: tuple[float, list[str]] | None = None
+        self.moved_beside: Beside = {}  # a local archive's (localstore.LocalClient)
 
     # --- plumbing ------------------------------------------------------------
 

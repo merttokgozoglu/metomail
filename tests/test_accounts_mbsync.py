@@ -85,10 +85,10 @@ def test_ids_are_unique(accounts: Accounts) -> None:
 
 
 def test_delete_can_keep_mail(accounts: Accounts) -> None:
-    accounts.save(make(), imap_password="pw")
+    account = accounts.save(make(), imap_password="pw")
     mail = accounts.mail_dir("alice-example")
     (mail / "INBOX").mkdir(parents=True)
-    accounts.delete("alice-example")
+    accounts.delete(account)
     assert mail.exists()
     assert not accounts.dir("alice-example").exists()
     assert accounts.all() == []
@@ -203,6 +203,26 @@ def test_a_virtual_folder_synced_before_goes_on(accounts: Accounts) -> None:
     (mail_dir / name / mbsync.STATE).touch()
     text = mbsync.render(acct, accounts)
     assert f'!"{name}"' not in text and '!"Starred"' in text
+
+
+def test_the_folder_an_mbsync_error_is_about() -> None:
+    for line, folder in (
+        (
+            "Error: channel a, far side box INBOX: Unable to recover from UIDVALIDITY change.",
+            "INBOX",
+        ),
+        ("Error: channel a: near side box Müşteri/2024 cannot be opened anymore.", "Müşteri/2024"),
+        (
+            "Error: channel a, far side box INBOX (at UID 1): UIDVALIDITY genuinely changed.",
+            "INBOX",
+        ),
+        (
+            "Error: channel a: far side box Cloud Providers cannot be opened anymore.",
+            "Cloud Providers",
+        ),
+        ("Socket error: secure read: timeout", None),
+    ):
+        assert mbsync.failed_folder(line) == folder
 
 
 def test_an_account_from_before_has_no_prefix_yet() -> None:

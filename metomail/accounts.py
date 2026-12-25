@@ -1,8 +1,11 @@
 """Mail accounts: what they are, where their files live, how they are stored.
 
-An account is one IMAP mailbox (plus the SMTP server used to send as it). Each
-account is isolated on disk, with its own Maildir, its own notmuch database
-and its own generated sync configuration::
+An account is one IMAP mailbox (plus the SMTP server used to send as it), or a
+*local archive*: a mailbox with no server at all, filled by importing exports
+and backups (``metomail.importer``), for providers without IMAP such as Tuta
+and for mail of servers that are gone. Each account is isolated on disk, with
+its own Maildir, its own notmuch database and its own generated sync
+configuration::
 
     <data>/accounts/<id>/imap-password   0600, read by mbsync through PassCmd
     <data>/accounts/<id>/smtp-password   0600, only when it differs from IMAP
@@ -20,6 +23,7 @@ response.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -34,11 +38,25 @@ from metomail.credentials import Bearer, Credential, Password, write_private
 from metomail.settings import Settings
 from metomail.store import Store
 
+log = logging.getLogger("metomail.accounts")
+
 Security = Literal["ssl", "starttls", "none"]
 Topology = Literal["folders", "allmail"]
 AuthMethod = Literal["password", "oauth"]
+Kind = Literal["imap", "local"]
 
 ROLES = ("inbox", "sent", "drafts", "trash", "spam", "archive", "all", "flagged", "important")
+
+# The folders of a local archive. Plain ASCII names: the Maildir is all there
+# is, so they are both the "server" and the local names.
+LOCAL_ROLES = {
+    "inbox": "INBOX",
+    "sent": "Sent",
+    "drafts": "Drafts",
+    "trash": "Trash",
+    "spam": "Spam",
+    "archive": "Archive",
+}
 
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -71,7 +89,8 @@ class Server:
 class Account:
     id: str
     email: str
-    imap: Server
+    # None for a local archive, which has no server.
+    imap: Server | None
     smtp: Server | None = None
     name: str = ""
     provider: str = "generic"
@@ -88,7 +107,20 @@ class Account:
     save_sent: bool = True
     # How it signs in: a password, or an OAuth grant (Google only, for now).
     auth: AuthMethod = "password"
+    # "local": no server; the Maildir is the source of truth (metomail.localstore).
+    kind: Kind = "imap"
     created: float = field(default_factory=time.time)
+
+    @property
+    def local(self) -> bool:
+        return self.kind == "local"
+
+    @property
+    def server(self) -> Server:
+        """The IMAP server; an error for a local archive, which has none."""
+        if self.imap is None:
+            raise AccountError("This account is a local archive and has no server")
+        return self.imap
 
     @property
     def addresses(self) -> list[str]:
@@ -106,7 +138,7 @@ class Account:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Account:
         data = dict(data)
-        data["imap"] = Server(**data["imap"])
+        data["imap"] = Server(**data["imap"]) if data.get("imap") else None
         data["smtp"] = Server(**data["smtp"]) if data.get("smtp") else None
         known = {f for f in cls.__dataclass_fields__}
         return cls(**{k: v for k, v in data.items() if k in known})
@@ -124,14 +156,24 @@ class Account:
             raise AccountError("Enter a valid email address")
         if any(c in self.name for c in "\r\n"):
             raise AccountError("Name must be a single line")
-        self.imap.validate("IMAP")
+        if self.kind not in ("imap", "local"):
+            raise AccountError("Unknown account kind")
+        if self.local:
+            if self.imap is not None or self.smtp is not None:
+                raise AccountError("A local archive has no mail server")
+            if self.topology != "folders" or self.auth != "password":
+                raise AccountError("A local archive keeps plain folders and signs in nowhere")
+        elif self.imap is None:
+            raise AccountError("IMAP server settings are required")
+        else:
+            self.imap.validate("IMAP")
         if self.smtp:
             self.smtp.validate("SMTP")
         if self.topology not in ("folders", "allmail"):
             raise AccountError("Unknown folder topology")
         if self.auth not in ("password", "oauth"):
             raise AccountError("Unknown sign-in method")
-        if self.auth == "oauth":
+        if self.auth == "oauth" and self.imap is not None:
             try:
                 oauth.check_server(self.imap, "imap")
                 if self.smtp:
@@ -155,7 +197,7 @@ class Accounts:
     def __init__(self, store: Store, settings: Settings):
         self.store = store
         self.settings = settings
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()  # record_role saves under it
 
     # --- paths ----------------------------------------------------------------
 
@@ -190,11 +232,13 @@ class Accounts:
             raise KeyError(account_id)
         return account
 
-    def new_id(self, email: str) -> str:
+    def new_id(self, email: str, kind: Kind = "imap") -> str:
+        """An id for a new account. One added again after its removal gets its
+        old id, and with it the mail that was kept."""
         base = slugify(email)
         existing = {a.id for a in self.all()}
         candidate, n = base, 2
-        while candidate in existing:
+        while candidate in existing or self._left_by_another(candidate, email, kind):
             candidate = f"{base[:36]}-{n}"
             n += 1
         return candidate
@@ -227,8 +271,10 @@ class Accounts:
                     raise AccountError("Sign in with Google to use this account")
                 if smtp_password:
                     raise AccountError("This account signs in with Google, not a password")
-            elif not exists and imap_password is None:
+            elif not exists and imap_password is None and not account.local:
                 raise AccountError("A password is required for a new account")
+            if account.local and (grant is not None or imap_password or smtp_password):
+                raise AccountError("A local archive signs in nowhere")
             if grant is not None:
                 oauth.save_grant(directory, grant, token)
                 for kind in ("imap", "smtp"):
@@ -250,8 +296,30 @@ class Accounts:
                     "INSERT INTO accounts (id, position, data) VALUES (?, ?, ?)",
                     (account.id, position, data),
                 )
+            if not exists:
+                self._take_over(account)
             self.mail_dir(account.id).mkdir(parents=True, exist_ok=True)
+            if account.local:
+                for folder in account.roles.values():
+                    for sub in ("cur", "new", "tmp"):
+                        (self.mail_dir(account.id) / folder / sub).mkdir(
+                            parents=True, exist_ok=True
+                        )
         return account
+
+    def create_local(self, email: str, name: str = "") -> Account:
+        """A new local archive: no server, the six standard folders."""
+        account = Account(
+            id=self.new_id(email, "local"),
+            email=email,
+            name=name,
+            imap=None,
+            provider="local",
+            roles=dict(LOCAL_ROLES),
+            kind="local",
+            save_sent=False,
+        )
+        return self.save(account)
 
     def password(self, account_id: str, kind: Literal["imap", "smtp"] = "imap") -> str:
         path = self.password_file(account_id, kind)
@@ -266,15 +334,106 @@ class Accounts:
             return Bearer(oauth.access_token(self.dir(account.id)))
         return Password(self.password(account.id, kind))
 
-    def forget(self, account_id: str) -> None:
-        """Remove the account's records, leaving its files for delete()."""
+    def record_role(self, account_id: str, role: str, folder: str) -> None:
+        """Note the folder a role has on the server from now on, in the stored
+        record: the caller's copy of the account may be older than that."""
         with self._lock:
+            account = self.get(account_id)
+            if account and not account.roles.get(role):
+                account.roles[role] = folder
+                self.save(account)
+
+    def unfiled(self, account_id: str) -> list[Path]:
+        """Messages the server refused to file: Sent copies and imported
+        messages, kept as files (metomail.outbox)."""
+        from metomail import outbox
+
+        return outbox.unfiled(self.dir(account_id) / "outbox")
+
+    def empty_outbox(self, account_id: str, account: Account | None = None) -> Path | None:
+        """Move what never reached the server out of a removed account's
+        directory before that goes. Returns where to, if there was anything."""
+        from metomail import outbox
+
+        directory = self.dir(account_id) / "outbox"
+        if not directory.is_dir():
+            return None
+        kept = self.settings.data_dir / "unfiled" / f"{account_id}-{time.time_ns()}"
+        return kept if outbox.empty_into(directory, account, kept) else None
+
+    def forget(self, account: Account, delete_mail: bool = False) -> None:
+        """Remove an account's records, leaving its files for delete(): once
+        its sync has stopped, or at the next start."""
+        from metomail import outbox
+
+        account_id = account.id
+        with self._lock:
+            payloads = [op["payload"] for op in self.store.pending_ops(account_id, limit=-1)]
+            outbox.write_queue(self.dir(account_id) / "outbox", payloads)
+            if self.mail_dir(account_id).is_dir():
+                (self.mail_dir(account_id) / self._LEFT_BY).write_text(self._whose(account))
+            if delete_mail:
+                self.store.forget_imports(account_id)
+            else:
+                # With the mail kept, so is what was imported into it, but not
+                # what never arrived.
+                for payload in payloads:
+                    if payload.get("imported"):
+                        self.store.forget_imported(account_id, *payload["imported"])
             self.store.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
             self.store.execute("DELETE FROM label_settings WHERE account = ?", (account_id,))
             self.store.execute("DELETE FROM pending_ops WHERE account = ?", (account_id,))
+            self.store.delete_meta(f"import:{account_id}")
+            self.store.delete_meta(f"partial:{account_id}")
+            self.store.delete_meta(f"fetched:{account_id}")
 
-    def delete(self, account_id: str, delete_mail: bool = False) -> None:
-        self.forget(account_id)
+    # Beside kept mail of a removed account: whose it was. An account of
+    # another kind must not take it over: an old archive would be uploaded to
+    # the server, or a server's mail be changed as an archive's.
+    _LEFT_BY = ".metomail-left-by"
+
+    @staticmethod
+    def _whose(account: Account) -> str:
+        server = [account.imap.host, account.imap.username] if account.imap else []
+        return json.dumps([account.kind, account.email.lower(), *server])
+
+    def _left_by_another(self, account_id: str, email: str, kind: Kind) -> bool:
+        mail = self.mail_dir(account_id)
+        if not mail.exists():
+            return False
+        try:
+            whose = json.loads((mail / self._LEFT_BY).read_text())
+            return bool(whose[:2] != [kind, email.lower()])
+        except (OSError, ValueError):
+            return kind != "imap"  # left by a version that knew only IMAP accounts
+
+    def _take_over(self, account: Account) -> None:
+        """A new account gets the mail its removed predecessor left, if any."""
+        mail = self.mail_dir(account.id)
+        left_by = mail / self._LEFT_BY
+        try:
+            same = left_by.read_text() == self._whose(account)
+        except OSError:
+            same = False
+        if not same:
+            # Gone with the mail, or uploaded to another server.
+            self.store.forget_imports(account.id)
+        if mail.exists() and not account.local:
+            state = {
+                "error": "the account was added again, and has not synced yet",
+                "folders": None,
+            }
+            self.store.set_meta(f"partial:{account.id}", json.dumps(state))
+            self.store.forget_uploads(account.id)
+        left_by.unlink(missing_ok=True)
+
+    def delete(self, account: Account, delete_mail: bool = False) -> Path | None:
+        """Remove an account's records and files, and its mail if asked to.
+        Returns the directory holding what its server never took, if any."""
+        account_id = account.id
+        if self.get(account_id):
+            self.forget(account, delete_mail)
+        kept = self.empty_outbox(account_id, account)
         with self._lock:
             for path, wanted in (
                 (self.dir(account_id), True),
@@ -287,6 +446,7 @@ class Accounts:
                     doomed = path.with_name(f".deleting-{path.name}-{time.time_ns()}")
                     os.rename(path, doomed)
                     shutil.rmtree(doomed, ignore_errors=True)
+        return kept
 
     def reorder(self, ids: list[str]) -> None:
         with self.store.transaction() as conn:

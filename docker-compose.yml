@@ -12,6 +12,8 @@ services:
       - "127.0.0.1:9700:9700"
     volumes:
       - metomail-data:/data
+      # Tuta exports and Maildir backups to import from the web UI (docs/import.md):
+      # - ./import:/data/import:ro
     environment:
       METOMAIL_SYNC_INTERVAL: "300"
       # METOMAIL_TRUSTED_PROXIES: "172.16.0.0/12"

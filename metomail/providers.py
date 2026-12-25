@@ -137,6 +137,16 @@ PRESETS: tuple[Preset, ...] = (
         "Microsoft accounts require OAuth sign-in, which metomail does not support yet.",
         supported=False,
     ),
+    Preset(
+        "tuta",
+        "Tuta",
+        ("tuta.com", "tutanota.com", "tutanota.de", "tutamail.com", "tuta.io", "keemail.me"),
+        ("", 993, "ssl"),
+        ("", 465, "ssl"),
+        "Tuta offers no IMAP. Keep a local archive instead, and import the mail export of "
+        "Tuta's desktop app into it.",
+        supported=False,
+    ),
 )
 
 
