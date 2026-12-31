@@ -319,6 +319,9 @@ class Accounts:
             kind="local",
             save_sent=False,
         )
+        if not self.mail_dir(account.id).exists():
+            # Nothing in it has a name from 1.5.0 (localstore.Spelling).
+            self.store.set_meta(f"names:{account.id}", "1")
         return self.save(account)
 
     def password(self, account_id: str, kind: Literal["imap", "smtp"] = "imap") -> str:
@@ -374,6 +377,7 @@ class Accounts:
                 (self.mail_dir(account_id) / self._LEFT_BY).write_text(self._whose(account))
             if delete_mail:
                 self.store.forget_imports(account_id)
+                self.store.delete_meta(f"names:{account_id}")
             else:
                 # With the mail kept, so is what was imported into it, but not
                 # what never arrived.

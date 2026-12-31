@@ -206,6 +206,11 @@ class Store:
         )
         return int(rows[0]["n"])
 
+    def last_op(self, account: str) -> int:
+        """The id of the change queued last; one queued after it has a higher one."""
+        rows = self.query("SELECT MAX(id) AS id FROM pending_ops WHERE account = ?", (account,))
+        return int(rows[0]["id"] or 0)
+
     def next_import(self, account: str, before: float) -> dict[str, Any] | None:
         """The next imported message to upload: one not tried yet, in order,
         else the one that failed longest ago, if that was ``before``."""
@@ -221,6 +226,10 @@ class Store:
 
     def start_op(self, op_id: int) -> None:
         self.execute("UPDATE pending_ops SET tried = ? WHERE id = ?", (time.time(), op_id))
+
+    def restart_op(self, op_id: int) -> None:
+        """As if it had never been tried."""
+        self.execute("UPDATE pending_ops SET tried = 0 WHERE id = ?", (op_id,))
 
     def note_op(self, op_id: int, error: str) -> None:
         """Why a change waits, without counting an attempt against it."""
@@ -248,6 +257,39 @@ class Store:
             (account, json.dumps(parted)),
         )
         return {r["content"] for r in rows}
+
+    def contents_sent(self, account: str, contents: list[str]) -> set[str]:
+        """Those of ``contents`` that an import ever uploaded, to this server or
+        the one before."""
+        rows = self.query(
+            "SELECT content FROM imported_messages WHERE account = ? AND dest != '' "
+            "AND content IN (SELECT value FROM json_each(?))",
+            (account, json.dumps(contents)),
+        )
+        return {r["content"] for r in rows}
+
+    def imported_beside(
+        self, account: str, imported: list[str], content: str
+    ) -> dict[tuple[str, str], bool]:
+        """The other imported messages with this content, and whether they went
+        to the server; ``imported`` is the digest and source folder of this one."""
+        rows = self.query(
+            "SELECT digest, folder, uploaded FROM imported_messages WHERE account = ? "
+            "AND content = ? AND NOT (digest = ? AND folder = ?)",
+            (account, content, *imported),
+        )
+        return {(r["digest"], r["folder"]): r["uploaded"] > 0 for r in rows}
+
+    def imports_tried(self, account: str) -> set[tuple[str, str]]:
+        """The digests and source folders of the imported messages that wait
+        for upload although it was tried."""
+        rows = self.query(
+            "SELECT json_extract(payload, '$.imported[0]') AS digest, "
+            "json_extract(payload, '$.imported[1]') AS folder FROM pending_ops "
+            "WHERE account = ? AND (op = 'import') = 1 AND tried > 0",
+            (account,),
+        )
+        return {(r["digest"], r["folder"]) for r in rows}
 
     def mark_uploaded(self, account: str, digest: str, folder: str, dest: str) -> None:
         self.execute(
@@ -309,6 +351,26 @@ class Store:
                 found.setdefault(r["key"], set()).add(r["folder"])
         return found
 
+    def imported_folders(self, account: str) -> set[str]:
+        """The names of all source folders that mail was imported from."""
+        rows = self.query(
+            "SELECT DISTINCT folder FROM imported_messages WHERE account = ?", (account,)
+        )
+        return {r["folder"] for r in rows}
+
+    def imported_as(self, account: str, contents: list[str]) -> dict[str, list[tuple[str, str]]]:
+        """The digests and source folders that mail with these contents has."""
+        found: dict[str, list[tuple[str, str]]] = {}
+        for i in range(0, len(contents), 500):
+            rows = self.query(
+                "SELECT content, digest, folder FROM imported_messages "
+                "WHERE account = ? AND content IN (SELECT value FROM json_each(?))",
+                (account, json.dumps(contents[i : i + 500])),
+            )
+            for r in rows:
+                found.setdefault(r["content"], []).append((r["digest"], r["folder"]))
+        return found
+
     def mark_imported(
         self, account: str, digest: str, folder: str, content: str, upload: dict[str, Any] | None
     ) -> None:
@@ -337,8 +399,10 @@ class Store:
     def forget_imports(self, account: str, uploaded: bool = False) -> None:
         """Forget all of them, or only those ``uploaded``, not still waiting."""
         waiting = (
-            " AND digest NOT IN (SELECT json_extract(payload, '$.imported[0]') FROM pending_ops "
-            "WHERE account = ? AND (op = 'import') = 1)"
+            " AND (digest, folder) NOT IN (SELECT json_extract(payload, '$.imported[0]'), "
+            "json_extract(payload, '$.imported[1]') FROM pending_ops "
+            "WHERE account = ? AND (op = 'import') = 1 "
+            "AND json_type(payload, '$.imported') = 'array')"
         )
         self.execute(
             "DELETE FROM imported_messages WHERE account = ?"  # noqa: S608 (constants)

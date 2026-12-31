@@ -139,7 +139,12 @@ def _to_server(name: str) -> str:
 
 
 def local_folder(account: Account, server_name: str) -> str:
-    """The Maildir folder (relative to the account's mail dir) for a server folder."""
+    """The Maildir folder (relative to the account's mail dir) for a server folder.
+
+    A local archive has no server: its folders have one name, whatever the
+    installed mbsync makes of a server's."""
+    if account.local:
+        return server_name
     if server_name.upper() == "INBOX":
         return "INBOX"
     prefix = account.prefix or ""
@@ -153,6 +158,8 @@ def local_folder(account: Account, server_name: str) -> str:
 
 def server_folder(account: Account, local: str) -> str:
     """The server folder for a Maildir folder name; inverse of local_folder."""
+    if account.local:
+        return local
     if local.upper() == "INBOX":
         return "INBOX"
     sep = account.separator or "/"
@@ -170,13 +177,13 @@ def nested_under_inbox(account: Account) -> bool:
 
 
 def local_part(name: str) -> str:
-    """One part of a Maildir folder's name, for a folder called ``name``."""
+    """One part of a Maildir folder's name, for a server folder called ``name``."""
     return name if version() >= (1, 5) else encode_mutf7(name)
 
 
-def display_name(local: str) -> str:
+def display_name(account: Account, local: str) -> str:
     """A Maildir folder's name as its owner reads it."""
-    return local if version() >= (1, 5) else decode_mutf7(local)
+    return local if account.local or version() >= (1, 5) else decode_mutf7(local)
 
 
 def far_uid(folder_dir: Path, near_uid: int) -> tuple[int, int] | None:

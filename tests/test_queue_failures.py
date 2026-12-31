@@ -209,8 +209,7 @@ def _queue_imports(svc: AccountService, n: int, dest: str = "INBOX") -> None:
         svc.store.mark_imported("a", f"sha256:{i}", "inbox", f"c{i}", upload)
 
 
-NEW = "append unless never"  # an imported message sent for the first time
-AGAIN = "append unless same"
+UP = "append unless same"  # an imported message
 
 
 def _queue_move(svc: AccountService, mid: str) -> None:
@@ -250,12 +249,12 @@ def test_changes_go_before_an_import_also_those_made_while_it_uploads(
 
     def slow(self: Client, *a: Any, **kw: Any) -> None:
         append(self, *a, **kw)
-        if self.done.count(NEW) == 2:
+        if self.done.count(UP) == 2:
             _queue_move(svc, "meanwhile@x")
 
     monkeypatch.setattr(client, "append", slow)
     assert actions.run_pending(svc) == (6, 0)
-    assert client.done == ["move before@x", NEW, NEW, "move meanwhile@x", NEW, NEW]
+    assert client.done == ["move before@x", UP, UP, "move meanwhile@x", UP, UP]
 
 
 def test_an_import_leaves_room_for_new_mail_and_goes_on_at_once(
@@ -274,11 +273,11 @@ def test_an_import_leaves_room_for_new_mail_and_goes_on_at_once(
     monkeypatch.setattr(client, "append", slow)
     worker = sync.AccountWorker(svc, interval=0)
     worker._apply_pending()
-    assert client.done == [NEW, NEW]
+    assert client.done == [UP, UP]
     assert worker._wake.is_set()  # the next run follows, after mbsync had its turn
     worker._wake.clear()
     worker._apply_pending()
-    assert client.done == [NEW] * 3
+    assert client.done == [UP] * 3
     assert not worker._wake.is_set()  # nothing left
 
 
@@ -294,11 +293,11 @@ def test_a_refused_import_waits_however_often_the_worker_is_woken(
     assert [op["attempts"] for op in svc.store.pending_ops("a")] == [1, 1, 1]
     assert not worker._wake.is_set()
     assert svc.store.import_error("a") == "[CANNOT] name too long"
-    # Later it is tried again, now asking whether the server has it after all.
+    # Later it is tried again.
     svc.store.execute("UPDATE pending_ops SET tried = tried - ?", (actions.RETRY_SECONDS + 1,))
     client.error = None
     worker._apply_pending()
-    assert client.done == [AGAIN] * 3 and not svc.store.pending_ops("a")
+    assert client.done == [UP] * 3 and not svc.store.pending_ops("a")
 
 
 @pytest.mark.parametrize(
@@ -456,7 +455,7 @@ def test_an_upload_stops_when_the_account_gets_another_server(
 
     monkeypatch.setattr(client, "append", switched)
     worker._apply_pending()
-    assert client.done == [NEW] and svc.store.count_pending_ops("a") == 2
+    assert client.done == [UP] and svc.store.count_pending_ops("a") == 2
 
 
 def test_recording_a_role_keeps_what_was_saved_meanwhile(

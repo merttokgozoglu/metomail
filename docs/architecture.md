@@ -88,7 +88,9 @@ Maildir is the source of truth: the same queue of moves and deletions is
 applied to its files by `localstore.LocalClient`, which offers
 `WriteClient`'s interface: found by Message-ID in one folder, all of the
 files there that share it, and a move is one `rename` per file. Its sync is:
-index, apply the queue, index, reconcile.
+index, apply the queue, index, reconcile. Files that share a Message-ID are
+moved together. Only those that hold the same mail as the one shown are
+deleted with it.
 
 `sources.py` reads a Tuta export or a Maildir backup as (folder, file,
 flags), maps folder names to roles and names what it cannot read.
@@ -96,10 +98,20 @@ flags), maps folder names to roles and names what it cannot read.
 delivers the files into a
 local archive (written to `tmp/`, linked into `cur/`) or queues an `APPEND`
 of each to an IMAP account's server, like a Sent copy. Those wait in a lane
-of their own: a sync applies your changes first and then uploads for two
-minutes before mbsync has its turn. A digest of every
-imported message is kept in the `imported_messages` table so an import never repeats
-itself ([import.md](import.md)).
+of their own: a sync applies your changes, runs mbsync and indexes, and only
+then, when nothing was left to pull, uploads for two minutes. What the server
+has is known then, and a message that came from it since the import is not
+uploaded again. The next sync follows at once and brings the uploads down.
+A digest of every imported message is kept in the `imported_messages` table so
+an import never repeats itself ([import.md](import.md)).
+
+An archive's folders have the names their owner gave them. Only an IMAP
+account's are spelled the way mbsync does it (`mbsync.local_folder`). 1.5.0
+spelled an archive's so, too; `localstore.Spelling` takes a name for such a
+spelling only when the folder it stands for is there or was imported. An
+import and the sync of an archive take turns with its files (`files.lock`, and
+`files.next` for whose turn it is): notmuch drops the labels of mail that is
+moved while it indexes.
 
 ## Accounts and isolation
 

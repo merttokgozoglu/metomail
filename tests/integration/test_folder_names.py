@@ -117,7 +117,8 @@ def test_an_import_finds_the_mail_in_folders_of_any_language(
         (tmp_path / "old" / folder / "new").mkdir()
     report = importer.run_import(svc, tmp_path / "old")
     assert (report.imported, report.duplicates) == (2, 2), report.to_dict()
-    assert sync(app_client, aid)["state"] == "idle"
+    for _ in range(2):  # up, and down again
+        assert sync(app_client, aid)["state"] == "idle"
     assert _there(user, SENT, "sent") == 1
     assert _there(user, "INBOX", "binned") == 1
     assert _there(user, WORK, "new") == 1

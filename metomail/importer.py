@@ -23,7 +23,8 @@ Where the mail goes depends on the account:
 * an **IMAP account** gets them uploaded to its server: each message is
   spooled and queued for an ``APPEND``, behind the user's own changes, so the
   server is written first and mbsync brings the messages down. The date it
-  arrived becomes its INTERNALDATE.
+  arrived becomes its INTERNALDATE. What is here is behind the server between
+  two syncs: a message is looked for again when its turn comes.
 
 The source is only read. **What is left out** is decided by content, never by
 Message-ID alone: devices reuse one, drafts share it with the mail they became,
@@ -47,6 +48,7 @@ import bz2
 import contextlib
 import errno
 import fcntl
+import functools
 import hashlib
 import importlib
 import json
@@ -57,15 +59,16 @@ import stat
 import threading
 import time
 import zlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field, fields
+from datetime import UTC
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any, NamedTuple
 
 from metomail.accounts import Account
 from metomail.imap import message_id_of
-from metomail.localstore import deliver
+from metomail.localstore import FilesBusy, deliver, own_files, show_what_opens
 from metomail.maildir import ensure_database, reconcile, role_folder
 from metomail.mbsync import (
     has_mail,
@@ -74,8 +77,9 @@ from metomail.mbsync import (
     local_part,
     nested_under_inbox,
 )
-from metomail.notmuch import NotmuchError, id_query
+from metomail.notmuch import NotmuchError, id_query, read_indexed
 from metomail.sources import (
+    BEFORE_FLAGS,
     KINDS,
     TUTA_NAME,
     ImportError_,
@@ -122,8 +126,11 @@ CHUNK_BYTES = 64 * 1024 * 1024  # a batch holds at most about this much mail in 
 INDEX_EVERY = 5000  # a large import into a local archive shows up as it goes
 SAVE_EVERY = 2.0  # seconds between saves of the progress
 MAX_SKIPPED = 10  # files named in the report as skipped; the rest are counted
+MAX_FOLDER = 230  # bytes; notmuch stops at a folder with a longer path
 MAX_ID = 180  # notmuch keeps longer Message-IDs under a digest
 MAX_NOTES = 50
+MAX_PARTS = 100  # of a compressed file; pbzip2 makes one for every 900 kB
+MAX_READ = 20_000  # files whose content is remembered while mail goes up
 # A file changed this recently may still be being written (an export running
 # into the import folder): it is tried again at the end, and if it is still
 # being written then, waits for the next import rather than going in cut short
@@ -133,6 +140,11 @@ SETTLE_SECONDS = 5.0
 _FATAL = {errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EIO, errno.EMFILE, errno.ENFILE}
 
 _HEADER_LINE = re.compile(rb"^[!-9;-~]+:")
+_HEADER_END = re.compile(rb"\n(?![ \t])")
+# A first line that ends in CR alone; not a CR that got into a subject.
+_MAC_LINE = re.compile(rb"[^\r\n]*\r(?!\r*\n)(?=[!-9;-~]+:|[ \t\r])")
+# The name of a file that an import stored in a local archive (_file_name).
+_STORED = re.compile(r"^\d{10}\.(I[0-9a-f]{40})\.")
 
 
 # --- reading a message ------------------------------------------------------------
@@ -197,8 +209,9 @@ def read_message(path: Path, root: Path | None = None) -> Message:
             raise Unreadable(exc.strerror or "cannot be read") from exc
     # A byte order mark or blank lines in front, as some exports have.
     raw = _unpack(raw).removeprefix(b"\xef\xbb\xbf").lstrip(b"\r\n")
+    raw = _mac_lines(raw)
     if raw.startswith(b"From "):  # an mbox separator line some tools leave in
-        raw = raw.split(b"\n", 1)[1] if b"\n" in raw else b""
+        raw = _mac_lines(raw.split(b"\n", 1)[1]) if b"\n" in raw else b""
     lines = _split(raw)[0].splitlines()
     if not lines or not _HEADER_LINE.match(lines[0]):
         raise NotMail("not a mail message")
@@ -210,27 +223,42 @@ def read_message(path: Path, root: Path | None = None) -> Message:
 
 def _unpack(raw: bytes) -> bytes:
     """A message as it was before Dovecot's compression plugin stored it."""
-    unpacker: Any
+    new: Callable[[], Any]
     if raw.startswith(b"\x1f\x8b"):
-        unpacker = zlib.decompressobj(wbits=31)
+        new = functools.partial(zlib.decompressobj, wbits=31)
     elif raw.startswith(b"BZh"):
-        unpacker = bz2.BZ2Decompressor()
+        new = bz2.BZ2Decompressor
     elif raw.startswith(b"\x28\xb5\x2f\xfd"):
         try:
-            unpacker = importlib.import_module("compression.zstd").ZstdDecompressor()
+            new = importlib.import_module("compression.zstd").ZstdDecompressor
         except ImportError as exc:
             raise NotMail("compressed with zstd, which needs Python 3.14") from exc
     else:
         return raw
-    try:
-        out: bytes = unpacker.decompress(raw, MAX_MESSAGE + 1)
-    except Exception as exc:  # each module has an error of its own
-        raise NotMail("compressed, and damaged") from exc
-    if len(out) > MAX_MESSAGE:
-        raise NotMail(f"larger than {MAX_MESSAGE // 1024 // 1024} MiB")
-    if not unpacker.eof:
-        raise NotMail("compressed, and cut short")
-    return out
+    parts: list[bytes] = []
+    magic, size = raw[:2], 0
+    while raw.startswith(magic) and len(parts) < MAX_PARTS:  # each after the other
+        unpacker = new()
+        try:
+            parts.append(unpacker.decompress(raw, MAX_MESSAGE + 1 - size))
+        except Exception as exc:  # each module has an error of its own
+            raise NotMail("compressed, and damaged") from exc
+        size += len(parts[-1])
+        if size > MAX_MESSAGE:
+            raise NotMail(f"larger than {MAX_MESSAGE // 1024 // 1024} MiB")
+        if not unpacker.eof:
+            raise NotMail("compressed, and cut short")
+        raw = unpacker.unused_data
+    if raw.strip(b"\0\r\n"):
+        raise NotMail("compressed, and damaged")
+    return b"".join(parts)
+
+
+def _mac_lines(raw: bytes) -> bytes:
+    """Mail with lines that end in CR alone, as old Mac programs ended them,
+    also when a newer one added an LF below the first line: with LF."""
+    # No re.sub: that takes 90 bytes for every CR, of which a file can have millions.
+    return raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n") if _MAC_LINE.match(raw) else raw
 
 
 def _split(raw: bytes) -> tuple[bytes, bytes]:
@@ -246,8 +274,15 @@ def digest(raw: bytes) -> str:
 
 def _header(head: bytes, name: bytes) -> bytes:
     """A header's first value, unfolded; empty when there is none."""
-    m = re.search(rb"^" + name + rb":[ \t]*(.*(?:\r?\n[ \t].*)*)", head, re.I | re.M)
-    return b" ".join(m[1].split()) if m else b""
+    m = re.search(rb"^" + name + rb":", head, re.I | re.M)
+    if not m:
+        return b""
+    end = _HEADER_END.search(head, m.end())
+    return b" ".join(head[m.end() : end.start() if end else len(head)].split())
+
+
+def header_of(raw: bytes, name: bytes) -> bytes:
+    return _header(_split(raw)[0], name)
 
 
 def content_of(raw: bytes) -> str:
@@ -279,7 +314,15 @@ def _query_for(raw: bytes) -> str:
     if mid and mid.isascii() and len(mid) <= MAX_ID and _id(mid):
         return _id(mid)
     when = _date(raw)
-    return f"date:@{int(when)}..@{int(when)}" if when is not None and when >= 0 else ""
+    if when is not None and when >= 0:
+        return f"date:@{int(when)}..@{int(when)}"
+    return ""
+
+
+def _file_name(digest: str, folder: str) -> str:
+    """What stands for a message from a source folder in the name of its file
+    in a local archive; moved there or marked read, it keeps that."""
+    return f"I{_sha1(f'{digest} {folder}'.encode())}"
 
 
 def arrival(path: Path, message: Message, kind: Kind) -> float | None:
@@ -306,7 +349,9 @@ def _exported(path: Path, raw: bytes) -> float | None:
 def _date(raw: bytes) -> float | None:
     value = _header(_split(raw)[0], b"date").decode("ascii", "replace")
     try:
-        return parsedate_to_datetime(value).timestamp()
+        when = parsedate_to_datetime(value)
+        # Without a zone it is UTC, as for notmuch, not this computer's time.
+        return (when if when.tzinfo else when.replace(tzinfo=UTC)).timestamp()
     except (TypeError, ValueError, IndexError, OverflowError):
         return None
 
@@ -330,15 +375,23 @@ def destination(svc: AccountService, folder: SourceFolder) -> tuple[str, str | N
 
 
 def user_folder(account: Account, parts: tuple[str, ...]) -> str:
-    """The local folder for a folder of its own, named as the server names it
-    (modified UTF-7), under INBOX on servers that keep every folder there."""
+    """The local folder for a folder of its own, named as mbsync names it, under
+    INBOX on servers that keep every folder there. In a local archive, its name."""
     sep = account.separator or "/"
-    names = [local_part(p.replace(sep, "_") if sep != "/" else p) for p in parts]
+    names = [
+        p if account.local else local_part(p.replace(sep, "_") if sep != "/" else p) for p in parts
+    ]
     if nested_under_inbox(account) and names[0].upper() != "INBOX":
         names = ["INBOX", *names]
     if names[0].upper() == "INBOX":
         names[0] = "INBOX"
-    return "/".join(names)
+    name = "/".join(names)
+    if account.local and len(name.encode()) > MAX_FOLDER:
+        # The same one the next time, and not another long one's.
+        mark = "~" + _sha1(name.encode())[:8]
+        short = name.encode()[: MAX_FOLDER - len(mark)].decode(errors="ignore")
+        name = "/".join(p.strip(" .") or "_" for p in short.split("/")) + mark
+    return name
 
 
 def _flags_imap(flags: str) -> str:
@@ -398,6 +451,14 @@ class Item(NamedTuple):
     content: str
 
 
+class Sought(NamedTuple):
+    """What tells whether the account still has a message."""
+
+    query: str  # finds it, or one with its Message-ID
+    content: str
+    date: float | None
+
+
 class Later(NamedTuple):
     """A message to decide on when the whole source was seen."""
 
@@ -406,13 +467,88 @@ class Later(NamedTuple):
     digest: str
     copies: frozenset[str]  # other source folders it was imported from
     there: bool  # the account has this mail in this place, by content
-    content: str
-    query: str  # finds it in the account
+    mail: Sought
 
 
+_NOTHING: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
 # Places that count as different when asking whether the account has a message.
 _APART = ("sent", "drafts", "trash", "spam")
 _BIN = ("trash", "spam")
+
+
+class Here:
+    """What mail an account has here, by content, and in which place."""
+
+    def __init__(self, svc: AccountService):
+        self.svc = svc
+        # The account's folders for what counts apart. Gmail keeps sent mail
+        # and drafts in All Mail with the rest.
+        apart = ("trash", "spam") if svc.account.topology == "allmail" else _APART
+        self.apart = {destination(svc, SourceFolder("", r, ()))[0]: r for r in apart}
+        # What the last sync with the mail server could not do: folders here
+        # that parted from the server's (deleted there, or it is another
+        # server), whose mail proves nothing.
+        trouble = None if svc.account.local else svc.store.get_meta(f"partial:{svc.account.id}")
+        state = json.loads(trouble) if trouble else {}
+        self.parted: dict[str, float] = state.get("folders") or {}
+        self.doubt: str = "" if self.parted else state.get("error", "")
+        # By path; files do not change.
+        self._read: dict[str, tuple[str, tuple[str | None, float | None]]] = {}
+
+    def in_place(self, place: str) -> Callable[[str], bool]:
+        """Whether a folder here counts for ``place``. One message for notmuch
+        may be a file in Sent and one in the inbox: each counts for its own."""
+        return lambda f: self.apart.get(f, "mail") == place and f not in self.parted
+
+    def contents(
+        self, queries: list[str], counts: Callable[[str], bool]
+    ) -> dict[str, tuple[str | None, float | None]]:
+        """The contents of the files the queries find in folders that count,
+        with their Message-IDs and dates. Mail that another program flagged as
+        deleted on a server does not count: it goes when that folder is
+        emptied."""
+        return {content: told for _, content, told in self._files(queries, counts)}
+
+    def _files(
+        self, queries: list[str], counts: Callable[[str], bool]
+    ) -> Iterator[tuple[str, str, tuple[str | None, float | None]]]:
+        mail_dir = self.svc.nm.mail_dir
+        for i in range(0, len(queries), 50):
+            files = self.svc.nm.search_files(" or ".join(queries[i : i + 50]), check=True)
+            for name in files:
+                path = Path(name)
+                if not counts(os.path.relpath(path.parent.parent, mail_dir)):
+                    continue
+                if not self.svc.account.local and "T" in path.name.partition(":2,")[2]:
+                    continue
+                if not (name in self._read and path.exists()):
+                    raw = read_indexed(path, mail_dir)
+                    if raw is None:
+                        continue
+                    if len(self._read) >= MAX_READ:
+                        self._read.clear()
+                    self._read[name] = content_of(raw), (message_id_of(raw), _date(raw))
+                yield _delivered_as(name), *self._read[name]
+
+    def unproven(self, queries: list[str]) -> dict[str, set[str]]:
+        """Which files with which contents are in folders that parted from the
+        server's."""
+        found: dict[str, set[str]] = {}
+        if self.parted:
+            for name, content, _ in self._files(queries, self.parted.__contains__):
+                found.setdefault(content, set()).add(name)
+        return found
+
+    def has(self, raw: bytes, folder: str, unproven: Collection[str] = ()) -> bool:
+        """Whether the account has this mail, in the same place as ``folder``,
+        and on its server too as far as is known. Files that were ``unproven``
+        still are: on another server, mbsync takes a message for the one here
+        when it has its number and Message-ID."""
+        if self.doubt or not (query := _query_for(raw)):
+            return False
+        content = content_of(raw)
+        files = self._files([query], self.in_place(self.apart.get(folder, "mail")))
+        return any(c == content and name not in unproven for name, c, _ in files)
 
 
 class Importer:
@@ -449,18 +585,13 @@ class Importer:
         self._met: set[int] = set()
         self._ours: set[int] = set()
         self._later: list[Later] = []
-        self._left_out: list[tuple[str, str]] = []  # what was: (query, content)
-        # The account's folders for what counts apart. Gmail keeps sent mail
-        # and drafts in All Mail with the rest.
-        apart = ("trash", "spam") if svc.account.topology == "allmail" else _APART
-        self._apart = {destination(svc, SourceFolder("", r, ()))[0]: r for r in apart}
-        # What the last sync with the mail server could not do: folders here
-        # that parted from the server's (deleted there, or it is another
-        # server), whose mail proves nothing.
-        trouble = None if svc.account.local else svc.store.get_meta(f"partial:{svc.account.id}")
-        state = json.loads(trouble) if trouble else {}
-        self._parted: dict[str, float] = state.get("folders") or {}
-        self._doubt: str = "" if self._parted else state.get("error", "")
+        self._left_out: list[Sought] = []
+        self._stored: list[str] = []  # in a local archive since it was indexed: queries
+        self._here = Here(svc)
+        self._parted, self._doubt = self._here.parted, self._here.doubt
+        # Left out, with nothing to look them up by: their contents.
+        self._blind: list[str] = []
+        self._new: set[int] = set()  # contents this import brought
         self._unseen = 0  # uploaded to such a folder, and not to be seen here
         self._unsettled: list[tuple[int, int]] = []
 
@@ -492,8 +623,11 @@ class Importer:
             self._save()
             ensure_database(self.svc.nm)
             if self.svc.account.local:
-                self.svc.nm.new()  # what an import cut short left unindexed
+                with self._own_files():
+                    self.svc.nm.new()  # what an import cut short left unindexed
             state = "done" if self._import() else "stopped"
+        except FilesBusy:  # stopped while a sync had the files
+            state = "stopped"
         except Exception as exc:
             report.error = shown(str(exc)) or type(exc).__name__
             log.exception("Import into %s failed", report.account)
@@ -502,6 +636,8 @@ class Importer:
                 report.note(f"…and {self._skipped - MAX_SKIPPED} more files skipped")
             try:
                 self._finish()
+            except FilesBusy:
+                pass  # the sync that has the files indexes them when it is done
             except (NotmuchError, OSError) as exc:
                 report.error = report.error or f"Indexing failed: {exc}"
                 state = "error"
@@ -528,7 +664,8 @@ class Importer:
                 self._failed(folder, len(folder.files), exc)
                 continue
             for batch in self._batches(number, range(len(folder.files))):
-                self._batch(number, batch, dest, record)
+                with self._own_files():
+                    self._batch(number, batch, dest, record)
                 self._progress()
             if self.stop.is_set():
                 return False
@@ -579,6 +716,11 @@ class Importer:
         report = self.report
         try:
             message = read_message(path, self.source.root)
+            head = _split(message.raw)[0]
+            if self.svc.account.local and not any(
+                _header(head, name) for name in (b"from", b"to", b"subject")
+            ):
+                raise NotMail("no sender, recipient or subject: nothing could show it")
         except Unsettled:
             if last:
                 report.unsettled += 1
@@ -610,37 +752,41 @@ class Importer:
         place = self._place(folder.name)
         known = store.imported(account, [item.digest for _, item in items])
         contents = self._have([item for _, item in items], place)
+        unproven = self._unproven([item for _, item in items])
         for i, item in items:
             folders = known.get(item.digest, set())
             mark = hash((place, item.content))
             self._met.add(hash((item.digest, folder.name)))
-            query = _query_for(item.message.raw)
+            raw = item.message.raw
+            mail = Sought(_query_for(raw), item.content, _date(raw))
             if folder.name in folders:
-                self._there(query, item.content)
+                self._there(mail)
                 self._ours.add(mark)
             elif folders or item.content in contents:
                 there = item.content in contents
                 copies = frozenset(folders)
-                later = Later(number, i, item.digest, copies, there, item.content, query)
+                later = Later(number, i, item.digest, copies, there, mail)
                 self._later.append(later)
-            elif self._put(folder, item, dest, record):
+            elif self._put(folder, item, dest, record, unproven=unproven.get(item.content)):
                 known.setdefault(item.digest, set()).add(folder.name)
                 self._ours.add(mark)
 
     def _place(self, name: str) -> str:
         """Sent, Drafts, Trash and Spam count apart from everywhere else."""
-        return name if name in self._apart.values() else "mail"
+        return name if name in self._here.apart.values() else "mail"
 
-    def _there(self, query: str, content: str) -> None:
+    def _there(self, mail: Sought) -> None:
         """Leave a message out: it is there, or was."""
         self.report.duplicates += 1
-        if query:
-            self._left_out.append((query, content))
+        if mail.query:
+            self._left_out.append(mail)
+        elif hash(mail.content) not in self._new:
+            self._blind.append(mail.content)
 
     def _look(self) -> None:
         """See whether the account still has what was left out: nobody may take
         "already there" for an answer when it was deleted since."""
-        if not self._left_out:
+        if not self._left_out and not self._blind:
             return
         store, account = self.svc.store, self.report.account
         on_their_way: set[str] = set()
@@ -650,10 +796,25 @@ class Importer:
             on_their_way = store.contents_on_their_way(account, fetched)
         elif self._since_index:
             self._index()
-        left = [(q, content) for q, content in self._left_out if content not in on_their_way]
+        blind = sum(content not in on_their_way for content in self._blind)
+        if blind and self.svc.account.local:
+            self.report.gone += self._gone_unseen()
+        elif blind:
+            self.report.complete = False
+            self.report.note(
+                f"{blind} messages without a usable Message-ID or date were imported before. "
+                "Whether they are still here cannot be told."
+            )
+        left = [mail for mail in self._left_out if mail.content not in on_their_way]
         try:
             for i in range(0, len(left), 500):
-                self.report.gone += self._missing(left[i : i + 500])
+                absent = self._missing(left[i : i + 500])
+                if absent and self.svc.account.local:
+                    # Or a sync moves it just now.
+                    with self._own_files():
+                        self.svc.nm.new()
+                        absent = self._missing(absent)
+                self.report.gone += len(absent)
         except (NotmuchError, ValueError) as exc:
             log.warning("Cannot check for messages deleted since: %s", exc)
             self.report.complete = False
@@ -673,22 +834,40 @@ class Importer:
                 f"(The last sync: {self._doubt})"
             )
 
-    def _missing(self, left: list[tuple[str, str]]) -> int:
-        """How many of these messages the account does not have. A shared
+    def _gone_unseen(self) -> int:
+        """How many of the messages that nothing can look up are no longer in
+        this archive, going by the names of their files."""
+        there: set[str] = set()
+        with self._own_files():
+            for path, _, files in os.walk(self.svc.nm.mail_dir):
+                if os.path.basename(path) in ("cur", "new"):
+                    there.update(m[1] for f in files if (m := _STORED.match(f)))
+        known = self.svc.store.imported_as(self.report.account, self._blind)
+        return sum(
+            not any(_file_name(*as_) in there for as_ in known.get(content, []))
+            for content in self._blind
+        )
+
+    def _missing(self, left: list[Sought]) -> list[Sought]:
+        """Which of these messages the account does not have. A shared
         Message-ID is no proof; a copy that the server changed on the way in
-        is, when it is not another message known by itself."""
-        here = self._contents([q for q, _ in left], lambda f: f not in self._parted)
-        absent = [(q, content) for q, content in left if content not in here]
+        is, when it has the date of this one and is not another message known
+        by itself. Only what went up can have been changed, and not when it is
+        here as it was, in a folder that no longer syncs."""
+        here = self._here.contents([m.query for m in left], lambda f: f not in self._parted)
+        absent = [mail for mail in left if mail.content not in here]
         if not absent:
-            return 0
-        others = self.svc.store.imported_content(self.report.account, list(here))
-        changed = {_id(mid) for content, mid in here.items() if mid and content not in others}
-        absent = [(q, content) for q, content in absent if q not in changed]
-        if absent and self._parted:
-            unseen = self.svc.store.contents_out_of_sight(self.report.account, self._parted)
-            self._unseen += sum(content in unseen for _, content in absent)
-            absent = [(q, content) for q, content in absent if content not in unseen]
-        return len(absent)
+            return []
+        store, account = self.svc.store, self.report.account
+        may_be = store.contents_sent(account, [mail.content for mail in absent])
+        if self._parted:
+            unseen = store.contents_out_of_sight(account, self._parted)
+            self._unseen += sum(mail.content in unseen for mail in absent)
+            absent = [mail for mail in absent if mail.content not in unseen]
+            may_be -= set(self._here.contents([m.query for m in absent], self._parted.__contains__))
+        others = store.imported_content(account, list(here))
+        changed = {(_id(m), when) for c, (m, when) in here.items() if m and c not in others}
+        return [m for m in absent if (m.query, m.date) not in changed or m.content not in may_be]
 
     def _late(self) -> bool:
         """Decide what had to wait until all of the source was seen."""
@@ -698,7 +877,8 @@ class Importer:
                 dest, record = destination(self.svc, self.source.folders[number])
                 files = [i for n, i in self._unsettled if n == number]
                 for batch in self._batches(number, files, last=True):
-                    self._batch(number, batch, dest, record)
+                    with self._own_files():
+                        self._batch(number, batch, dest, record)
         for later in self._later:
             if self.stop.is_set():
                 return False
@@ -712,18 +892,18 @@ class Importer:
             moved = later.copies and not met and not binned
             # The account has this mail: another delivery of it, if the one it
             # has came from this source.
-            had = later.there and hash((place, later.content)) not in self._ours
+            had = later.there and hash((place, later.mail.content)) not in self._ours
             wanted = not moved and not had
             again = self.svc.store.imported(self.report.account, [later.digest])
             if folder.name in again.get(later.digest, set()):
-                self._there(later.query, later.content)  # twice in one folder
+                self._there(later.mail)  # twice in one folder
             elif wanted:
                 item = self._read(folder, later.folder, later.file, last=True)
                 if item is not None:
-                    self._put(folder, item, *destination(self.svc, folder))
+                    self._put(folder, item, *destination(self.svc, folder), again=True)
             else:
-                self._there(later.query, later.content)
-                if not later.copies and not self._doubt:
+                self._there(later.mail)
+                if had and not self._doubt:
                     path = folder.files[later.file][0]
                     self._remember_as_there(later, folder, path)
             self._progress()
@@ -776,32 +956,19 @@ class Importer:
         known = store.imported_content(account, [item.content for item in items])
         found = {c for c, folders in known.items() if any(self._place(f) == place for f in folders)}
         queries = [q for item in items if (q := _query_for(item.message.raw))]
-
-        def counts(folder: str) -> bool:
-            # One message for notmuch may be a file in Sent and one in the
-            # inbox: each counts for its own place.
-            return self._apart.get(folder, "mail") == place and folder not in self._parted
-
         try:
-            return found | set(self._contents(queries, counts))
+            return found | set(self._here.contents(queries, self._here.in_place(place)))
         except NotmuchError as exc:
             # Rather twice than not at all.
             log.warning("Cannot check for messages already there: %s", exc)
             return found
 
-    def _contents(self, queries: list[str], counts: Callable[[str], bool]) -> dict[str, str | None]:
-        """The contents of the files the queries find in folders that count,
-        with their Message-IDs."""
-        found: dict[str, str | None] = {}
-        for i in range(0, len(queries), 50):
-            files = self.svc.nm.search_files(" or ".join(queries[i : i + 50]), check=True)
-            for name in files:
-                path = Path(name)
-                if counts(os.path.relpath(path.parent.parent, self.svc.nm.mail_dir)):
-                    with contextlib.suppress(OSError):
-                        raw = path.read_bytes()
-                        found[content_of(raw)] = message_id_of(raw)
-        return found
+    def _unproven(self, items: list[Item]) -> dict[str, set[str]]:
+        try:
+            return self._here.unproven([q for i in items if (q := _query_for(i.message.raw))])
+        except NotmuchError as exc:
+            log.warning("Cannot check for messages of another server: %s", exc)
+            return {}
 
     # --- storing ---------------------------------------------------------------
 
@@ -815,8 +982,18 @@ class Importer:
             self._refused.add(folder.name)
             self.report.note(f"Folder {folder.label}: {shown(str(exc))}")
 
-    def _put(self, folder: SourceFolder, item: Item, dest: str, record: str | None) -> bool:
-        """Store a message, or queue it for the server, and remember it."""
+    def _put(
+        self,
+        folder: SourceFolder,
+        item: Item,
+        dest: str,
+        record: str | None,
+        again: bool = False,
+        unproven: Collection[str] | None = None,
+    ) -> bool:
+        """Store a message, or queue it for the server, and remember it;
+        ``again`` when the account has the same mail and gets this one too,
+        ``unproven`` the files here that have it, and may not be on the server."""
         raw, dig = item.message.raw, item.digest
         when = arrival(item.path, item.message, self.source.kind)
         upload = None
@@ -824,34 +1001,48 @@ class Importer:
             if self.svc.account.local:
                 # The name stands for this message from this folder, so one
                 # stored before an import was killed is not stored again.
-                stem = f"{int(when or 0):010d}.I{_sha1(f'{dig} {folder.name}'.encode())}"
+                stem = f"{int(when or 0):010d}.{_file_name(dig, folder.name)}"
                 path = deliver(self.svc.nm.mail_dir, dest, raw, item.flags, stem)
                 if when and path.exists():
                     os.utime(path, (when, when))
+                if (query := _query_for(raw)).startswith("id:"):
+                    self._stored.append(query)
             else:
                 from metomail.actions import Actions
 
                 flags = _flags_imap(item.flags)
-                ask = bool(self._doubt) or dest in self._parted
                 upload = Actions(self.svc).spool(
-                    dest, raw, flags, record, when, (dig, folder.name), ask
+                    dest, raw, flags, record, when, (dig, folder.name), again
                 )
+                if unproven:
+                    upload["unproven"] = sorted(unproven)
         except (OSError, ValueError) as exc:
             self._failed(folder, 1, exc)
             return False
         # Remembered at once, and with its upload: an import cut short here
         # neither repeats nor loses what it already stored.
         self.svc.store.mark_imported(self.report.account, dig, folder.name, item.content, upload)
+        self._new.add(hash(item.content))
         self.report.imported += 1
         self.report.folders[dest] = self.report.folders.get(dest, 0) + 1
         self._since_index += 1
         return True
 
     def _index(self) -> None:
+        """A local archive's new mail, for the web UI to show."""
         self._since_index = 0
-        self.svc.nm.new()
-        reconcile(self.svc.nm, self.svc.account, full=False)
+        with self._own_files():
+            self.svc.nm.new()
+            show_what_opens(self.svc.nm, self._stored)
+            self._stored.clear()
+            reconcile(self.svc.nm, self.svc.account, full=False)
         self.svc.invalidate_counts()
+
+    def _own_files(self) -> contextlib.AbstractContextManager[None]:
+        account = self.svc.account
+        if not account.local:
+            return _NOTHING
+        return own_files(self.svc.accounts.dir(account.id), self.stop.is_set)
 
     def _finish(self) -> None:
         if self.report.imported:
@@ -862,9 +1053,25 @@ class Importer:
             self.svc.kick()
 
 
+def not_whole(svc: AccountService, why: str) -> None:
+    """Take back that all of the last import is in: an upload came to nothing."""
+    saved = svc.store.get_meta(_key(svc.account.id))
+    if saved:
+        report = json.loads(saved)
+        report["whole"] = report["complete"] = False
+        if why not in report["errors"]:
+            report["errors"].append(why)
+        svc.store.set_meta(_key(svc.account.id), json.dumps(report))
+
+
+def _delivered_as(path: str) -> str:
+    """The name mbsync gave a file here, without its number and flags."""
+    return os.path.basename(path).partition(":2,")[0].partition(",U=")[0]
+
+
 def _stem(name: str) -> str:
     """A Maildir file's name without its flags."""
-    return re.split(r"[:;!_]2,", name, maxsplit=1)[0]
+    return re.split(BEFORE_FLAGS, name, maxsplit=1)[0]
 
 
 def _sha1(data: bytes) -> str:

@@ -100,7 +100,6 @@ _MORE_NAMES: dict[str, tuple[str, ...]] = {
         "roskakori",
         "lixeira",
         "koš",
-        "kuka",
         "кошик",
         "已删除",
         "ゴミ箱",
@@ -117,9 +116,14 @@ _TUTA_EXPORT = re.compile(r"^TutaExport[-_ ]", re.I)
 TUTA_NAME = re.compile(r"^(\d{4})-(\d{2})-(\d{2})-(\d{2})h(\d{2})m(\d{2})s")
 # How the name of a Maildir file begins (qmail's and Dovecot's "<time>.",
 # offlineimap's "<time>_"), and the flags it ends in; ";", "!" and "_" where a
-# ":" cannot be in a file name.
+# ":" cannot be in a file name, and what macOS and Linux make of it on an SMB
+# share.
+BEFORE_FLAGS = "[:;!_\uf022\uf03a]2,"
 _DELIVERED = re.compile(r"^\d{9,}[._]")
-_FLAGS = re.compile(r"[:;!_]2,([A-Za-z]*)$")
+_FLAGS = re.compile(f"{BEFORE_FLAGS}([A-Za-z]*)$")
+# The same with something after them ("…:2,FS (1)", "…:2,S.eml"): a copy made
+# by hand, or by a program that names files its own way.
+_FLAGS_INSIDE = re.compile(f"{BEFORE_FLAGS}([A-Za-z]*)[^A-Za-z]")
 _UNSAFE = re.compile(r'[\x00-\x1f\x7f/\\"\ud800-\udfff]')
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 _UNPRINTABLE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
@@ -129,6 +133,7 @@ _MAILDIR_NAMES = ("maildir", ".maildir")
 _TELLING = ("sent", "drafts", "trash", "spam")
 # What servers put above every other folder.
 _ABOVE_ALL = re.compile(r"^(INBOX|\[(gmail|google ?mail)\])$", re.I)
+_GMAIL = re.compile(r"^\[(gmail|google ?mail)\]$", re.I)
 _DOTTED = re.compile(r"^(INBOX|\[(?:Gmail|Google ?Mail)\])\.(.+)$", re.I)
 # Hidden directories that hold no mail, unless they are Maildir folders called
 # so (".Git" is the folder "Git"); and those with copies, or with what was
@@ -140,10 +145,10 @@ _COPIES = re.compile(r"^\.(snapshots?|zfs|cache|trash|trashes|trash-.*)$", re.I)
 # Files that mail servers and clients keep beside the mail, and desktops
 # anywhere: not worth a note.
 _INDEXES = re.compile(
-    r"^(\._.*|\.DS_Store|Thumbs\.db|desktop\.ini|subscriptions|maildirsize|maildirfolder"
-    r"|dovecot[.-].*|courier(imap|pop3).*|\.(mbsyncstate.*|uidvalidity|isyncuidmap\.db|metomail.*)"
-    r"|.*\.(msf|cmeta|ibex\.index.*|ev-summary.*))$",
-    re.I,
+    r"^(\._.*|\.DS_Store|(?i:Thumbs\.db|desktop\.ini)|subscriptions|maildirsize|maildirfolder"
+    r"|dovecot[.-](?!.*\.(?i:mbo?x|tar|t?gz|t?bz2|t?xz|t?zst|zip|7z|rar|pst)$).*"
+    r"|courier(imap|pop3).*|\.(mbsyncstate.*|uidvalidity|isyncuidmap\.db|metomail.*)"
+    r"|.*\.(msf|cmeta|ibex\.index.*|ev-summary.*))$"
 )
 
 
@@ -199,8 +204,11 @@ def _normal(name: str) -> str:
 
 def role_for(name: str) -> str | None:
     """The role a folder name stands for ("Gönderilenler" → sent), or None."""
-    key = _normal(name)
-    return next((role for role, hints in HINTS.items() if key in hints), None)
+    return _ROLES.get(_normal(name))
+
+
+# Folded like the names compared with them: a final sigma is another letter.
+_ROLES = {_normal(hint): role for role, hints in reversed(HINTS.items()) for hint in hints}
 
 
 # --- what a source holds ------------------------------------------------------------
@@ -344,15 +352,20 @@ class _Survey:
         dirs: dict[str, os.DirEntry[str]] = {}
         eml: list[Path] = []
         other = 0
-        for e in self._entries(path, rel):
+        entries = self._entries(path, rel)
+        names = {e.name for e in entries}
+        for e in entries:
             if e.is_symlink():
                 self.left.links += 1
             elif _is_dir(e):
                 dirs[e.name] = e
+            elif e.name.startswith("._") and e.name[2:] in names:
+                continue  # what macOS keeps beside a file on other disks
+            elif e.name.lower().endswith(".eml") and _is_file(e):
+                # Whatever its name: a subject may begin with "dovecot-".
+                eml.append(Path(e.path))
             elif _INDEXES.match(e.name):
                 continue
-            elif e.name.lower().endswith(".eml") and _is_file(e):
-                eml.append(Path(e.path))
             else:
                 other += 1
         mail = self._maildir(rel, dirs)
@@ -377,7 +390,9 @@ class _Survey:
 
     def _files(self, path: Path, rel: Rel) -> list[os.DirEntry[str]]:
         """The files of ``cur`` or ``new``, with those in directories in there:
-        ``cp -r cur`` run twice makes ``cur/cur``."""
+        ``cp -r cur`` run twice makes ``cur/cur``. A name that begins with a
+        dot is no message there, but a copy cut short or a deleted file still
+        in use: it is counted, since it may be all that is left of one."""
         out: list[os.DirEntry[str]] = []
         for e in self._entries(path, rel):
             if e.is_symlink():
@@ -387,7 +402,9 @@ class _Survey:
                     self.left.deep += 1
                 else:
                     out += self._files(Path(e.path), (*rel, e.name))
-            elif not _INDEXES.match(e.name):
+            elif e.name.startswith("."):
+                self.left.other += not _INDEXES.match(e.name)
+            elif e.name.lower() not in ("thumbs.db", "desktop.ini"):
                 out.append(e)
         return out
 
@@ -409,15 +426,18 @@ class _Survey:
         for sub in subs:
             for e in self._files(Path(dirs[sub].path), (*rel, sub)):
                 m = _FLAGS.search(e.name)
-                flags = maildir_flags(m[1]) if m else ""
                 exported += bool(TUTA_NAME.match(e.name))
                 delivered += bool(m) or bool(_DELIVERED.match(e.name))
+                if not m and _DELIVERED.match(e.name):
+                    m = _FLAGS_INSIDE.search(e.name)
+                flags = maildir_flags(m[1]) if m else ""
                 # Mail in new/ is unread, whatever else its name says of it.
                 out.append((Path(e.path), flags.replace("S", "") if sub == "new" else flags))
         closed = len(self.left.unreadable) > len(before.unreadable)
         if delivered or closed or (not exported and (len(subs) == 2 or "tmp" in dirs)):
             if "tmp" in dirs:  # deliveries that were never finished
-                self.left.other += len(self._files(Path(dirs["tmp"].path), (*rel, "tmp")))
+                unfinished = self._files(Path(dirs["tmp"].path), (*rel, "tmp"))
+                self.left.other += len(unfinished)  # after the hidden ones were counted
             return out
         # No Maildir: its cur or new is walked like any folder, and counted then.
         self.left = before
@@ -474,19 +494,32 @@ def _read_tuta(boxes: list[_Box], folders: Folders, source: str) -> Rel:
 
     # Exports side by side read as one: they overlap, and what they share is
     # imported once. Exports in different directories may be of two people, as
-    # may an export and another tree.
+    # may an export and a tree elsewhere: then every folder keeps its path.
+    # What lies right beside an export (messages saved by hand, a folder of
+    # them) goes along with it.
     parents = {b.rel[: export(b.rel) - 1] for b in boxes if export(b.rel)}
-    plain = [b.rel[:-1] for b in boxes if not export(b.rel)]
+    rest = [b.rel for b in boxes if not export(b.rel) and b.rel not in parents]
+    roles = {rel: role_for(clean_part(rel[-1])) for rel in rest if rel}
+    # Not so a folder with an inbox or a "Sent" of its own: another person's.
+    others = {rel[:-1] for rel, role in roles.items() if role in ("inbox", *_TELLING)}
+    # Mail right beside an "INBOX", or an inbox and a "Sent", is in the mailbox,
+    # not in a folder above it.
+    tops = {rel[:-1] for rel, role in roles.items() if role == "inbox"}
+    tops &= {rel[:-1] for rel, role in roles.items() if role in _TELLING or rel[-1] == "INBOX"}
+    plain = [rel if rel in tops else rel[:-1] for rel in rest]
     top = _common([*parents, *plain])
-    several = len(parents) + bool(plain) > 1
+    strange = any(p[: len(q)] != q or (p != q and p in others) for p in plain for q in parents)
+    several = len(parents) + strange > 1
     exports = set()
     for b in boxes:
-        cut = export(b.rel)
+        cut = export(b.rel) or (len(b.rel) + 1 if b.rel in parents else 0)
         exports.add(b.rel[:cut])
         above: Rel = ()
         if several and cut:
             above = b.rel[len(top) : cut - 1] or (source,)
         names = (*above, *b.rel[cut or len(top) :])
+        if several and not names:  # loose messages above what the exports are in
+            names = (source,)
         folder = _folder(folders, names, roles=not several)
         # The export says nothing of read state: all of it was read in Tuta.
         flags = "DS" if folder.role == "drafts" else "S"
@@ -494,7 +527,7 @@ def _read_tuta(boxes: list[_Box], folders: Folders, source: str) -> Rel:
     return next(iter(exports)) if len(exports) == 1 and not plain else top
 
 
-def _maildir_names(rel: Rel, dotted: tuple[bool, ...]) -> tuple[str, ...]:
+def _maildir_names(rel: Rel, dotted: tuple[bool, ...], with_inbox: bool = False) -> tuple[str, ...]:
     """What a path on disk is called in the mailbox: "Work", ".Projects.2024"
     → Work/Projects/2024."""
     names: list[str] = []
@@ -503,7 +536,10 @@ def _maildir_names(rel: Rel, dotted: tuple[bool, ...]) -> tuple[str, ...]:
             # Maildir++: ".Work.Projects" is Work/Projects; Courier also puts
             # an "INBOX." in front of every folder.
             inner = [decode_mutf7(p) for p in part[1:].split(".") if p]
-            names += inner[1:] if len(inner) > 1 and inner[0].upper() == "INBOX" else inner
+            if part.startswith("..") and inner:  # what mbsync makes of INBOX/Work
+                inner = ["INBOX", *inner]
+            above_all = len(inner) > 1 and inner[0].upper() == "INBOX" and not with_inbox
+            names += inner[1:] if above_all else inner
             continue
         m = re.match(r"^\.(.+)\.directory$", part)  # KMail: the folders in one called so
         name = m[1] if m else part.lstrip(".") or part
@@ -526,52 +562,142 @@ def _part_name(part: str) -> str:
     return "/".join(_maildir_names((part,), (False,)))
 
 
+def _may_be_a_user(name: str) -> bool:
+    """Whether a directory called like a folder may be a user's: "posteingang",
+    not "Posteingang"."""
+    return name.isascii() and name == name.lower() and not name.startswith("[")
+
+
 def _mailboxes(boxes: list[_Box]) -> set[Rel]:
     """The directories that are the top of a mailbox, rather than a folder."""
+    own = {b.rel for b in boxes}
     named: set[Rel] = set()  # called Maildir, or the source itself
     telling: list[_Box] = []  # "Sent", "Trash": what they are in is a mailbox
+    marked: set[Rel] = set()  # has an "INBOX", or a "Posteingang"
+    inner: dict[Rel, set[str | None]] = {}  # which telling folders are in it
     for b in boxes:
-        named |= {b.rel[: i + 1] for i, p in enumerate(b.rel) if p.lower() in _MAILDIR_NAMES}
+        for i, p in enumerate(b.rel):
+            # Not a "Maildir" that only holds accounts, "Maildir/gmail/INBOX".
+            if p.lower() in _MAILDIR_NAMES and (
+                i + 1 == len(b.rel)
+                or (i + 2 == len(b.rel) and (b.dotted[-1] or role_for(_part_name(b.rel[-1]))))
+                or _ABOVE_ALL.match(_part_name(b.rel[i + 1]))
+            ):
+                named.add(b.rel[: i + 1])
         if not b.rel or (len(b.rel) == 1 and b.dotted[0]):
             named.add(())
         if b.rel:
             names = _plain_names(_maildir_names(b.rel[-1:], b.dotted[-1:]))
-            if len(names) == 1 and role_for(names[0]) in _TELLING:
+            role = role_for(names[0]) if len(names) == 1 else None
+            if role in _TELLING:
                 telling.append(b)
-    dotted = {b.rel[:-1] for b in telling if b.dotted[-1]}  # Maildir++: ".Sent"
-    plain: set[Rel] = set()  # folders in folders: "Sent"
-    for b in telling:
-        # The mailbox of a user called "spam" tells nothing.
-        if not b.dotted[-1] and b.rel not in dotted:
-            top = b.rel[:-1]
-            while top and _ABOVE_ALL.match(_part_name(top[-1])):
-                top = top[:-1]
-            plain.add(top)
+                if not b.dotted[-1]:
+                    inner.setdefault(b.rel[:-1], set()).add(role)
+            elif role == "inbox" and not b.dotted[-1] and not _may_be_a_user(names[0]):
+                marked.add(b.rel[:-1])
+
+    def above(rel: Rel) -> Rel:
+        """The top of the mailbox with a folder in ``rel``: above INBOX and
+        [Gmail], but not out of the directory of a user called "inbox"."""
+        while rel and rel not in marked and _ABOVE_ALL.match(_part_name(rel[-1])):
+            rel = rel[:-1]
+        return rel
+
+    def beside_inbox(rel: Rel) -> Rel | None:
+        """The top of the mailbox in which ``rel`` is a folder beside the INBOX,
+        though the folders in it are hidden: "Archive/.2023", as mbsync's
+        "SubFolders Legacy" has them."""
+        if rel not in marked:
+            for n in range(len(rel)):
+                if rel[:n] in marked and all(p.startswith(".") for p in rel[n + 1 :]):
+                    return rel[:n]
+        return None
+
+    def for_all(part: str) -> bool:
+        """Whether every mailbox may have it: "Archive", but not a user called so."""
+        name = _part_name(part)
+        return bool(role_for(name)) and not _may_be_a_user(name)
 
     def below(rel: Rel, tops: set[Rel]) -> bool:
         return any(rel[:n] in tops for n in range(len(rel)))
 
-    # Nor does it when its neighbours are mailboxes themselves: a domain with
-    # the users alice, bob and spam. An inbox beside them says it is a folder.
+    dotted: set[Rel] = set()  # Maildir++: ".Sent"
+    plain: set[Rel] = set()  # folders in folders: "Sent"
+    for b in telling:
+        if b.dotted[-1]:
+            top = beside_inbox(b.rel[:-1])
+            if top is None and _GMAIL.match(_part_name(b.rel[-2]) if len(b.rel) > 1 else ""):
+                top = b.rel[:-2]
+            if top is None:
+                dotted.add(b.rel[:-1])
+            else:
+                plain.add(top)
+    for b in telling:
+        # The mailbox of a user called "spam" tells nothing.
+        if not b.dotted[-1] and b.rel not in dotted and len(inner.get(b.rel, ())) < 2:
+            plain.add(above(b.rel[:-1]))
+    # A Maildir with Maildir++ folders of any name (".Work") is a mailbox, too.
+    others = {
+        b.rel[:-1]
+        for b in boxes
+        if b.rel
+        and b.dotted[-1]
+        and b.rel[:-1] in own
+        and beside_inbox(b.rel[:-1]) is None
+        and not (len(b.rel) > 1 and for_all(b.rel[-2]))
+    }
+
+    # Nor does a user called "spam" tell anything when its neighbours are
+    # mailboxes themselves: a domain with the users alice, bob and spam.
     users = {r[:-1] for r in dotted | named if r}
-    # Also with folders in folders, when it is more than one ("Work/Sent"), and
-    # the top has not a Sent and a Trash of its own.
-    neighbours = Counter(r[:-1] for r in plain if r)
+    # Also with folders in folders, or without a "Sent", when it is more than
+    # one ("Work/Sent"), and the top has not a Sent and a Trash of its own. But
+    # a directory with neither mail nor an inbox is nobody's mailbox.
+    with_inbox = {b.rel[:-1] for b in boxes if b.rel and role_for(_part_name(b.rel[-1])) == "inbox"}
+    neighbours = Counter(r[:-1] for r in plain | others if r and r in own | with_inbox)
     roles: dict[Rel, set[str | None]] = {}
     for b in telling:
         if not b.dotted[-1] and b.rel not in plain:
             roles.setdefault(b.rel[:-1], set()).add(role_for(_part_name(b.rel[-1])))
     users |= {r for r, n in neighbours.items() if n > 1 and len(roles.get(r, ())) < 2}
-    inboxes = {
-        b.rel[:-1]
-        for b in boxes
-        if b.rel and b.rel not in dotted and _part_name(b.rel[-1]) in ("INBOX", "Inbox")
+    # Or when it is one with a Sent and a Trash, and what tells of the top is
+    # but a name that may be a user's ("spam", or "inbox" with a "Sent" in it).
+    surely: set[Rel] = set()
+    sent: set[Rel] = set()  # not by the name of an inbox: "Inbox/Sent"
+    for b in telling:
+        top = above(b.rel[:-1])
+        if not b.dotted[-1] and not _may_be_a_user(_part_name(b.rel[len(top)])):
+            surely.add(top)
+            if role_for(_part_name(b.rel[len(top)])) != "inbox":
+                sent.add(top)
+    users |= {
+        r[:-1]
+        for r, found in inner.items()
+        if r
+        and r in own | with_inbox
+        and len(found) > 1
+        and not _ABOVE_ALL.match(_part_name(r[-1]))
+        and r[:-1] not in own | surely | marked
+        and not (r[:-1] in with_inbox and len(roles.get(r[:-1], ())) > 1)
     }
-    own = {b.rel for b in boxes}
+
+    def is_inbox(b: _Box) -> bool:
+        """Whether a folder is the inbox of the mailbox it is in: "Posteingang",
+        but not a user called so. "INBOX" always is."""
+        name = _part_name(b.rel[-1]) if b.rel and not b.dotted[-1] else ""
+        if role_for(name) != "inbox" or name == "inbox" or b.rel in dotted:
+            return False
+        return name == "INBOX" or b.rel[:-1] in sent or not (b.rel[:-1] in users or b.rel in plain)
+
+    inboxes = {b.rel[:-1] for b in boxes if is_inbox(b)}
     plain = {r for r in plain if r not in users or r in own or r in inboxes}
+    # Where an inbox is, the mailbox begins, also when the only "Sent" is
+    # further down ("Archive/Sent").
+    plain |= {r for r in inboxes if any(p[: len(r)] == r for p in plain)}
     # A folder may have a "Sent" of its own; it is no mailbox for that.
     dotted = {r for r in dotted if not below(r, plain)}
-    return named | dotted | {r for r in plain if not below(r, named | dotted | plain)}
+    tops = named | dotted | {r for r in plain if not below(r, named | dotted | plain)}
+    return tops | {r for r in others if not below(r, tops | others)}
 
 
 def _read_maildir(boxes: list[_Box], folders: Folders, source: str) -> Rel:
@@ -589,16 +715,22 @@ def _read_maildir(boxes: list[_Box], folders: Folders, source: str) -> Rel:
     used = {t for b in full if (t := top_of(b.rel)) is not None}
     alone = [b.rel for b in full if top_of(b.rel) is None]  # folders in no such mailbox
 
-    def add(box: _Box, above: tuple[str, ...], start: int, roles: bool) -> None:
-        names = _maildir_names(box.rel[start:], box.dotted[start:])
-        folder = _folder(folders, (*above, *(_plain_names(names) if roles else names)), roles)
-        folder.files.extend(box.mail or [])
+    def add(box: _Box, names: tuple[str, ...], roles: bool) -> None:
+        _folder(folders, names, roles).files.extend(box.mail or [])
+
+    def named(box: _Box, start: int, with_inbox: bool = False) -> tuple[str, ...]:
+        return _maildir_names(box.rel[start:], box.dotted[start:], with_inbox)
 
     if len(used) + bool(alone) <= 1:  # one mailbox, or the folders of one
         empty = [b.rel for b in boxes if b.rel and role_for(_part_name(b.rel[-1])) == "inbox"]
         inside = next(iter(used)) if used else _common(r[:-1] for r in [*alone, *empty])
+        start = len(inside)
+        # "Work" and "INBOX/Work" may both be there, and are two folders then.
+        whole = {named(box, start, with_inbox=True) for box in full}
         for box in full:
-            add(box, (), len(inside), roles=True)
+            names, spelled = _plain_names(named(box, start)), named(box, start, with_inbox=True)
+            role = len(names) == 1 and role_for(names[0])
+            add(box, spelled if names != spelled and names in whole and not role else names, True)
         return inside
 
     # alice/Maildir is alice's, unless she has more there ("Maildir.old").
@@ -609,14 +741,27 @@ def _read_maildir(boxes: list[_Box], folders: Folders, source: str) -> Rel:
         return top if beside[short] > 1 else short
 
     persons = {top: person(top) for top in used}
+    spelt = {
+        (top, named(box, len(top), with_inbox=True))
+        for box in full
+        if (top := top_of(box.rel)) is not None
+    }
     inside = _common([*persons.values(), *(rel[:-1] for rel in alone)])
+    called: dict[Rel, tuple[str, ...]] = {}
+    for top in sorted(used, key=lambda t: ("." in "".join(persons[t]), t)):
+        above = persons[top][len(inside) :] or (top[-1] if top else source,)
+        names = _maildir_names(above, (False,) * len(above))
+        if names in called.values():  # ".mail" beside "mail"
+            names = (*names[:-1], f"{names[-1]}~{_short_digest('/'.join(above))}")
+        called[top] = names
     for box in full:
         top = top_of(box.rel)
         if top is None:
-            add(box, (), len(inside), roles=False)
+            add(box, named(box, len(inside)), roles=False)
         else:
-            above = persons[top][len(inside) :] or (top[-1] if top else source,)
-            add(box, _maildir_names(above, (False,) * len(above)), len(top), roles=False)
+            names, spelled = named(box, len(top)), named(box, len(top), with_inbox=True)
+            both = names != spelled and (top, names) in spelt
+            add(box, (*called[top], *(spelled if both else names)), roles=False)
     return inside
 
 

@@ -33,7 +33,7 @@ const account = {
   sync_enabled: true, save_sent: true, auth: 'password', created: 0, status: undefined,
 } as unknown as Account
 
-afterEach(() => { cleanup(); vi.clearAllMocks(); localStorage.clear() })
+afterEach(() => { cleanup(); vi.clearAllMocks(); localStorage.clear(); history.replaceState(null, '', '/') })
 beforeAll(() => {
   Element.prototype.scrollIntoView = vi.fn()  // jsdom has no layout
   window.matchMedia = ((q: string) => ({ matches: false, media: q, addEventListener: () => {},
@@ -86,6 +86,25 @@ describe('the list after an action', () => {
     fireEvent.click(screen.getByTitle('Archive (e)'))
     await waitFor(() => expect(mocked.listThreads.mock.calls.length).toBe(calls + 1))
     expect(mocked.listThreads.mock.calls[calls].slice(1, 3)).toEqual(['tag:inbox', 0])
+  })
+
+  it('says what was not deleted for good, and loads what the list shows now', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    mocked.sidebar.mockResolvedValue({ folders: [], labels: [], views: [
+      { key: 'trash', label: 'Trash', icon: 'trash', query: 'tag:deleted', count: 0, more: false }] })
+    await mailbox([row('aaaa', { tags: ['deleted'] })])
+    fireEvent.click(await screen.findByText('Trash'))
+    mocked.act.mockResolvedValue({ ok: true, messages: 0, skipped: 1, origins: [] })
+    mocked.listThreads.mockResolvedValue(page([row('aaaa', { subject: 'The other scan', tags: ['deleted'] })]))
+    fireEvent.click(screen.getAllByRole('checkbox')[1])
+    fireEvent.click(screen.getByTitle('Delete forever'))
+    await screen.findByText(/1 message was not deleted: the list showed other mail with the same ID/)
+    expect(lastAct()[1]).toBe('delete_forever')
+    await screen.findByText('The other scan')
+    mocked.act.mockResolvedValue({ ok: true, messages: 2, skipped: 1, origins: [] })
+    fireEvent.click(screen.getAllByRole('checkbox')[1])
+    fireEvent.click(screen.getByTitle('Delete forever'))
+    await screen.findByText(/^Deleted forever: 2 messages. 1 message was not deleted: /)
   })
 
   it('a page emptied by an action shows the last page that has mail', async () => {

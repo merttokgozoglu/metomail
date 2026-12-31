@@ -17,6 +17,7 @@ from metomail.api import ctx_of, service_of
 from metomail.auth import SESSION_COOKIE
 from metomail.credentials import Credential, Password
 from metomail.imap import ImapError, probe
+from metomail.importer import not_whole
 from metomail.maildir import role_folder, write_notmuch_config
 from metomail.oauth import OAuthError
 
@@ -228,9 +229,14 @@ def update_account(account_id: str, body: UpdateBody, request: Request) -> dict[
             raise HTTPException(
                 status_code=422, detail={"message": str(exc), "kind": exc.kind}
             ) from exc
-        found = _probe(server, credential)
         old = account.server
         moved = (server.host, server.username) != (old.host, old.username)
+        found = _probe(server, credential)
+        if moved and ctx.imports.busy(service_of(request, account_id)):
+            # It looks at what the old server has, and uploads to the new one.
+            raise HTTPException(
+                status_code=409, detail="An import into this account is still running; try again"
+            )
         account.imap = server
         # Keep folders the user assigned unless the server now names its own.
         account.roles = {**account.roles, **found["roles"]}
@@ -272,6 +278,8 @@ def update_account(account_id: str, body: UpdateBody, request: Request) -> dict[
         ctx.store.forget_imports(account_id, uploaded=True)
         state = {"error": "the mail server was changed, and has not synced yet", "folders": None}
         ctx.store.set_meta(f"partial:{account_id}", json.dumps(state))
+        why = "The mail server was changed since. Import again."
+        not_whole(service_of(request, account_id), why)
     write_notmuch_config(account, ctx.accounts)
     svc = ctx.attach(account)
     svc.kick()

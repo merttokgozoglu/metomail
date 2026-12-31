@@ -99,11 +99,19 @@ export function useListActions({ account, view, query, rows, thread, refresh, re
     try {
       outcome = await api.act(aid, action, sel, folder, source)
     } catch (e) { return fail(e) }
+    let left = ''
     if (outcome.skipped) {
       const many = outcome.skipped > 1
-      notify({ text: `${outcome.skipped} message${many ? 's are' : ' is'} in more than one folder ` +
-                     `and ${many ? 'were' : 'was'} left alone. Open the folder to act on one copy.` })
-      if (!outcome.messages) return
+      left = action === 'delete_forever'
+        ? `${outcome.skipped} message${many ? 's were' : ' was'} not deleted: the list showed other mail with ` +
+          'the same ID. If it still does, that mail is in another folder.'
+        : `${outcome.skipped} message${many ? 's are' : ' is'} in more than one folder ` +
+          `and ${many ? 'were' : 'was'} left alone. Open the folder to act on one copy.`
+      notify({ text: left })
+      if (!outcome.messages) {
+        if (action === 'delete_forever') load(query, page, true)
+        return
+      }
     }
     const leaves = ['archive', 'trash', 'spam', 'inbox', 'not_spam', 'delete_forever', 'move']
                      .includes(action)
@@ -139,7 +147,8 @@ export function useListActions({ account, view, query, rows, thread, refresh, re
         }
       : undoIt && (() => api.act(aid, undoIt.action, sel, undoIt.folder, undoIt.source))
     if (DONE[action]) {
-      notify({ text: `${DONE[action]}: ${outcome.messages} message${outcome.messages === 1 ? '' : 's'}`,
+      notify({ text: [`${DONE[action]}: ${outcome.messages} message${outcome.messages === 1 ? '' : 's'}`, left]
+                       .filter(Boolean).join('. '),
                undo: undoAct ? async () => { await undoAct(); refresh() } : undefined })
     }
   }, [aid, account, view, targets, open, openAt, threads, openThread, detailOf, load, query, page,

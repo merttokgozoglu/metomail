@@ -33,6 +33,7 @@ export function SyncBanner({ status, account, hasMail, onFix }: Props) {
   let text = 'Syncing…'
   if (status.phase === 'rate-limited') text = 'The server asked us to slow down — waiting before continuing'
   else if (status.phase === 'indexing') text = 'Indexing new mail…'
+  else if (status.phase === 'waiting') text = 'Waiting for an import to let go of the archive…'
   else if (status.phase === 'labels') text = 'Importing labels…'
   else if (status.phase === 'pending') text = 'Sending your changes to the server…'
   else if (status.folder) text = `Syncing ${status.folder}`

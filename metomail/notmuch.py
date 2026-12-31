@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -108,6 +109,11 @@ class Notmuch:
     # retry briefly instead of surfacing that as an error.
     _WRITERS = ("tag", "new", "insert", "reindex")
     _LOCK_RETRIES = 40
+    # A read during which the index changes twice ends with half an answer:
+    # notmuch aborts, or says one of these ("Internal error: Thread seed message
+    # 7 does not exist"). Reading again gets a whole one.
+    _OVERTAKEN = re.compile(rb"DatabaseModified|revision being read|Internal error:")
+    _READ_RETRIES = 10
 
     def run(
         self,
@@ -117,7 +123,8 @@ class Notmuch:
         check: bool = False,
         ok_codes: tuple[int, ...] = (0,),
     ) -> bytes:
-        attempts = self._LOCK_RETRIES if args and args[0] in self._WRITERS else 1
+        writes = bool(args) and args[0] in self._WRITERS
+        attempts = self._LOCK_RETRIES if writes else self._READ_RETRIES
         for attempt in range(attempts):
             try:
                 proc = subprocess.run(
@@ -131,10 +138,16 @@ class Notmuch:
                 raise NotmuchError(f"notmuch {args[0]} timed out") from exc
             except FileNotFoundError as exc:
                 raise NotmuchError("notmuch is not installed") from exc
-            locked = proc.returncode != 0 and b"lock" in proc.stderr.lower()
-            if not locked or attempt == attempts - 1:
+            if proc.returncode == 0 or attempt == attempts - 1:
                 break
-            time.sleep(0.25)
+            if writes:
+                again = b"lock" in proc.stderr.lower()
+            else:
+                aborted = proc.returncode == -signal.SIGABRT
+                again = aborted or bool(self._OVERTAKEN.search(proc.stderr))
+            if not again:
+                break
+            time.sleep(0.25 if writes else 0.05)
         if proc.returncode not in ok_codes:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
             if check:
@@ -293,6 +306,13 @@ class Notmuch:
 
     # --- writing ----------------------------------------------------------
 
+    def reindex(self, message_ids: list[str]) -> None:
+        """Read these messages' files again: lists show the subject and sender
+        of the file that was indexed first, although it may be gone."""
+        for i in range(0, len(message_ids), 200):
+            query = " or ".join(id_query(m) for m in message_ids[i : i + 200])
+            self.run("reindex", "--", query, check=True)
+
     def tag(self, query: str, add: Sequence[str] = (), remove: Sequence[str] = ()) -> None:
         self.tag_batch([(list(add), list(remove), query)])
 
@@ -328,6 +348,22 @@ def _current_file(path: Path, mail_dir: Path) -> Path | None:
                     return Path(entry.path)
     except OSError:
         return None
+    return None
+
+
+def read_indexed(path: Path, mail_dir: Path) -> bytes | None:
+    """A file of the index; read or starred since it was indexed, it has
+    another name by now."""
+    for _ in range(3):  # and yet another while we look
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            current = _current_file(path, mail_dir)
+            if current is None:
+                return None
+            path = current
+        except OSError:
+            return None
     return None
 
 

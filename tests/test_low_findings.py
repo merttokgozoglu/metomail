@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from metomail import actions
 from metomail.accounts import Account, Accounts, Server
 from metomail.context import AppContext
+from metomail.notmuch import Notmuch, NotmuchError
 from metomail.service import AccountService
 from metomail.settings import Settings
 from metomail.store import Store
@@ -130,3 +131,37 @@ def test_background_thread_counts_are_bounded(tmp_path: Path) -> None:
         time.sleep(0.01)
     assert not svc._counting
     assert svc._count_threads("tag:inbox", False) == (1_234, True)  # cached for next time
+
+
+@pytest.mark.parametrize(
+    "ends",
+    [
+        "kill -ABRT $$",  # what Xapian's DatabaseModifiedError does to it
+        "echo 'The revision being read has been discarded' >&2; exit 1",
+        "echo 'Internal error: Thread 01 has no toplevel messages.' >&2; exit 1",
+        "echo 'Internal error: Thread seed message 7 does not exist' >&2; exit 1",
+    ],
+)
+def test_a_read_that_the_index_overtook_is_done_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ends: str
+) -> None:
+    """Half an answer was a 500 for the web UI, and ended an import."""
+    script = tmp_path / "bin" / "notmuch"
+    script.parent.mkdir()
+    script.write_text(
+        f"""#!/bin/sh
+echo . >> {tmp_path}/calls
+if [ $(wc -l < {tmp_path}/calls) -lt 3 ]; then echo '["a",'; {ends}; fi
+[ "$2" = --broken ] && {{ echo no; exit 1; }}
+echo '["a", "b"]'
+"""
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", str(script.parent), prepend=":")
+    nm = Notmuch(tmp_path / "config", tmp_path / "mail")
+    assert nm.json("search", "x") == ["a", "b"]
+    calls = (tmp_path / "calls").read_text().count(".")
+    assert calls == 3
+    with pytest.raises(NotmuchError):  # any other failure is not worth a second try
+        nm.run("search", "--broken", check=True)
+    assert (tmp_path / "calls").read_text().count(".") == calls + 1

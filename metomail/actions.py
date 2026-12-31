@@ -14,7 +14,8 @@ then carried to the server:
 
 Server operations are queued in the store and applied by the account's sync
 worker before each mbsync run, in order, so an undo queued after an archive
-simply moves the message back. A local archive has no server: the same queue
+simply moves the message back. Imported messages wait behind them, and go up
+once that run has shown what the server has. A local archive has no server: the same queue
 is applied to its Maildir by :class:`metomail.localstore.LocalClient`.
 
 **Which copy.** Several local files can share a Message-ID: mail you sent
@@ -44,7 +45,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from metomail import outbox
 from metomail.accounts import Account
 from metomail.imap import ImapError, Outcome, WriteClient
-from metomail.localstore import LocalClient
+from metomail.localstore import LocalClient, as_shown
 from metomail.maildir import role_folder
 from metomail.mbsync import far_uid, local_folder, nested_under_inbox, server_folder
 from metomail.notmuch import Notmuch, NotmuchError, id_query, validate_tag
@@ -52,6 +53,7 @@ from metomail.oauth import OAuthError
 from metomail.store import Store
 
 if TYPE_CHECKING:
+    from metomail.importer import Here
     from metomail.service import AccountService
 
 log = logging.getLogger("metomail.actions")
@@ -189,13 +191,13 @@ class Actions:
         record_role: str | None = None,
         date: float | None = None,
         imported: tuple[str, str] | None = None,
-        ask: bool = False,
+        again: bool = False,
     ) -> dict[str, Any]:
         """Write a message to file on the server to disk, and return the queued
         change for it. ``date`` is the arrival time to keep; ``imported`` an
         import's record of it (digest, source folder), forgotten if the server
-        never takes the message, so importing again tries again; ``ask``
-        whether the server has it before it is uploaded."""
+        never takes the message, so importing again tries again; ``again``
+        that it is to go there although the account has the same mail."""
         spool = self.svc.accounts.dir(self.account.id) / "outbox"
         spool.mkdir(parents=True, exist_ok=True)
         name = f"{uuid.uuid4().hex}.eml"
@@ -223,8 +225,7 @@ class Actions:
             payload["date"] = date
         if imported:
             payload["imported"] = list(imported)
-        if ask:
-            payload["ask"] = True
+            payload["again"] = again
         return payload
 
     # --- folders and copies ----------------------------------------------------
@@ -431,7 +432,19 @@ class Actions:
         trash = self.account.roles.get("trash")
         if not trash:
             raise ActionError("This account has no Trash folder")
-        self._queue("delete", ids, sources=[trash])
+        shown: dict[str, str | None] = {}
+        if self.account.local:
+            coming: dict[str, set[str]] = {}
+            for op in self.svc.store.pending_ops(self.account.id, 10**6, imports=False):
+                if op["op"] == "move" and op["payload"]["dest"] == self._server(trash):
+                    for m in op["payload"]["ids"]:
+                        coming.setdefault(m, set()).update(op["payload"]["sources"])
+            shown = as_shown(self.nm, ids, trash, coming)
+            ids = [m for m in ids if shown.get(m, "") is not None]
+            result.skipped += sum(content is None for content in shown.values())
+        if ids:
+            seen = {m: content for m, content in shown.items() if content}
+            self._queue("delete", ids, sources=[trash], **({"shown": seen} if seen else {}))
         result.done += len(ids)
 
     def _do_move(self, ids: list[str], source: str | None, folder: str, result: Result) -> None:
@@ -485,28 +498,42 @@ _NOT_NOW = re.compile(
 
 
 def _due(
-    svc: AccountService, stop: Callable[[], bool], more: Callable[[], None]
+    svc: AccountService,
+    stop: Callable[[], bool],
+    more: Callable[[], None],
+    imports: bool = True,
+    after: int | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Queued changes, each offered once per run (one that fails waits for a
     later sync): the user's own, in order, then imported messages waiting for
-    upload, for IMPORT_SECONDS; ``more`` is called when that was not enough. A
-    change the user makes meanwhile goes before the next imported message: an
-    import of a large backup takes hours, and an archived message must not wait
-    for it."""
+    upload, for IMPORT_SECONDS; ``more`` is called when that was not enough.
+
+    With ``after``, the imported ones only, and until the user makes another
+    change (one queued after that one): an import of a large backup takes
+    hours, and an archived message must not wait for it. The next sync carries
+    it out. Here, after mbsync ran, it could overtake an older change that
+    failed (an undo what it undoes), or miss a message that only its UID finds."""
     store, account_id = svc.store, svc.account.id
-    own = 0
+    own, uploaded = 0, False
     # Trying a message sets its time, so none is offered twice in one run.
     before = time.time() - RETRY_SECONDS
     deadline = time.monotonic() + IMPORT_SECONDS
     while not stop():
-        ops = store.pending_ops(account_id, after=own, imports=False)
-        for op in ops:
-            if stop():
+        if after is None:
+            ops = store.pending_ops(account_id, after=own, imports=False)
+            for op in ops:
+                if stop():
+                    return
+                yield op
+                own = op["id"]
+            if ops:
+                continue
+            if not imports:
                 return
-            yield op
-            own = op["id"]
-        if ops:
-            continue
+        elif uploaded and store.pending_ops(account_id, 1, after=after, imports=False):
+            # At least one goes up a sync, however busy the user is.
+            more()
+            return
         op_ = store.next_import(account_id, before)
         if op_ is None:
             return
@@ -515,17 +542,23 @@ def _due(
             return
         store.start_op(op_["id"])
         yield op_
+        uploaded = True
 
 
 def run_pending(
     svc: AccountService,
     stop: Callable[[], bool] = lambda: False,
     more: Callable[[], None] = lambda: None,
+    imports: bool = True,
+    after: int | None = None,
+    own_name: Callable[[str], str] | None = None,
 ) -> tuple[int, int]:
     """Apply queued server operations (see ``_due`` for the order). Called by
-    the sync worker before mbsync runs; ``stop`` ends the run between two
-    changes, and ``more`` is called when imported messages are left only
-    because the run's time was up. Returns (applied, failed).
+    the sync worker before mbsync runs, without ``imports``, and again for
+    those alone once it has, until there is a change ``after`` the last one
+    that the first run knew. ``stop`` ends the run between two changes, and
+    ``more`` is called when the next sync should follow at once: something is
+    left that nothing is wrong with. Returns (applied, failed).
 
     Network and login failures stop the batch without counting as attempts:
     an outage must not make queued changes give up. Other failures are retried
@@ -533,9 +566,11 @@ def run_pending(
 
     A local archive's changes are applied to its Maildir instead
     (:class:`metomail.localstore.LocalClient`); there is nothing to sign in to.
+    ``own_name`` gives the folder for a name that 1.5.0 may have queued
+    (:class:`metomail.localstore.Spelling`).
     """
     store, account = svc.store, svc.account
-    if not store.count_pending_ops(account.id):
+    if not store.count_pending_ops(account.id, imports=None if imports else False):
         return 0, 0
     applied = failed = reconnects = 0
     # The imported message the server would not take "now", until the next one
@@ -546,8 +581,9 @@ def run_pending(
     client: WriteClient | LocalClient | None = None
     if account.local:
         client = LocalClient(svc.nm, svc.moved_beside)
+    uploads = _Uploads(svc)
     try:
-        for op in _due(svc, stop, more):
+        for op in _due(svc, stop, more, imports, after):
             if client is None:
                 try:
                     credential = svc.credential()
@@ -556,6 +592,8 @@ def run_pending(
                     # file (mid-switch): like a failed login, not the op's fault.
                     log.warning("%s: cannot sign in, keeping queued changes: %s", account.id, exc)
                     break
+            if own_name:
+                op["payload"] = _with_names(op["payload"], own_name)
             importing = op["op"] == "import"
             if moved.intersection(op["payload"].get("ids", [])):
                 more()
@@ -565,7 +603,9 @@ def run_pending(
                 if client is None:
                     client = WriteClient(account.server, credential, account.roles.get("all"))
                     signed_in = True
-                _apply(client, svc, op)
+                if not _apply(client, svc, op, uploads):
+                    store.restart_op(op["id"])
+                    break
                 store.finish_op(op["id"])
                 applied += 1
                 reconnects = 0
@@ -625,6 +665,15 @@ def run_pending(
             failed,
         )
     return applied, failed
+
+
+def _with_names(payload: dict[str, Any], own_name: Callable[[str], str]) -> dict[str, Any]:
+    payload = dict(payload)
+    if payload.get("sources"):
+        payload["sources"] = [own_name(f) for f in payload["sources"]]
+    if payload.get("dest"):
+        payload["dest"] = own_name(payload["dest"])
+    return payload
 
 
 # Failures of the connection rather than of a change. imaplib.IMAP4.abort is a
@@ -692,7 +741,57 @@ def uid_locations(svc: AccountService, message_id: str) -> dict[str, tuple[int, 
     return known
 
 
-def _apply(client: WriteClient | LocalClient, svc: AccountService, op: dict[str, Any]) -> None:
+class _Uploads:
+    """What a run has to know about the messages it stores on the server."""
+
+    def __init__(self, svc: AccountService):
+        self.svc = svc
+        self.server = self._server(svc.account)  # the one this run writes to
+        self._here: Here | None = None  # remembers the files it read
+        self._tried: set[tuple[str, str]] | None = None  # before this run
+
+    @staticmethod
+    def _server(account: Account) -> tuple[str, str] | None:
+        return (account.imap.host, account.imap.username) if account.imap else None
+
+    def elsewhere(self) -> bool:
+        """Whether the account has another mail server by now, or is gone."""
+        now = self.svc.accounts.get(self.svc.account.id)
+        return now is None or self._server(now) != self.server
+
+    def has_come(self, raw: bytes, p: dict[str, Any]) -> bool:
+        """Whether an imported message that waits for upload is here meanwhile.
+
+        Not when the same mail went up before (two deliveries of a list mail, a
+        message in two folders), or may have: a connection can break before the
+        server's answer. What is here is that one then, and this one is to come
+        beside it. 1.5.0 did not note which ones those are."""
+        from metomail.importer import Here, content_of
+
+        svc, account = self.svc, self.svc.account.id
+        if p.get("again") or not p.get("imported"):
+            return False
+        twins = svc.store.imported_beside(account, p["imported"], content_of(raw))
+        if twins:
+            if self._tried is None:
+                self._tried = svc.store.imports_tried(account)
+            if "again" not in p or any(up or as_ in self._tried for as_, up in twins.items()):
+                return False
+        self._here = self._here or Here(svc)
+        try:
+            folder = local_folder(svc.account, p["dest"])
+            return self._here.has(raw, folder, p.get("unproven", ()))
+        except NotmuchError as exc:
+            # Rather twice than not at all; its own folder is still asked.
+            log.warning("%s: cannot check for mail that came meanwhile: %s", svc.account.id, exc)
+            return False
+
+
+def _apply(
+    client: WriteClient | LocalClient, svc: AccountService, op: dict[str, Any], uploads: _Uploads
+) -> bool:
+    """Carry out one change. False if it has to be done again at the mail server
+    that the account got meanwhile."""
     kind, p = op["op"], op["payload"]
     account = svc.account
     for mid in [] if account.local else p.get("ids", []):
@@ -704,6 +803,8 @@ def _apply(client: WriteClient | LocalClient, svc: AccountService, op: dict[str,
     if kind in ("move", "gmail_move", "append", "import") and p.get("dest"):
         client.ensure(p["dest"])
     if kind in ("move", "gmail_move"):
+        if account.local:
+            svc.moved.update(p["ids"])
         outcomes = [client.move(p["sources"], mid, p["dest"]) for mid in p["ids"]]
     elif kind == "gmail_restore":
         outcomes = [client.gmail_restore(p["sources"], mid) for mid in p["ids"]]
@@ -714,33 +815,46 @@ def _apply(client: WriteClient | LocalClient, svc: AccountService, op: dict[str,
             client.gmail_labels(mid, p.get("add", []), p.get("remove", [])) for mid in p["ids"]
         ]
     elif kind == "delete":
-        outcomes = [client.delete(p["sources"], mid) for mid in p["ids"]]
+        if isinstance(client, LocalClient):
+            shown = p.get("shown", {})
+            if shown:
+                svc.list_anew_later(shown)
+            outcomes = [client.delete(p["sources"], mid, shown.get(mid)) for mid in p["ids"]]
+        else:
+            outcomes = [client.delete(p["sources"], mid) for mid in p["ids"]]
     elif kind in ("append", "import"):
         directory = svc.accounts.dir(account.id) / "outbox"
         path = directory / p["file"]
         if path.exists():
-            unless: Literal["message-id", "same", "never"] = "message-id"
-            if kind == "import":
-                # Whether the account had it was asked when it was imported.
-                # Tried before, the server may have it all the same, or when
-                # what is here says nothing about its folder there.
-                unless = "same" if op.get("tried") or p.get("ask") else "never"
-            flags = p.get("flags", "(\\Seen)")
-            client.append(p["dest"], path.read_bytes(), flags, p.get("date"), unless)
+            raw = path.read_bytes()
+            # Whether the account had it was asked when it was imported. Since
+            # then it may have come from the server, in this folder or another.
+            come = kind == "import" and uploads.has_come(raw, p)
+            if not come:
+                # Different mail can share a Message-ID, and here it would be lost.
+                unless: Literal["message-id", "same"] = "same" if kind == "import" else "message-id"
+                client.append(p["dest"], raw, p.get("flags", "(\\Seen)"), p.get("date"), unless)
+            if uploads.elsewhere():
+                log.info("%s: another mail server now; filing a message there", account.id)
+                return False
             path.unlink(missing_ok=True)
             outbox.filed(directory, p, account)
-            if p.get("imported"):
+            # What came may be this very one, its upload's answer lost.
+            if p.get("imported") and (not come or op.get("tried")):
                 digest, folder = p["imported"]
                 svc.store.mark_uploaded(
                     account.id, digest, folder, local_folder(account, p["dest"])
                 )
         elif p.get("imported"):
             # Never uploaded, then: a later import of the same source tries again.
+            from metomail.importer import not_whole
+
             log.error("%s: the file of an imported message is gone", account.id)
             svc.store.forget_imported(account.id, *p["imported"])
+            not_whole(svc, "A message waiting for upload lost its file. Import the source again.")
     else:
         log.error("Unknown queued operation %r for %s; dropping it", kind, account.id)
-        return
+        return True
     role = p.get("record_role")
     if role and not account.roles.get(role):
         # A fallback folder now exists on the server: it is that role's folder
@@ -751,3 +865,4 @@ def _apply(client: WriteClient | LocalClient, svc: AccountService, op: dict[str,
     if left:
         count = sum(1 for o in outcomes if o != Outcome.DONE)
         log.info("%s: %s left %d message(s) alone %s", account.id, kind, count, json.dumps(left))
+    return True

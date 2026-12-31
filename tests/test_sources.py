@@ -13,7 +13,7 @@ import pytest
 
 from metomail import sources
 from metomail.imap import encode_mutf7
-from metomail.sources import scan
+from metomail.sources import HINTS, role_for, scan
 
 OLD = "1700000000.M1P1.old:2,S"
 
@@ -140,6 +140,58 @@ def test_what_mbsync_really_writes_is_read_whole(tmp_path: Path, style: str) -> 
 # --- several mailboxes ----------------------------------------------------------------
 
 
+def test_hidden_folders_in_folders_are_one_mailbox(tmp_path: Path) -> None:
+    """mbsync's "SubFolders Legacy": the inner folders have a dot."""
+    box(tmp_path / "a", "INBOX", "Archive", "Archive/.2023", "Work")
+    assert names(tmp_path / "a") == {"inbox", "archive", "Archive/2023", "Work"}
+    box(
+        tmp_path / "b", "INBOX", "Work", "[Gmail]/.Sent Mail", "[Gmail]/.Trash", "[Gmail]/.All Mail"
+    )
+    assert names(tmp_path / "b") == {"inbox", "Work", "sent", "trash", "archive"}
+
+
+def test_folders_with_a_sent_of_their_own_leave_the_inbox_alone(tmp_path: Path) -> None:
+    """1.5.0 found it. Taking "2019" and "2020" for two users, the next one
+    made a folder of the Inbox beside them."""
+    box(tmp_path / "gmail", "Inbox", "[Gmail]/Sent Mail", "[Gmail]/Trash", "A/Sent", "B/Sent")
+    assert names(tmp_path / "gmail") == {"inbox", "sent", "trash", "A/Sent", "B/Sent"}
+    box(tmp_path / "mail", "Inbox", "Sent", "Work", "2019/Sent", "2020/Sent")
+    assert names(tmp_path / "mail") == {"inbox", "sent", "Work", "2019/Sent", "2020/Sent"}
+
+
+@pytest.mark.parametrize("old", [("old/sent", "old/trash"), ("old/inbox", "old/sent", "old/trash")])
+def test_a_mailbox_in_small_letters_with_an_old_account_in_a_folder(
+    tmp_path: Path, old: tuple[str, ...]
+) -> None:
+    """As mutt has them; the names of the folders may be those of users."""
+    box(tmp_path, "inbox", "sent", "trash", "lists", *old)
+    assert names(tmp_path) == {"inbox", "sent", "trash", "lists", *old}
+
+
+def test_a_copy_of_the_archive_folder_alone(tmp_path: Path) -> None:
+    box(tmp_path, "Archive", "Archive/.2023", "Archive/.2024")
+    assert names(tmp_path) == {"archive", "Archive/2023", "Archive/2024"}
+
+
+@pytest.mark.parametrize("above", ["", "home/alice"])
+def test_one_account_in_a_directory_called_maildir(tmp_path: Path, above: str) -> None:
+    """~/Maildir/<account>/INBOX, as many guides for mbsync have it."""
+    box(tmp_path / above / "Maildir" / "gmail", "INBOX", "Sent", "Trash", "Work")
+    assert names(tmp_path) == {"inbox", "sent", "trash", "Work"}
+
+
+def test_a_mailbox_from_gmail_without_its_inbox(tmp_path: Path) -> None:
+    box(tmp_path / "alice" / "Maildir", "[Gmail]/Envoyés", "[Gmail]/Archives", "Work", "Work/A")
+    assert names(tmp_path) == {"sent", "archive", "Work", "Work/A"}
+
+
+def test_a_folder_in_the_inbox_is_not_the_one_beside_it(tmp_path: Path) -> None:
+    box(tmp_path / "fs", "INBOX", "Sent", "INBOX/Work", "Work", "INBOX/Only")
+    assert names(tmp_path / "fs") == {"inbox", "sent", "INBOX/Work", "Work", "Only"}
+    box(tmp_path / "dots", "", ".Sent", ".INBOX.Work", ".Work", ".INBOX.Only")
+    assert names(tmp_path / "dots") == {"inbox", "sent", "INBOX/Work", "Work", "Only"}
+
+
 def test_several_mailboxes_stay_apart(tmp_path: Path) -> None:
     vmail = tmp_path / "var" / "vmail" / "example.com"
     box(vmail / "alice" / "Maildir", "", ".Sent")
@@ -185,6 +237,49 @@ def test_a_mailbox_with_others_inside_is_one_of_several(tmp_path: Path) -> None:
     assert all(f.role is None for f in scan(root).folders)
 
 
+@pytest.mark.parametrize("folders", [(), ("Sent",), (".Work",)])
+@pytest.mark.parametrize("user", ["spam", "trash", "sent", "inbox", "posteingang", "Inbox"])
+def test_a_user_called_like_a_folder_is_a_user(
+    tmp_path: Path, user: str, folders: tuple[str, ...]
+) -> None:
+    if (user, folders) == ("Inbox", (".Work",)):
+        return  # just what mbsync writes for one mailbox ("SubFolders Legacy")
+    for other in ("alice", "bob"):
+        box(tmp_path / "example.com" / other, "", *(folders or ("Sent",)))
+    box(tmp_path / "example.com" / user, "", *folders)
+    assert not [f.name for f in scan(tmp_path).folders if f.role]
+
+
+def test_one_neighbour_with_a_sent_and_a_trash_makes_a_user(tmp_path: Path) -> None:
+    box(tmp_path / "users" / "alice", "", "Sent", "Trash")
+    box(tmp_path / "users" / "junk", "")
+    box(tmp_path / "users" / "inbox", "", "Trash")
+    assert not [f.name for f in scan(tmp_path / "users").folders if f.role]
+    # But an old account in a folder makes no user of the "Spam" beside it.
+    box(tmp_path / "one", "Spam", "Old", "Old/Sent", "Old/Trash")
+    assert names(tmp_path / "one") == {"spam", "Old", "Old/Sent", "Old/Trash"}
+    box(tmp_path / "gmail", "[Gmail]/Drafts", "[Gmail]/Spam", "Old/Sent", "Old/Trash")
+    assert names(tmp_path / "gmail") == {"drafts", "spam", "Old/Sent", "Old/Trash"}
+
+
+def test_a_user_called_inbox_has_an_inbox(tmp_path: Path) -> None:
+    folders = ("INBOX", "Sent", "Work")
+    box(tmp_path, *(f"{user}/{f}" for user in ("alice", "inbox") for f in folders))
+    source = scan(tmp_path)
+    assert len(source.folders) == 6 and not [f.name for f in source.folders if f.role]
+
+
+def test_mailboxes_and_folders_that_differ_in_a_dot_stay_apart(tmp_path: Path) -> None:
+    box(tmp_path / "home" / ".mail", "INBOX", "Sent")
+    box(tmp_path / "home" / "mail", "INBOX", "Sent")
+    found = names(tmp_path / "home")
+    assert len(found) == 4 and {"mail/INBOX", "mail/Sent"} < found
+    box(tmp_path / "vmail" / "alice", "", ".Work", ".INBOX.Work", "..Sent", ".Sent")
+    box(tmp_path / "vmail" / "bob", "", ".Sent")
+    folders = {f.name: len(f.files) for f in scan(tmp_path / "vmail").folders}
+    assert len(folders) == 7 and {"alice/Work", "alice/INBOX/Work"} < set(folders)
+
+
 def test_an_older_copy_beside_a_mailbox_keeps_it_apart(tmp_path: Path) -> None:
     box(tmp_path / "alice" / "Maildir", "", ".Sent")
     box(tmp_path / "alice" / "Maildir.old", "", ".Sent")
@@ -202,6 +297,138 @@ def test_exports_of_two_people_stay_apart(tmp_path: Path) -> None:
     # Side by side they are one person's, and overlap.
     put(tmp_path / "ada" / "TutaExport-2026-12-01" / "Inbox" / "b.eml")
     assert names(tmp_path / "ada") == {"inbox", "sent"}
+
+
+def test_mail_saved_beside_an_export_comes_along(tmp_path: Path) -> None:
+    """One loose message, and nothing was imported: "list index out of range"."""
+    export = tmp_path / "a" / "TutaExport-2026-01-01"
+    for folder in ("Inbox", "Sent"):
+        put(export / folder / "a.eml")
+    put(tmp_path / "a" / "loose.eml")
+    assert names(tmp_path / "a") == {"inbox", "sent"}
+    assert scan(tmp_path / "a").messages == 3
+    put(tmp_path / "a" / "Saved" / "b.eml")
+    assert names(tmp_path / "a") == {"inbox", "sent", "Saved"}
+
+
+@pytest.mark.parametrize("who", [("tuta",), ("ada", "bob")])
+def test_mail_above_the_folder_of_an_export_is_in_a_folder(
+    tmp_path: Path, who: tuple[str, ...]
+) -> None:
+    """It was in one without a name, and the import ended there."""
+    src = tmp_path / "src"
+    put(src / "loose.eml")
+    for name in who:
+        put(src / name / "TutaExport-2026-01-01" / "Inbox" / "a.eml")
+    source = scan(src)
+    assert source.messages == 1 + len(who)
+    assert all(f.name and all(f.parts) for f in source.folders)
+
+
+def test_an_export_beside_the_mail_of_somebody_else(tmp_path: Path) -> None:
+    for folder in ("TutaExport-2026-01-01/Inbox", "TutaExport-2026-01-01/Sent", "bob/Inbox"):
+        put(tmp_path / folder / "a.eml")
+    put(tmp_path / "bob" / "Sent" / "a.eml")
+    source = scan(tmp_path)
+    assert len(source.folders) == 4 and not [f.name for f in source.folders if f.role]
+
+
+def test_mail_beside_the_inbox_of_a_renamed_export_is_in_the_inbox(tmp_path: Path) -> None:
+    for file in ("mail/x.eml", "mail/Inbox/y.eml", "mail/Sent/z.eml"):
+        put(tmp_path / "a" / file)
+    assert names(tmp_path / "a") == {"inbox", "sent"}
+    # A folder with one called "Inbox" in it is a folder.
+    for file in ("2024/x.eml", "2024/Inbox/y.eml"):
+        put(tmp_path / "b" / file)
+    assert names(tmp_path / "b") == {"2024", "2024/Inbox"}
+
+
+@pytest.mark.parametrize(
+    ("folders", "expected"),
+    [
+        (
+            ("INBOX", "Work", "Archive", "Archive/Sent"),
+            {"inbox", "Work", "archive", "Archive/Sent"},
+        ),
+        (("INBOX", "2023/Sent", "2024/Sent"), {"inbox", "2023/Sent", "2024/Sent"}),
+        (("Posteingang", "Kunden/Gesendet"), {"inbox", "Kunden/Gesendet"}),
+    ],
+)
+def test_an_inbox_is_one_wherever_the_sent_folder_is(
+    tmp_path: Path, folders: tuple[str, ...], expected: set[str]
+) -> None:
+    """The mailbox was taken to begin where "Sent" is: the inbox became a
+    folder called "INBOX_"."""
+    assert names(box(tmp_path / "mail", *folders)) == expected
+    assert names(tmp_path) == expected
+
+
+def test_a_mailbox_in_a_folder_of_its_own_has_an_inbox(tmp_path: Path) -> None:
+    box(tmp_path / "alice", "", ".Work", ".Verzonden items")
+    assert names(tmp_path) == {"inbox", "Work", "Verzonden items"}
+    box(tmp_path / "bob", "", ".Work")
+    assert names(tmp_path) == {
+        "alice",
+        "alice/Work",
+        "alice/Verzonden items",
+        "bob",
+        "bob/Work",
+    }
+
+
+@pytest.mark.parametrize("name", ["Dovecot-news 7.eml", "dovecot.conf help.eml", "._x.eml"])
+def test_mail_named_like_an_index_file_is_mail(tmp_path: Path, name: str) -> None:
+    put(tmp_path / "e" / "Inbox" / "a.eml")
+    put(tmp_path / "e" / "Inbox" / name)
+    put(tmp_path / "e" / "Inbox" / "._a.eml", b"\0\5\26\7")  # macOS, beside a.eml
+    assert scan(tmp_path / "e").messages == 2
+    box(tmp_path / "m", "", ".Sent")
+    put(tmp_path / "m" / "cur" / name.lstrip("._"))
+    assert scan(tmp_path / "m").messages == 3
+
+
+def test_what_is_hidden_in_a_maildir_is_no_mail(tmp_path: Path) -> None:
+    box(tmp_path / "m", "", ".Sent")
+    put(tmp_path / "m" / "cur" / ".1700000000.M1.x:2,S.Xy12ab")  # rsync, cut short
+    source = scan(tmp_path / "m")
+    assert (source.messages, source.left.other) == (2, 1)
+
+
+def test_flags_count_after_what_smb_makes_of_a_colon(tmp_path: Path) -> None:
+    box(tmp_path, "INBOX", name="1700000000.M1P1.old\uf0222,FS")
+    box(tmp_path, "INBOX", name="1700000001.M1P1.old\uf03a2,S", empty=False)
+    [folder] = scan(tmp_path).folders
+    assert sorted(flags for _, flags in folder.files) == ["FS", "S"]
+
+
+@pytest.mark.parametrize("name", ["Invoices & Receipts - 2024", "Haus & Projekte - alt"])
+def test_an_ampersand_in_a_name_is_no_code(tmp_path: Path, name: str) -> None:
+    """Between "&" and "-" modified UTF-7 has letters, never blanks."""
+    box(tmp_path, "INBOX", name)
+    assert names(tmp_path) == {"inbox", name}
+
+
+@pytest.mark.parametrize("file", ["Subscriptions", "Dovecot.mbox", "dovecot-mail-2023.tar.gz"])
+def test_a_mail_file_called_like_a_servers_is_said_to_be_left(tmp_path: Path, file: str) -> None:
+    box(tmp_path, "INBOX", "Sent")
+    assert scan(tmp_path).complete
+    put(tmp_path / file, b"From a@x Mon Jan  1 10:00:00 2024\nFrom: a@x\n\nonly copy\n")
+    assert not scan(tmp_path).complete
+
+
+@pytest.mark.parametrize("ending", [" (1)", ".eml", ",a=1"])
+def test_flags_count_whatever_follows_them(tmp_path: Path, ending: str) -> None:
+    box(tmp_path / "m", "", ".Sent", name=f"1700000000.M1P2.host:2,FS{ending}")
+    assert {flags for f in scan(tmp_path / "m").folders for _, flags in f.files} == {"FS"}
+
+
+def test_every_name_a_role_is_known_by_is_found() -> None:
+    """Folded as the names compared with them are: "κάδος" never matched."""
+    for role, hints in HINTS.items():
+        for hint in hints:
+            assert role_for(hint) is not None, (role, hint)
+    assert role_for("Κάδος") == "trash"
+    assert role_for("KUKA") is None  # a company, not a bin
 
 
 # --- what is left out is said -----------------------------------------------------------
@@ -278,6 +505,13 @@ def test_what_is_not_read_is_said(tmp_path: Path) -> None:
         "Not followed: 2 symbolic links",
     ]
     assert not source.complete
+
+
+def test_a_copy_cut_short_is_counted_though_it_is_hidden(tmp_path: Path) -> None:
+    box(tmp_path, "", ".Sent")
+    put(tmp_path / "tmp" / ".1700000000.M1.x:2,S.Xy12ab")  # rsync's name for it
+    source = scan(tmp_path)
+    assert (source.left.other, source.complete) == (1, False)
 
 
 def test_a_kind_named_by_hand_says_what_it_leaves(tmp_path: Path) -> None:

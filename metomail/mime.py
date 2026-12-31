@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import email
+import email.errors
 import email.header
 import email.policy
 import email.utils
@@ -138,10 +139,15 @@ def _short_subject(msg: EmailMessage) -> str:
     """The start of a Subject, read raw and decoded only that far: parsing a
     sender's whole Subject (thousands of encoded words) took gigabytes."""
     raw = next((v for k, v in msg.raw_items() if k.lower() == "subject"), "")[:400]
-    raw = unescape_header(str(raw))
+    return decode_words(unescape_header(str(raw)))
+
+
+def decode_words(raw: str) -> str:
+    """A header's value with its encoded words decoded, where that is possible.
+    They can name a charset that makes lone surrogates of them ("utf-7")."""
     try:
-        return str(email.header.make_header(email.header.decode_header(raw)))
-    except (ValueError, LookupError, UnicodeError):
+        return unescape_header(str(email.header.make_header(email.header.decode_header(raw))))
+    except (ValueError, LookupError, email.errors.MessageError):
         return raw
 
 

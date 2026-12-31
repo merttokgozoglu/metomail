@@ -12,7 +12,9 @@ one sync:
    a long first sync is usable before it finishes;
 4. index, and bring folder-derived tags in line with the files (skipped
    while changes are still queued, so it cannot undo them);
-5. for Gmail, import label changes.
+5. for Gmail, import label changes;
+6. upload imported messages for a while, now that what the server has is
+   known here; the next sync follows at once and brings them down.
 
 A local archive has no server: its worker indexes, applies queued changes to
 the Maildir itself, indexes again and reconciles tags.
@@ -36,9 +38,16 @@ from metomail import mbsync
 from metomail.actions import run_pending
 from metomail.gmail import begin_first_download, retire_inbox_mirror
 from metomail.imap import ImapError, folder_prefix
+from metomail.localstore import (
+    FilesBusy,
+    Spelling,
+    own_files,
+    show_what_opens,
+    spell_out_names,
+)
 from metomail.maildir import ensure_database, reconcile, write_notmuch_config
 from metomail.mbsync import DOWNLOADING, OVER, OVER_141
-from metomail.notmuch import NotmuchError
+from metomail.notmuch import NotmuchError, id_query
 from metomail.oauth import OAuthError
 
 if TYPE_CHECKING:
@@ -89,7 +98,7 @@ class AdaptiveRate:
 @dataclass
 class SyncStatus:
     state: str = "idle"  # idle | syncing | error
-    phase: str = ""  # pending | mbsync | indexing | labels | rate-limited
+    phase: str = ""  # pending | mbsync | indexing | labels | rate-limited | waiting
     folder: str = ""
     pulled: int = 0
     remote_total: int = 0
@@ -170,6 +179,7 @@ class AccountWorker:
         self._stop = threading.Event()
         self._downloading = False  # set at the start of each sync
         self._caught_up = False  # a pass of this sync found nothing to pull
+        self._more = False  # queued changes are left for the next sync, at once
         # What mbsync could not sync: folders by name, or something else.
         self._broken: set[str] = set()
         self._elsewhere = False
@@ -258,7 +268,9 @@ class AccountWorker:
                 self._downloading = self._first_download_running()
                 self._caught_up = False
                 began = time.time()
-                self._apply_pending()
+                offered, self._more = self.svc.store.last_op(account.id), False
+                self._apply_pending(imports=False)
+                another = self._more  # change to a message that has moved just now
                 sent = time.time()  # what went up until now comes down with this sync
                 self._broken, self._elsewhere = set(), False
                 settled = self._mbsync_passes()
@@ -274,11 +286,13 @@ class AccountWorker:
                 if account.topology == "allmail" and account.gmail_labels:
                     st.phase = "labels"
                     self._gmail_labels()
-                st.state, st.last_success = "idle", time.time()
                 if st.error_kind != "partial":
                     st.error = ""
                 if self.svc.account is account:  # and not meanwhile at another server
                     self._note_state(st.error, settled, began, sent)
+                    if self._caught_up and not another:
+                        self._upload_imports(offered)
+                st.state, st.last_success = "idle", time.time()
             except AuthFailed as exc:
                 st.state, st.error, st.error_kind = "error", str(exc), "auth"
             except SyncFailed as exc:
@@ -299,14 +313,38 @@ class AccountWorker:
     def _sync_local(self) -> None:
         """A local archive: its queued changes are made to the Maildir. Index
         first, so they find the files that arrived since the last run."""
-        st, nm, account = self.status, self.svc.nm, self.svc.account
-        st.phase = "indexing"
-        nm.new()
-        self._apply_pending()
-        st.phase = "indexing"
-        nm.new()
-        pending_left = self.svc.store.count_pending_ops(account.id)
-        reconcile(nm, account, full=pending_left == 0)
+        svc, st = self.svc, self.status
+        nm, account, store = svc.nm, svc.account, svc.store
+        began = time.monotonic()
+
+        def give_up() -> bool:
+            if time.monotonic() - began > 2:
+                st.phase = "waiting"  # the web UI says what for
+            return self._stop.is_set() or self.svc is not svc
+
+        try:
+            with own_files(svc.accounts.dir(account.id), give_up):
+                st.phase = "indexing"
+                # Until a sync finds no name from before 1.5.1, neither on disk
+                # nor queued by a page that was still open.
+                spelling, renamed = None, False
+                if not store.get_meta(f"names:{account.id}"):
+                    spelling = Spelling(nm.mail_dir, store.imported_folders(account.id))
+                    renamed = spell_out_names(nm.mail_dir, spelling)
+                    svc.invalidate_counts()
+                nm.new()
+                self._apply_pending(own_name=spelling.own if spelling else None)
+                st.phase = "indexing"
+                nm.new()
+                svc.list_anew()
+                moved, svc.moved = svc.moved, set()
+                show_what_opens(nm, [id_query(m) for m in moved])
+                pending_left = store.count_pending_ops(account.id)
+                reconcile(nm, account, full=pending_left == 0)
+                if spelling and not renamed and not pending_left:
+                    store.set_meta(f"names:{account.id}", "1")
+        except FilesBusy:
+            log.info("%s: sync ended while an import had the files", account.id)
 
     def _note_state(self, error: str, settled: bool, began: float, sent: float) -> None:
         """For imports, which ask whether what is here is also on the server."""
@@ -345,18 +383,41 @@ class AccountWorker:
             return
         self.svc.accounts.save(account)
 
-    def _apply_pending(self) -> None:
+    def _upload_imports(self, offered: int) -> None:
+        """Send imported messages to the server, now that what it has is known
+        here: read on another device, moved there or new since the import, a
+        message was taken for missing and uploaded a second time. They come
+        down with the next sync, which follows at once. A change that the user
+        makes meanwhile, later than ``offered``, ends it: that sync makes it."""
+        waiting = self.svc.store.count_pending_ops(self.svc.account.id, imports=True)
+        if waiting and self._apply_pending(after=offered):
+            self.kick()
+
+    def _apply_pending(
+        self,
+        imports: bool = True,
+        after: int | None = None,
+        own_name: Callable[[str], str] | None = None,
+    ) -> int:
+        """Apply queued changes, imported messages with ``imports`` only."""
         self.status.phase = "pending"
         svc = self.svc
 
         def stop() -> bool:  # also when another server or credential was set meanwhile
             return self._stop.is_set() or self.svc is not svc
 
+        def more() -> None:
+            self._more = True
+            self.kick()
+
         # It logs what it applied. An import's uploads are spread over syncs, so
         # that new mail comes in between: while they go well, the next sync
         # follows this one at once.
-        run_pending(svc, stop, more=self.kick)
+        applied, _ = run_pending(
+            svc, stop, more=more, imports=imports, after=after, own_name=own_name
+        )
         self.status.pending = self.svc.store.count_pending_ops(self.svc.account.id)
+        return applied
 
     def _check_credential(self) -> None:
         """Refresh an OAuth token before mbsync needs it, so a revoked or expired

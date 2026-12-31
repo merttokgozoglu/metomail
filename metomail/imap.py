@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import imaplib
 import logging
 import re
@@ -33,6 +34,8 @@ from metomail.credentials import Bearer, Credential, as_credential, xoauth2
 log = logging.getLogger("metomail.imap")
 
 TIMEOUT = 20
+# A search through a large folder on a server that keeps no index of headers.
+SEARCH_TIMEOUT = 120
 # Python applies a socket timeout to a whole sendall(), not to each pause, so
 # an upload needs time in proportion to its size: this assumes the uplink
 # moves at least 50 kB/s.
@@ -179,7 +182,7 @@ def decode_mutf7(name: str) -> str:
             b64 = chunk.replace(",", "/")
             b64 += "=" * (-len(b64) % 4)
             try:
-                out.append(base64.b64decode(b64).decode("utf-16-be"))
+                out.append(base64.b64decode(b64, validate=True).decode("utf-16-be"))
             except (ValueError, UnicodeDecodeError):
                 out.append(name[i : end + 1])
         i = end + 1
@@ -577,6 +580,10 @@ class WriteClient:
         # (UIDVALIDITY, UID) from mbsync's state, or None when ambiguous.
         self.uids: dict[str, dict[str, tuple[int, int] | None]] = {}
         self._validity: dict[str, int] = {}
+        # Sizes, and digests of what was compared, by (folder, UID): messages
+        # do not change, and thousands may share one Message-ID or size.
+        self._sizes: dict[tuple[str, str], int] = {}
+        self._digests: dict[tuple[str, str], bytes] = {}
 
     def close(self) -> None:
         _logout(self.conn)
@@ -626,16 +633,19 @@ class WriteClient:
 
     # --- finding -------------------------------------------------------------
 
-    def find(self, message_id: str) -> list[bytes]:
+    def find(self, message_id: str, *more: str) -> list[bytes]:
+        """The UIDs of a Message-ID in the selected folder; ``more`` narrows the
+        search."""
         mid = message_id.strip("<>")
         if not mid.isascii():
             log.warning("Cannot search the server for a non-ASCII Message-ID")
             return []
         if self.gmail:
             clean = mid.replace('"', "").replace("\\", "")
-            typ, data = self.conn.uid("SEARCH", "X-GM-RAW", f'"rfc822msgid:{clean}"')
+            typ, data = self.conn.uid("SEARCH", "X-GM-RAW", f'"rfc822msgid:{clean}"', *more)
         else:
-            typ, data = self.conn.uid("SEARCH", "HEADER", "MESSAGE-ID", _quote_string(f"<{mid}>"))
+            header = ("HEADER", "MESSAGE-ID", _quote_string(f"<{mid}>"))
+            typ, data = self.conn.uid("SEARCH", *header, *more)
         if typ != "OK" or not data or not data[0]:
             return []
         return data[0].split()
@@ -775,24 +785,23 @@ class WriteClient:
         raw: bytes,
         flags: str = "(\\Seen)",
         date: float | None = None,
-        unless: Literal["message-id", "same", "never"] = "message-id",
+        unless: Literal["message-id", "same"] = "message-id",
     ) -> None:
         """Store ``raw`` in ``folder``. ``date`` (a Unix time) becomes its
         INTERNALDATE, the date servers and clients sort by: an imported message
         keeps the day it arrived.
 
         ``unless`` the folder has it: a message with its Message-ID, or the
-        same message, byte for byte (an imported one that was tried before:
-        different mail can share a Message-ID). A crash between the upload and
+        same message, byte for byte (an imported one: different mail can
+        share a Message-ID). A crash between the upload and
         finishing the queued change, or a reply lost to a timeout after the
         server stored the message, ran the change again and filed a second
         copy (robustness audit)."""
         self.ensure(folder)
         mid = message_id_of(raw)
-        there = False
         if unless == "same":
             there = self.select(folder) and self._holds(raw, mid)
-        elif unless == "message-id":
+        else:
             there = bool(mid and self.select(folder) and self.find(mid))
         if there:
             log.info("%s already holds this message; not filing it twice", decode_mutf7(folder))
@@ -815,32 +824,46 @@ class WriteClient:
 
     def _holds(self, raw: bytes, mid: str | None) -> bool:
         """Whether the selected folder has this very message. Found by its
-        Message-ID, or by its size when it has none, then compared."""
+        Message-ID, or by its size when it has none, then compared. One flagged
+        as deleted does not count: it goes when a mail program empties that
+        folder."""
         sent = _NEWLINE.sub(b"\r\n", raw)  # as imaplib sends it
-        if mid and mid.isascii():
-            uids = self.find(mid)
-        else:
-            near = ("LARGER", str(len(sent) - 1), "SMALLER", str(len(sent) + 1))
-            typ, data = self.conn.uid("SEARCH", *near)
-            uids = data[0].split() if typ == "OK" and data and data[0] else []
-        for uid, size in self._fetch_sizes(uids).items():
-            if size != len(sent):
+        try:
+            with socket_timeout(self.conn.sock, SEARCH_TIMEOUT):
+                if mid and mid.isascii() and mid.isprintable():
+                    found = self.find(mid, "UNDELETED")
+                else:
+                    near = ("LARGER", str(len(sent) - 1), "SMALLER", str(len(sent) + 1))
+                    typ, data = self.conn.uid("SEARCH", *near, "UNDELETED")
+                    found = data[0].split() if typ == "OK" and data and data[0] else []
+        except imaplib.IMAP4.abort:
+            raise
+        except imaplib.IMAP4.error as exc:
+            # Rather twice than not at all: it would refuse the whole import.
+            log.warning("The server does not say whether it has a message: %s", exc)
+            found = []
+        folder, digest = self.selected or "", hashlib.sha256(sent).digest()
+        uids = [u.decode() for u in found]
+        sizes = self._fetch_sizes([u for u in uids if (folder, u) not in self._sizes])
+        self._sizes.update({(folder, u): size for u, size in sizes.items()})
+        for uid in uids:
+            if self._sizes.get((folder, uid)) != len(sent):
                 continue
-            typ, data = self.conn.uid("FETCH", uid, "(BODY.PEEK[])")
-            bodies = [d[1] for d in data if isinstance(d, tuple)] if typ == "OK" else []
-            if not bodies:
-                # Unknown is neither yes (the message would be lost) nor no
-                # (it would be stored twice): try the change again later.
-                raise ImapError("The server did not show a message to compare with", "protocol")
-            if bodies[0] == sent:
+            if (folder, uid) not in self._digests:
+                typ, data = self.conn.uid("FETCH", uid, "(BODY.PEEK[])")
+                bodies = [d[1] for d in data if isinstance(d, tuple)] if typ == "OK" else []
+                if not bodies:
+                    # Unknown is neither yes (the message would be lost) nor no
+                    # (it would be stored twice): try the change again later.
+                    raise ImapError("The server did not show a message to compare with", "protocol")
+                self._digests[folder, uid] = hashlib.sha256(bodies[0]).digest()
+            if self._digests[folder, uid] == digest:
                 return True
         return False
 
-    def _fetch_sizes(self, uids: list[bytes]) -> dict[str, int]:
-        if not uids:
-            return {}
+    def _fetch_sizes(self, uids: list[str]) -> dict[str, int]:
         sizes: dict[str, int] = {}
-        for chunk in _chunks([u.decode() for u in uids]):
+        for chunk in _chunks(uids):
             typ, data = self.conn.uid("FETCH", chunk, "(UID RFC822.SIZE)")
             if typ != "OK":
                 raise ImapError("The server did not tell the sizes of messages", "protocol")

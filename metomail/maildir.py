@@ -11,8 +11,10 @@ the file is the change, and mbsync carries it across.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
+import tempfile
 from pathlib import Path
 
 from metomail.accounts import Account, Accounts
@@ -91,7 +93,22 @@ def notmuch_for(account: Account, accounts: Accounts) -> Notmuch:
 def ensure_database(nm: Notmuch) -> None:
     nm.mail_dir.mkdir(parents=True, exist_ok=True)
     if not nm.initialized:
+        _make_database(nm)
         nm.new()
+
+
+def _make_database(nm: Notmuch) -> None:
+    """Make the empty index elsewhere and then move it to its place: notmuch
+    cannot open one that a kill left half made, and it looks like any other."""
+    prefix, near = "index-", nm.config_path.parent
+    with tempfile.TemporaryDirectory(prefix=prefix, dir=near, ignore_cleanup_errors=True) as made:
+        config = Path(made) / "config"
+        config.write_text(f"[database]\npath={made}\n")
+        Notmuch(config, Path(made)).new()
+        # Another process was faster, or the mail is on another file system,
+        # where notmuch makes it in place.
+        with contextlib.suppress(OSError):
+            os.rename(Path(made) / ".notmuch", nm.mail_dir / ".notmuch")
 
 
 def role_folder(account: Account, role: str) -> str | None:

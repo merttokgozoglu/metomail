@@ -8,12 +8,13 @@ in the sidebar, which attachments a message has.
 from __future__ import annotations
 
 import html
+import json
 import logging
 import os
 import re
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from email import policy as email_policy
 from email.errors import HeaderParseError
 from email.parser import BytesHeaderParser
@@ -99,8 +100,26 @@ class AccountService:
         self._counting: set[str] = set()  # background thread counts in flight
         self._folders: tuple[float, list[str]] | None = None
         self.moved_beside: Beside = {}  # a local archive's (localstore.LocalClient)
+        self.moved: set[str] = set()  # messages moved since the last look at the lists
 
     # --- plumbing ------------------------------------------------------------
+
+    def list_anew_later(self, message_ids: Iterable[str]) -> None:
+        """Remember that lists show these messages by a file that may be gone soon."""
+        key = f"list-anew:{self.account.id}"
+        noted = json.loads(self.store.get_meta(key) or "[]")
+        self.store.set_meta(key, json.dumps(sorted({*noted, *message_ids})))
+
+    def list_anew(self) -> None:
+        """Make lists show them by a file they have."""
+        key = f"list-anew:{self.account.id}"
+        if noted := self.store.get_meta(key):
+            try:
+                self.nm.reindex(json.loads(noted))
+            except NotmuchError as exc:  # the next sync tries again
+                log.warning("Lists may show mail that is gone: %s", exc)
+                return
+            self.store.delete_meta(key)
 
     def kick(self) -> None:
         if self._kick:
@@ -772,7 +791,7 @@ class AccountService:
         folder_rows = [
             {
                 "name": f,
-                "display": display_name(f),
+                "display": display_name(self.account, f),
                 "query": folder_query(f),
                 "unread": next(counts),
             }

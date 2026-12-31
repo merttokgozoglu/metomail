@@ -4,6 +4,76 @@ All notable changes to metomail are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.5.1] - 2026-12-31
+
+Fixes for local archives and imports. If you use either, please update.
+
+### Fixed
+
+- **Local archives: "Delete forever" could delete other mail than the list
+  showed.** Some scanners and devices give all they send one Message-ID. Of
+  such mail in one folder, all of it was deleted at once. Now only the one you
+  see goes, and the next one takes its place; when metomail cannot tell which
+  one you saw, it deletes none and says so.
+- **Local archives: folders whose names are not plain ASCII, or have an `&`.**
+  Mail could not be archived, moved or deleted out of them, though the web UI
+  said it was, and mail moved into one went to a second folder with a name like
+  "M&APw-nih". Now it works, and the next sync puts mail from such a second
+  folder where it belongs. A folder that was called so before keeps its name.
+- **Imports into an IMAP account uploaded mail that the server already had**
+  when a sync ran at the same time, when mail had come to the server since the
+  last sync, or when it had been read or moved on another device. Uploads now
+  begin after a sync, and every message is looked for once more, here and on
+  the server. Mail that 1.5.0 uploaded twice stays: metomail deletes nothing by
+  itself.
+- Imports into an IMAP account: a message that was going up while the account
+  got another mail server was taken for being on the new one.
+- Local archives: mail kept its place but lost its labels when it was moved
+  while an import ran. The two take turns now, and the page says so when a
+  sync waits for an import.
+- A list, a conversation or an import could fail ("invalid JSON") when it read
+  the search index while a sync changed it. It reads again now.
+- An account whose search index was being made at the very moment metomail was
+  killed could never be used again, not even after a restart. If you have one
+  that broke this way: stop metomail, delete `mail/<account>/.notmuch` in the
+  data folder and start it again.
+- Local archives: a folder with a very long path, or a file with a name that
+  the folder it moved to had already, stopped every change that came after it.
+- Imports: messages whose lines end as on old Macs were taken for one another,
+  so that all but the first were called "already there". In a local archive,
+  messages with neither sender, recipient nor subject are named and left out;
+  they were stored, but nothing could show them.
+- Uploads: when the connection broke before the server's answer, a message
+  could go up twice; a server that refuses to search for a message no longer
+  makes the whole import fail; and an Undo pressed during the uploads no
+  longer goes out before the change it undoes.
+- A Tuta export with a message or a folder beside it, or above the folder it is
+  in, could not be imported ("list index out of range").
+- The inbox of a backup became a folder of its own ("INBOX_", or the name of
+  the directory) when Sent, Drafts, Trash and Spam were missing, had names
+  metomail does not know, or were inside another folder.
+- In a backup of several mailboxes, the mail of a user called like a folder
+  ("spam", "trash", "inbox") could go to the account's spam, trash or inbox.
+- "Work" and a "Work" inside the inbox became one folder, and the inbox and the
+  Gmail folders of a backup made by mbsync with "SubFolders Legacy" were not
+  recognised.
+- Messages in files named like a mail server's index files ("dovecot…") were
+  left out without a word, and files stored in several compressed parts were
+  cut after the first.
+- Read and starred state is kept when something follows it in a file's name, as
+  in copies ("…:2,FS (1)"), and when a copy over SMB replaced the colon in it.
+- `~/Maildir/<account>/INBOX`, as many guides for mbsync have it, is read as
+  the mailbox of that account, not as folders below its name.
+- Folders with an `&` and a later `-` in their names ("Invoices & Receipts -
+  2024") lost the part between them.
+- "All mail is in" is no longer said after the account got another mail server,
+  when an upload lost its file, of mail that nothing can find again, or when
+  all that is there is another mail with the same Message-ID; and an
+  import beside a sync no longer says that mail was deleted here when it was
+  only read. While an import runs, the mail server cannot be changed.
+- A folder called "KUKA" is no longer taken for the trash, and the Greek
+  "Κάδος" is.
+
 ## [1.5.0] - 2026-12-25
 
 Tuta mail and old Maildir backups can now be brought into metomail.
@@ -14,8 +84,9 @@ Tuta mail and old Maildir backups can now be brought into metomail.
   IMAP) and for mail of servers that are gone. Archive, move, delete and
   undo work on the archive's own Maildir, through the same queue and rules
   as on a server. Adding a Tuta address offers one.
-- Importing Tuta's mail export (folders of `.eml` files, with the names of
-  Inbox, Sent and so on known in 20 languages) and Maildir backups
+- Importing Tuta's mail export (folders of `.eml` files, with the name of the
+  inbox known in 20 languages, and of Sent, Trash and so on in fewer) and
+  Maildir backups
   (Maildir++, Courier's `INBOX.` folders, folders in folders, modified UTF-7
   names; read, starred and answered state kept), from **Settings → Accounts →
   Import mail** (from the import folder, `METOMAIL_IMPORT_DIR`, only) and with

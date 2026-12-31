@@ -391,7 +391,7 @@ def test_a_maildir_backup_keeps_read_and_starred_state(tmp_path: Path) -> None:
     assert _tags(svc, "tag:flagged and subject:Starred") == 1
     assert _tags(svc, "tag:replied and subject:Work") == 1
     assert _tags(svc, "tag:sent") == 1
-    assert _tags(svc, f'folder:"{local_part("Gönderilmiş Öğeler")}/Eski"') == 1
+    assert _tags(svc, 'folder:"Gönderilmiş Öğeler/Eski"') == 1
     names = [p.name for p in (svc.nm.mail_dir / "INBOX" / "cur").iterdir()]
     assert not [n for n in names if "T" in n.split(":2,")[1]]
 
@@ -935,6 +935,29 @@ def test_a_second_source_while_the_first_uploads_adds_nothing(tmp_path: Path) ->
 
 
 @needs_notmuch
+@pytest.mark.parametrize("mbox", [b"", b"From a@x Thu Jan  1 00:00:00 2004\n"])
+@pytest.mark.parametrize("stray", [b"", b"\n", b"\nthe end\r"])
+def test_mail_whose_lines_end_in_cr_alone_is_told_apart(
+    tmp_path: Path, stray: bytes, mbox: bytes
+) -> None:
+    """As old Mac programs saved it. Without one header to read, two of them
+    looked the same, and the second was called there already; also with one
+    LF somewhere, from a newer program."""
+    svc = service(tmp_path)
+    for i in (1, 2):
+        raw = b"Return-Path: <a@x>\n" + eml(f"m{i}", f"m{i}@x", crlf=False)
+        put(tmp_path / f"e{i}" / "Work" / f"{i}.eml", mbox + raw.replace(b"\n", b"\r") + stray)
+        report = importer.run_import(svc, tmp_path / f"e{i}")
+        assert (report.imported, report.duplicates, report.whole) == (1, 0, True)
+    assert svc.nm.count("id:m1@x or id:m2@x") == 2
+
+
+def test_a_cr_inside_the_first_line_is_left_as_it_is(tmp_path: Path) -> None:
+    raw = b"Subject: one\rtwo\r\n" + eml("x", "a@x")
+    put(tmp_path / "a.eml", raw)
+    assert importer.read_message(tmp_path / "a.eml", tmp_path).raw == raw
+
+
 def test_an_import_killed_before_it_remembered_does_not_store_twice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1180,7 +1203,7 @@ def test_an_import_in_doubt_is_not_the_last_word(tmp_path: Path) -> None:
     svc.store.set_meta("partial:a", json.dumps({"error": "some failed", "folders": {"INBOX": 0}}))
     assert importer.run_import(svc, tmp_path / "e").imported == 1
     [op] = svc.store.pending_ops("a")
-    assert op["payload"]["ask"]  # the server may have it: someone copied it there
+    assert op["payload"]["again"] is False  # looked for once more before it goes up
     path.unlink()
 
 
@@ -1191,14 +1214,85 @@ def test_a_shared_message_id_does_not_hide_deleted_mail(tmp_path: Path) -> None:
     put(tmp_path / "e" / "Lists" / "a.eml", eml("My post, with a footer", "list@x"))
     assert importer.run_import(svc, tmp_path / "e").whole
     [copy] = (svc.nm.mail_dir / "Lists" / "cur").iterdir()
-    raw = copy.read_bytes()
     copy.unlink()
     report = importer.run_import(svc, tmp_path / "e")
     assert (report.duplicates, report.gone, report.whole) == (2, 1, False)
-    # A server may change what it is given: that is the same mail still.
-    localstore.deliver(svc.nm.mail_dir, "Lists", raw.replace(b"footer", b"footer, rewritten"))
+
+
+@needs_notmuch
+@pytest.mark.parametrize("zone", ["", " -0000", " +0000"])
+def test_mail_without_an_id_is_found_by_its_date_in_any_time_zone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, zone: str
+) -> None:
+    """A date without a zone was read as this computer's time; notmuch reads
+    UTC. The mail was called deleted, and imported again."""
+    svc = service(tmp_path)
+    put(tmp_path / "e" / "INBOX" / "a.eml", eml("Scan").replace(b" +0000", zone.encode()))
+    localstore.deliver(svc.nm.mail_dir, "INBOX", (tmp_path / "e/INBOX/a.eml").read_bytes())
+    svc.nm.new()
+    try:
+        monkeypatch.setenv("TZ", "Europe/Berlin")
+        time.tzset()
+        for _ in range(2):
+            report = importer.run_import(svc, tmp_path / "e")
+            assert (report.duplicates, report.gone, report.whole) == (1, 0, True)
+    finally:
+        monkeypatch.undo()
+        time.tzset()
+
+
+@needs_notmuch
+def test_mail_that_was_there_and_deleted_since_stays_deleted_in_each_folder(
+    tmp_path: Path,
+) -> None:
+    """The same file in Sent and in a project's folder; the account had the
+    project's. Deleted there, it came back with the next import."""
+    svc = service(tmp_path)
+    localstore.deliver(svc.nm.mail_dir, "Projekt", eml("Offer", "offer@x"))
+    svc.nm.new()
+    for folder in ("Projekt", "Sent"):
+        put(tmp_path / "e" / folder / "a.eml", eml("Offer", "offer@x"))
     report = importer.run_import(svc, tmp_path / "e")
-    assert (report.duplicates, report.gone, report.whole) == (2, 0, True)
+    assert (report.imported, report.duplicates) == (1, 1)
+    [there] = (svc.nm.mail_dir / "Projekt").glob("*/*")
+    there.unlink()
+    svc.nm.new()
+    assert importer.run_import(svc, tmp_path / "e").imported == 0
+
+
+@needs_notmuch
+def test_a_copy_that_the_server_changed_is_the_same_mail_still(tmp_path: Path) -> None:
+    """But not one of another day: some devices give all their mail one
+    Message-ID, and go on sending."""
+    svc = service(tmp_path, local=False)
+    raw = eml("Report", "nas@x")
+    put(tmp_path / "e" / "Lists" / "a.eml", raw)
+    assert importer.run_import(svc, tmp_path / "e").imported == 1
+    [op] = svc.store.pending_ops("a")
+    svc.store.finish_op(op["id"])
+    svc.store.mark_uploaded("a", *op["payload"]["imported"], "Lists")
+    svc.store.set_meta("fetched:a", str(time.time() + 1))
+    for change, gone in ((b"2024", 0), (b"2025", 1)):
+        copy = raw.replace(b"Report\r\n", b"[EXT] Report\r\n").replace(b"2024", change)
+        assert copy != raw
+        path = localstore.deliver(svc.nm.mail_dir, "Lists", copy)
+        svc.nm.new()
+        report = importer.run_import(svc, tmp_path / "e")
+        assert (report.duplicates, report.gone, report.whole) == (1, gone, not gone)
+        path.unlink()
+
+
+@needs_notmuch
+def test_mail_deleted_from_an_archive_is_missed_beside_one_with_its_id(tmp_path: Path) -> None:
+    svc = service(tmp_path)
+    localstore.deliver(svc.nm.mail_dir, "INBOX", eml("Friday", "nas@x"))
+    put(tmp_path / "e" / "Reports" / "a.eml", eml("Monday", "nas@x"))
+    assert importer.run_import(svc, tmp_path / "e").whole
+    [stored] = (svc.nm.mail_dir / "Reports" / "cur").iterdir()
+    stored.unlink()
+    svc.nm.new()
+    report = importer.run_import(svc, tmp_path / "e")
+    assert (report.gone, report.whole) == (1, False), report.to_dict()
 
 
 @needs_notmuch
@@ -1400,6 +1494,46 @@ def test_mail_without_a_usable_message_id_is_recognised(tmp_path: Path) -> None:
         put(tmp_path / "e" / "Inbox" / f"{name}.eml", raw)
     svc.nm.new()
     assert report_of(svc, tmp_path / "e") == (0, 2)
+
+
+@needs_notmuch
+@pytest.mark.parametrize(
+    "head",
+    [
+        "",
+        "Message-ID: abc@x\n",
+        "Message-ID: <>\n",
+        "Message-ID: <Grüße@x>\n",
+        "Message-ID: <a b@x>\n",
+        f"Message-ID: <{'a' * 200}@x>\n",
+        "Date: yesterday\n",
+        "Date: Mon, 1 Jan 2024 24:00:00 +0000\n",
+    ],
+    ids=["none", "bare", "empty", "umlaut", "space", "long", "no date", "odd date"],
+)
+def test_mail_with_an_odd_head_is_not_called_deleted(tmp_path: Path, head: str) -> None:
+    """Two files of one message, neither of which notmuch can be asked for."""
+    svc, src = service(tmp_path), tmp_path / "src"
+    raw = f"From: a@x.test\nTo: me@x.test\nSubject: odd\n{head}\nbody\n".encode()
+    for name in ("1700000001.M1P1.h:2,S", "1700000002.M1P1.h:2,S"):
+        put(src / ".Work" / "cur" / name, raw)
+    (src / "cur").mkdir()
+    first, second = importer.run_import(svc, src), importer.run_import(svc, src)
+    assert len(list(svc.nm.mail_dir.rglob("cur/*"))) == 1
+    assert (first.gone, second.gone, first.whole, second.whole) == (0, 0, True, True)
+
+
+def test_reading_odd_files_takes_no_time(tmp_path: Path) -> None:
+    import gzip
+
+    parts = put(tmp_path / "parts", gzip.compress(b"") * 100_000)
+    start = time.monotonic()
+    with pytest.raises(importer.NotMail):
+        importer.read_message(parts)
+    folded = b"From: a@x\nSubject: x" + b"\n y" * 300_000 + b"\nMessage-ID: <long@x>\n\nbody\n"
+    assert importer.read_message(put(tmp_path / "folded", folded)).raw == folded
+    assert importer.content_of(folded) != importer.content_of(folded.replace(b"long@x", b"l@x"))
+    assert time.monotonic() - start < 2
 
 
 @needs_notmuch
