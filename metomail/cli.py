@@ -4,12 +4,19 @@ account's access token."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import getpass
 import logging
+import socket
 import sys
 
 from metomail import __version__
 from metomail.settings import Settings, resolve_proxies
+
+# Seconds a stop waits for open requests: what Docker gives a container (10)
+# less a moment to close. Sending a large message can need them; cut short, it
+# has left without its copy in Sent, and its sender sends it again.
+GRACE = 8
 
 
 def _serve(settings: Settings) -> int:
@@ -22,7 +29,15 @@ def _serve(settings: Settings) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     app = create_app(settings)
-    uvicorn.run(
+
+    class Server(uvicorn.Server):
+        async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+            # Before uvicorn waits for open requests: an open page's stream
+            # ends only when told.
+            app.state.ctx.begin_stop()
+            await super().shutdown(sockets)
+
+    config = uvicorn.Config(
         app,
         host=settings.host,
         port=settings.port,
@@ -30,8 +45,12 @@ def _serve(settings: Settings) -> int:
         proxy_headers=True,
         forwarded_allow_ips=resolve_proxies(settings.trusted_proxies),
         access_log=False,
+        timeout_graceful_shutdown=GRACE,
     )
-    return 0
+    server = Server(config)
+    with contextlib.suppress(KeyboardInterrupt):
+        server.run()
+    return 0 if server.started else 3  # as uvicorn.run does
 
 
 def _set_password(settings: Settings) -> int:

@@ -623,7 +623,7 @@ def run_pending(
                 kinds[op["op"]] += 1
             except (ImapError, imaplib.IMAP4.error, OSError, ValueError, KeyError) as exc:
                 broken = isinstance(exc, NETWORK_ERRORS) or (
-                    isinstance(exc, ImapError) and exc.kind in ("auth", "network", "tls")
+                    isinstance(exc, ImapError) and exc.kind in ("auth", "limit", "network", "tls")
                 )
                 if broken:
                     log.warning("%s: connection lost, keeping queued changes: %s", account.id, exc)

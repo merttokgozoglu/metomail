@@ -1,5 +1,5 @@
 import type { Account, SyncStatus } from './api'
-import { formatDuration, timeLeft } from './util'
+import { formatDuration, formatMessageDate, timeLeft } from './util'
 
 interface Props {
   status?: SyncStatus
@@ -12,9 +12,23 @@ interface Props {
 const UNTOLD = { step: 0, steps: 0, percent: null, percent_of: '', eta_seconds: null, done: 0, total: 0,
                  downloading: 0, resumes_in: 0 } as const
 
+const folderName = (folder: string) =>
+  folder === 'INBOX' ? 'Inbox' : folder.replace(/^\[(Gmail|Google Mail)\]\//, '')
+
+/** Which folders do not sync, and since when; '' when all do. */
+export function notSyncing(s?: SyncStatus): string {
+  const behind = s?.behind ?? []
+  const said = behind.slice(0, 3).map(b => b.since
+    ? `${folderName(b.folder)} has not synced since ${formatMessageDate('', b.since).full}.`
+    : `${folderName(b.folder)} has never synced.`)
+  const more = behind.length - said.length
+  if (more) said.push(more === 1 ? '1 more folder does not sync.' : `${more} more folders do not sync.`)
+  return said.join(' ')
+}
+
 /** What the sync is doing right now, in words. */
 function activity(s: SyncStatus): string {
-  const folder = s.folder === 'INBOX' ? 'Inbox' : s.folder.replace(/^\[(Gmail|Google Mail)\]\//, '')
+  const folder = folderName(s.folder)
   const counted = `${s.done.toLocaleString()} of ${s.total.toLocaleString()}`
   switch (s.phase) {
     case 'pending': return s.total ? `Sending your changes: ${counted}` : 'Sending your changes'
@@ -73,21 +87,32 @@ export function SyncBanner({ status: told, account, hasMail, onFix }: Props) {
       </div>
     )
   }
-  if (status.state !== 'syncing') return null
+  // Also during a sync, which would otherwise hide it every few minutes.
+  const behind = notSyncing(status)
+  const warning = behind && (
+    <div className="warning-banner" role="status" title={status.error || undefined}>
+      <span aria-hidden="true" className="material-icons-outlined" style={{ fontSize: 18 }}>sync_problem</span>
+      <span>{behind} New mail there does not show here.</span>
+    </div>
+  )
   // Routine background syncs of an established mailbox stay out of the way.
-  if (hasMail && status.pulled < 20 && status.elapsed_seconds < 10) return null
+  const routine = hasMail && status.pulled < 20 && status.elapsed_seconds < 10
+  if (status.state !== 'syncing' || routine) return warning || null
 
   return (
-    <div className="sync-progress">
-      <div className={`sync-bar ${status.phase === 'rate-limited' ? 'rate-limited' : 'active'}`} role="progressbar"
-           aria-label="Sync" aria-valuemin={0} aria-valuemax={100} aria-valuenow={status.percent ?? undefined}>
-        <div className="sync-bar-fill" style={status.percent === null ? undefined : { width: `${status.percent}%` }} />
+    <>
+      {warning}
+      <div className="sync-progress">
+        <div className={`sync-bar ${status.phase === 'rate-limited' ? 'rate-limited' : 'active'}`} role="progressbar"
+             aria-label="Sync" aria-valuemin={0} aria-valuemax={100} aria-valuenow={status.percent ?? undefined}>
+          <div className="sync-bar-fill" style={status.percent === null ? undefined : { width: `${status.percent}%` }} />
+        </div>
+        <div className="sync-status-text">
+          <span>{status.step > 0 && `Step ${status.step} of ${status.steps} · `}{activity(status)}</span>
+          <span className="sync-percent">{outlook(status)}</span>
+        </div>
+        <div className="sr-only" role="status">{announcement(status)}</div>
       </div>
-      <div className="sync-status-text">
-        <span>{status.step > 0 && `Step ${status.step} of ${status.steps} · `}{activity(status)}</span>
-        <span className="sync-percent">{outlook(status)}</span>
-      </div>
-      <div className="sr-only" role="status">{announcement(status)}</div>
-    </div>
+    </>
   )
 }

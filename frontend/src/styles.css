@@ -1418,6 +1418,16 @@ html, body, #root {
   animation: slide-down 0.2s ease;
 }
 
+.warning-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  background: color-mix(in srgb, var(--warning) 18%, transparent);
+  font-size: 13px;
+  flex-shrink: 0;
+}
+
 .error-banner-close {
   margin-left: auto;
   opacity: 0.7;

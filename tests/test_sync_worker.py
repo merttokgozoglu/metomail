@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -117,6 +119,22 @@ def test_stop_kills_a_running_mbsync(worker: sync.AccountWorker) -> None:
     worker._proc = proc
     assert worker.stop(timeout=5)
     assert proc.poll() is not None
+
+
+def test_an_mbsync_that_starts_as_the_worker_is_told_to_stop_ends_too(
+    worker: sync.AccountWorker,
+) -> None:
+    worker.end()  # which finds no mbsync yet
+    proc = subprocess.Popen(["sleep", "30"])
+    worker._track(proc)
+    assert proc.wait(timeout=5) == -signal.SIGTERM
+
+
+def test_no_worker_starts_once_the_server_stops(worker: sync.AccountWorker) -> None:
+    engine = sync.SyncEngine(interval=0)
+    engine.end()
+    late = engine.ensure(worker.svc)  # a request that is still running adds an account
+    assert late._thread is None
 
 
 def test_an_outage_does_not_use_up_attempts(
@@ -536,3 +554,38 @@ def test_while_the_server_wants_a_pause_no_percentage_is_shown(
     assert (at["percent"], at["eta_seconds"]) == (None, None)
     assert at["resumes_in"] >= sync.AdaptiveRate.INITIAL_BACKOFF
     assert worker.status.state == "idle"
+
+
+def test_the_status_says_since_when_a_folder_has_not_synced(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
+) -> None:
+    """ "Will retry" hid a folder that stood still for five months (live, 2027-01-01)."""
+    mail_dir = worker.svc.nm.mail_dir
+    for name in ("INBOX", "Spam", "Young"):
+        (mail_dir / name / "cur").mkdir(parents=True)
+    state = mail_dir / "Spam" / mbsync.STATE
+    state.touch()
+    os.utime(state, (1000, 1000))
+
+    def refused(*names: str):
+        def run(config, group, on_event, timeout=0, ops=(), on_start=None):
+            for name in names:
+                path = mail_dir / name / mbsync.STATE
+                on_event(mbsync.parse_line(f"Error: malformed sync state entry at {path}:1"))
+            return 1 if names else 0
+
+        return run
+
+    def behind(*names: str) -> dict[str, float]:
+        monkeypatch.setattr(mbsync, "run", refused(*names))
+        worker.sync()
+        return {b["folder"]: b["since"] for b in worker.status.to_dict()["behind"]}
+
+    # Broken before the first sync that looks: when mbsync last wrote to it.
+    # One that it never wrote to has never synced.
+    assert behind("Spam", "Young") == {"Spam": 1000, "Young": 0}
+    assert behind("Spam") == {"Spam": 1000}
+    began = time.time()
+    assert behind() == {} and worker.status.error == ""
+    # Broken since: when it last went well.
+    assert began <= behind("Spam")["Spam"] <= time.time()

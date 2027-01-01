@@ -16,6 +16,10 @@ clock has to do.
 The percentage follows from the time left: it is the share of the whole time
 that has passed.
 
+A large folder is usually quick, because the server only tells what has changed
+(lists.py), and once a day takes its whole time. What each way takes is kept
+apart, under "quick" and "folders".
+
 ``percent_of`` says what the answer is about: the whole ``sync`` once an earlier
 one has shown what to expect; during a first download, when nobody knows yet
 what the other folders hold, only the ``folder`` that comes down, or the
@@ -65,6 +69,9 @@ class _Folder:
     arrived_at: float = 0.0
 
 
+_KINDS = ("folders", "quick")
+
+
 def _mean(old: float | None, new: float) -> float:
     return new if old is None else (old + new) / 2
 
@@ -85,6 +92,7 @@ class Progress:
         self._first = first
         self._folder: _Folder | None = None
         self._seen: dict[str, dict[str, float]] = {}
+        self._quick = set(memory.get("quick") or {})  # as the last time
         self._done = self._total = 0
         self._came, self._coming = 0, 0.0  # messages downloaded, and the seconds
         self._top = 0.0
@@ -130,6 +138,18 @@ class Progress:
         """The server cut the round off, and wants a pause before the next."""
         with self._lock:
             self._waiting = True
+
+    def quick(self, folders: set[str]) -> None:
+        """The folders whose lists will not be waited for in the next round."""
+        with self._lock:
+            if folders != self._quick:
+                self._quick, self._top = set(folders), 0.0
+
+    def whole(self, folder: str) -> None:
+        """The whole list of one of them comes from the server after all."""
+        with self._lock:
+            if folder in self._quick:
+                self._quick, self._top = self._quick - {folder}, 0.0
 
     def reads(self, read: Callable[[], int | None]) -> None:
         with self._lock:
@@ -211,10 +231,21 @@ class Progress:
                     folders[name] = {k: v for k, v in folders[name].items() if k != "messages"}
                     if "messages" in old:
                         folders[name]["messages"] = old["messages"]
+            whole_list, quick = {}, {}
+            for name, seen in folders.items():
+                # Only the folders of this sync: others are gone.
+                last = {kind: (self._memory.get(kind) or {}).get(name) for kind in _KINDS}
+                last["quick" if name in self._quick else "folders"] = seen
+                if last["folders"]:
+                    whole_list[name] = {**last["folders"]}
+                    if "messages" in seen:
+                        whole_list[name]["messages"] = seen["messages"]
+                if last["quick"]:
+                    quick[name] = last["quick"]
             return {
                 "steps": {**(self._memory.get("steps") or {}), **self._took},
-                # Only the folders of this sync: others are gone.
-                "folders": folders,
+                "folders": whole_list,
+                **({"quick": quick} if quick else {}),
                 **{k: v for k, v in self._memory.items() if k in ("per_change", "per_message")},
             }
 
@@ -262,6 +293,9 @@ class Progress:
 
     def _known(self, folder: str) -> dict[str, float]:
         known: dict[str, float] = (self._memory.get("folders") or {}).get(folder) or {}
+        if folder in self._quick:
+            quick = (self._memory.get("quick") or {}).get(folder) or {}
+            return {**quick, **{k: v for k, v in known.items() if k == "messages"}}
         return known
 
     def _per_message(self) -> float:

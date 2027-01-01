@@ -213,6 +213,9 @@ class Accounts:
     def mbsyncrc(self, account_id: str) -> Path:
         return self.dir(account_id) / "mbsyncrc"
 
+    def lists_dir(self, account_id: str) -> Path:
+        return self.dir(account_id) / "lists"
+
     def password_file(self, account_id: str, kind: Literal["imap", "smtp"] = "imap") -> Path:
         return self.dir(account_id) / f"{kind}-password"
 
@@ -328,7 +331,8 @@ class Accounts:
         path = self.password_file(account_id, kind)
         if kind == "smtp" and not path.exists():
             path = self.password_file(account_id, "imap")
-        return path.read_text()
+        # A newline at the end of a file written by hand: mbsync drops it too.
+        return path.read_text().rstrip("\n")
 
     def credential(self, account: Account, kind: Literal["imap", "smtp"] = "imap") -> Credential:
         """What to sign in with. For OAuth, an access token refreshed if it is about
@@ -391,6 +395,7 @@ class Accounts:
             self.store.delete_meta(f"partial:{account_id}")
             self.store.delete_meta(f"fetched:{account_id}")
             self.store.delete_meta(f"pace:{account_id}")
+            self.store.delete_meta(f"behind:{account_id}")
 
     # Beside kept mail of a removed account: whose it was. An account of
     # another kind must not take it over: an old archive would be uploaded to

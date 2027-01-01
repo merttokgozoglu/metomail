@@ -33,6 +33,7 @@ class AppContext:
         self.engine = SyncEngine(settings.sync_interval)
         self.translator = Translator.from_env()
         self.start_sync = start_sync
+        self.stopping = False  # the server is about to stop: streams end
         self.oauth_flows = Flows()
         self.imports = ImportJobs()
         self._services: dict[str, AccountService] = {}
@@ -64,7 +65,15 @@ class AppContext:
                         (path / name).unlink()
                         log.warning("Removed %s of the deleted account %s", name, path.name)
 
+    def begin_stop(self) -> None:
+        """The server is about to stop. End what would keep it waiting, and
+        every running mbsync: if a request takes longer than the time there
+        is, stop() is never reached."""
+        self.stopping = True
+        self.engine.end()
+
     def stop(self) -> None:
+        self.begin_stop()
         self.imports.stop()
         self.engine.stop()
         self.store.close()

@@ -37,6 +37,8 @@ export interface SyncStatus {
   downloading: number
   /** Seconds until a wait that the server asked for ends. */
   resumes_in: number
+  /** Folders that do not sync, and when each last did (0: never). Absent from an older server. */
+  behind?: { folder: string; since: number }[]
 }
 
 export interface Account {

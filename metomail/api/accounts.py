@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 import logging
+import shutil
 from collections.abc import AsyncIterator
 from typing import Any, Literal
 
@@ -279,6 +280,8 @@ def update_account(account_id: str, body: UpdateBody, request: Request) -> dict[
         state = {"error": "the mail server was changed, and has not synced yet", "folders": None}
         ctx.store.set_meta(f"partial:{account_id}", json.dumps(state))
         ctx.store.delete_meta(f"pace:{account_id}")
+        shutil.rmtree(ctx.accounts.lists_dir(account_id), ignore_errors=True)
+        ctx.store.delete_meta(f"behind:{account_id}")
         why = "The mail server was changed since. Import again."
         not_whole(service_of(request, account_id), why)
     write_notmuch_config(account, ctx.accounts)
@@ -344,7 +347,8 @@ async def sync_stream(request: Request) -> StreamingResponse:
     """Server-sent events with every account's sync status whenever it changes.
 
     Ends when its session does (sign-out, a new password): the stream outlived
-    them before (robustness audit).
+    them before (robustness audit). Ends when the server stops, too, which
+    waits for open requests.
     """
     ctx = ctx_of(request)
     token = request.cookies.get(SESSION_COOKIE)
@@ -353,7 +357,7 @@ async def sync_stream(request: Request) -> StreamingResponse:
         last = ""
         quiet = 0
         ticks = 0
-        while not await request.is_disconnected():
+        while not ctx.stopping and not await request.is_disconnected():
             ticks += 1
             if (
                 ctx.auth.enabled

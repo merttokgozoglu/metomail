@@ -438,6 +438,84 @@ def test_the_first_labels_are_counted_but_not_what_follows() -> None:
     assert (at["percent"], at["eta_seconds"]) == (None, None)
 
 
+def _quick(s: Sync, memory: dict, seconds: float = 2) -> dict:
+    """A sync in which All Mail's list did not have to be waited for."""
+    s.start(memory)
+    s.progress.quick({ALL})
+    s.small()
+    s.ask()
+    s.go_on(seconds, 1)
+    return s.end()
+
+
+def test_a_list_that_is_not_waited_for_is_measured_by_others_like_it() -> None:
+    s = Sync()
+    memory = _quick(s, s.whole(None, seconds=170))
+    s.start(memory)
+    at = s.progress.snapshot()
+    assert at["eta_seconds"] <= 15, "the last sync was quick, and so will this one be"
+    assert memory["folders"][ALL]["list"] == 170, "what the whole list takes is still known"
+    # It is not, after all: the day is over.
+    s.progress.quick(set())
+    s.small()
+    s.ask()
+    at = s.go_on(17, 0.1)
+    assert at["percent"] <= 20
+    assert 145 <= at["eta_seconds"] <= 170
+    s.go_on(153, 0.9)
+    memory = s.end()
+    assert memory["folders"][ALL]["list"] == 170
+    assert memory["quick"][ALL]["list"] == 2
+
+
+def test_the_first_list_that_is_not_waited_for_promises_nothing_wrong() -> None:
+    s = Sync()
+    memory = s.whole(None, seconds=170)
+    s.start(memory)
+    assert s.progress.snapshot()["eta_seconds"] > 150
+    s.progress.quick({ALL})
+    assert s.progress.snapshot()["eta_seconds"] <= 15
+    s.small()
+    s.ask()
+    at = s.go_on(1, 0.5)
+    assert at["total"] == 451_285
+    assert at["downloading"] == 0
+
+
+def test_a_whole_list_that_nobody_expected_is_not_taken_for_a_quick_one() -> None:
+    s = Sync()
+    memory = _quick(s, s.whole(None, seconds=170))
+    s.start(memory)
+    s.progress.quick({ALL})
+    s.small()
+    s.ask()
+    s.go_on(1, 0)
+    s.progress.whole(ALL)
+    s.progress.whole("Archive")  # one that was not expected to be quick
+    at = s.go_on(16, 0.1)
+    assert at["percent"] <= 20
+    assert 145 <= at["eta_seconds"] <= 170
+    s.go_on(153, 0.9)
+    memory = s.end()
+    assert memory["folders"][ALL]["list"] == 170
+    assert memory["quick"][ALL]["list"] == 2
+
+
+def test_new_mail_is_counted_from_what_the_server_had_last_time_either_way() -> None:
+    s = Sync()
+    memory = s.whole(None, seconds=170)
+    s.start(memory)
+    s.progress.quick({ALL})
+    s.ask()
+    s.go_on(1, 1)
+    s.progress.far(451_285 + 300)
+    s.progress.pulling()
+    assert s.progress.snapshot()["downloading"] == 300
+    memory = s.progress.finish(True)
+    assert memory is not None
+    assert memory["folders"][ALL]["messages"] == 451_585
+
+
 def test_a_folder_that_is_gone_is_forgotten() -> None:
     s = Sync()
     memory = s.whole(s.whole(None))

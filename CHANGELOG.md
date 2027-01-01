@@ -4,6 +4,40 @@ All notable changes to metomail are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.7.0] - 2027-01-01
+
+### Changed
+
+- **A sync of a large mailbox takes seconds instead of minutes.** mbsync asks
+  for the flags of every message in a folder with every sync, and Gmail needs
+  two minutes to list 445,000 of them. metomail now keeps that list, asks the
+  server only which flags have changed and which messages there are, and hands
+  mbsync the result. Once a day the server still gives the whole list, and the
+  log says how it differs from the one that was kept. This is for folders whose
+  list takes five seconds or more, on servers that number their changes
+  (CONDSTORE: Gmail, iCloud, Fastmail, Dovecot and others). The first sync
+  after this update still takes its time.
+
+### Fixed
+
+- **A folder no longer stops syncing for good after a power loss.** A crash can
+  leave NUL bytes or half a line at the end of mbsync's journal for a folder,
+  and mbsync then refused that folder with every sync. metomail now cuts that
+  end off, says so in its log, and mbsync goes on from there. With isync 1.4
+  (Ubuntu 24.04) it leaves the journal alone when a message could then arrive
+  or be uploaded twice; the Docker image has isync 1.5, which keeps what it
+  needs to prevent that.
+- **The page names a folder that does not sync, and since when**, above the
+  list, at the account and in Settings. It said "Some messages could not be
+  synced; will retry", also of a folder that had stood still for months.
+- **A server that is full is no longer reported as a wrong password** when you
+  add or change an account. If it turns the sign-in away for too many
+  connections, or only for now, the form says so.
+- **The server stops at once while a page is open.** It waited for the page,
+  until Docker killed it after ten seconds, and a running mbsync with it. Now
+  it ends mbsync itself and is gone in about a second. A message that is being
+  sent has up to eight seconds to get through.
+
 ## [1.6.0] - 2027-01-01
 
 ### Added

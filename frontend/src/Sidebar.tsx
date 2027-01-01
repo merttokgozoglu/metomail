@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import type { Account, Sidebar as SidebarData, SidebarLabel, SyncStatus } from './api'
+import { notSyncing } from './SyncProgress'
 import { avatarColor } from './util'
 
 const MAX_LABELS = 12
@@ -173,7 +174,9 @@ export function StatusDot({ status }: { status?: SyncStatus }) {
   }
   if (status.state === 'syncing') return <span className="status-dot syncing" title="Syncing" />
   if (status.error_kind === 'partial' && status.error) {
-    return <span className="status-dot warning" role="img" aria-label={status.error} title={status.error}>!</span>
+    const behind = notSyncing(status)
+    return <span className="status-dot warning" role="img" aria-label={behind || status.error}
+                 title={behind ? `${behind}\n${status.error}` : status.error}>!</span>
   }
   return null
 }

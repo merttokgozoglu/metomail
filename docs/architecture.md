@@ -11,9 +11,27 @@ synchronisation and `notmuch` for indexing and search.
    It regenerates the account's `mbsyncrc` and `notmuch-config`, applies
    queued local changes, runs `mbsync` (pipelining adapts to the server's rate
    limits), indexes new mail with `notmuch new`, and reconciles tags.
-   Nearly all of that time mbsync waits for the list of a large folder's
-   messages and says nothing. `progress.py` measures the bytes it has read
-   against the account's last sync, for the percentage and the time left.
+   `progress.py` measures the bytes mbsync has read against the account's
+   last sync, for the percentage and the time left.
+   mbsync asks for the UID and flags of every message in a folder each time,
+   which takes minutes for a large one. `lists.py` keeps that list, and
+   before mbsync runs, asks the server for the flags that have changed
+   (CONDSTORE). mbsync then connects through `relay.py` (its `Tunnel`), which
+   passes everything on and answers only that question: it asks the server in
+   the same session for the UIDs of all messages there are, and gives mbsync
+   a line for each. mbsync's own rules for flags and deletions stay as they
+   are. It deletes the local copy of a message that is not in the list, so
+   which messages there are is never concluded from an older list. When their
+   number is not the folder's, or one goes meanwhile, mbsync's question goes
+   to the server as it is; so it does once a day, to compare. Should the relay
+   fail, the same sync runs again without it. All this is for folders whose
+   list takes five seconds or more.
+   A crash or a power loss can leave NUL bytes or half a line at the end of a
+   folder's `.mbsyncstate.journal`, which mbsync then refuses for good.
+   `mbsync_journal.py` cuts that end off before mbsync runs, so that mbsync
+   recovers, unless the folder could then get a message twice. A folder that
+   mbsync refuses all the same is named on the page, with the time it last
+   synced.
 2. **Read.** API requests run `notmuch search` / `notmuch show` against the
    account's own database. Gmail syntax is translated by
    `metomail/query.py`, a tokenizer rather than a pile of regexes, so
@@ -167,6 +185,9 @@ never the session, settings or "delete forever".
 | `imap.py` | connecting, probing folder roles, server-side moves and deletes |
 | `providers.py` | presets for well-known providers |
 | `mbsync.py` | generated mbsync config, running mbsync |
+| `mbsync_journal.py` | mending mbsync's journal after a crash |
+| `lists.py` | what a large folder has on the server, kept between syncs |
+| `relay.py` | between mbsync and the server: answers with those lists |
 | `maildir.py` | notmuch config, folder-derived tags |
 | `sync.py` | per-account workers |
 | `progress.py` | how far a sync is and how long it will still take |

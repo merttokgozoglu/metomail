@@ -188,6 +188,13 @@ describe('StatusDot', () => {
     render(<StatusDot status={status({ error, error_kind: 'partial' })} />)
     expect(screen.getByRole('img', { name: error }).className).toContain('warning')
   })
+  it('names a folder that does not sync, and since when', () => {
+    const since = new Date(2026, 6, 27, 14, 5).getTime() / 1000
+    const error = 'Some messages could not be synced; will retry.'
+    render(<StatusDot status={status({ error, error_kind: 'partial', behind: [{ folder: 'Spam', since }] })} />)
+    const dot = screen.getByRole('img', { name: /^Spam has not synced since .*27.*2026/ })
+    expect(dot.title).toContain(error)
+  })
   it('shows failures as errors and a clean idle as nothing', () => {
     render(<StatusDot status={status({ state: 'error', error: 'Cannot resolve server', error_kind: 'server' })} />)
     expect(screen.getByRole('img', { name: /Sync failed: Cannot resolve server/ }).className).toContain('error')
@@ -244,6 +251,24 @@ describe('SyncBanner', () => {
     expect(screen.getByRole('status').textContent).toBe('Sync, step 1 of 3: Sending your changes')
     says({ phase: 'uploading', step: 4, steps: 4, done: 100, total: 3400 })
     expect(screen.getByRole('status').textContent).toBe('Sync, step 4 of 4: Uploading imported messages')
+  })
+  it('keeps saying which folders do not sync, which "will retry" hid for five months', () => {
+    const since = new Date(2026, 6, 27, 14, 5).getTime() / 1000
+    const show = (over: Partial<SyncStatus>) => {
+      cleanup()
+      render(<SyncBanner status={status({ error: 'why', error_kind: 'partial', ...over })}
+                         account={account} hasMail onFix={() => {}} />)
+      return screen.getByText(/New mail there does not show here/)
+    }
+    const spam = { folder: '[Gmail]/Spam', since }
+    for (const over of [{}, { state: 'syncing', elapsed_seconds: 2 }, { state: 'syncing', elapsed_seconds: 60 }] as const) {
+      expect(show({ ...over, behind: [spam] }).textContent).toMatch(/^Spam has not synced since .*27.*2026/)
+    }
+    expect(screen.getByRole('progressbar')).toBeTruthy() // beside it, in a long sync
+    expect(show({ behind: [spam, { folder: 'INBOX', since: 0 }] }).textContent).toContain('Inbox has never synced.')
+    const five = ['A', 'B', 'C', 'D', 'E'].map(folder => ({ folder, since }))
+    expect(show({ behind: five }).textContent).toContain('2 more folders do not sync.')
+    expect(show({ behind: five.slice(1) }).textContent).toContain('1 more folder does not sync.')
   })
   it('survives a server from before it, which says nothing of steps', () => {
     const { step, steps, percent, percent_of, eta_seconds, done, total, downloading, resumes_in, ...old } =

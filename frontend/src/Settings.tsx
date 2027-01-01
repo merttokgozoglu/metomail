@@ -5,6 +5,7 @@ import type {
 } from './api'
 import { ServerFields, useRevealed } from './AccountForm'
 import { GoogleClientSetup, GoogleSignInButton } from './GoogleSignIn'
+import { notSyncing } from './SyncProgress'
 import { LANGUAGE_CODES, formatListDate, languageName } from './util'
 
 export type SettingsTab = 'general' | 'accounts' | 'images' | 'security' | 'agents'
@@ -174,7 +175,7 @@ function Accounts({ accounts, onAccountsChanged, onAddAccount }: Props) {
             <span className="grow">
               <strong>{a.email}</strong>
               <span className="muted small"> · {a.imap?.host ?? 'local archive'}{a.status?.state === 'error' ? ' · sync failing'
-                : a.status?.error_kind === 'partial' ? ' · some messages not syncing' : ''}</span>
+                : a.status?.error_kind === 'partial' ? ` · ${notSyncing(a.status) || 'some messages not syncing'}` : ''}</span>
             </span>
             <span aria-hidden="true" className="material-icons-outlined">{editing === a.id ? 'expand_less' : 'expand_more'}</span>
           </button>

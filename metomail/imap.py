@@ -151,12 +151,18 @@ NAME_HINTS: dict[str, tuple[str, ...]] = {
 _LIST_RE = re.compile(rb'^\((?P<flags>[^)]*)\) (?P<sep>"(?:[^"\\]|\\.)*"|NIL) (?P<name>.*)$')
 
 
+_LIMIT = re.compile(
+    r"\[(?:LIMIT|OVERQUOTA|UNAVAILABLE|INUSE|THROTTLED)\]|too many|throttl|\bexceeded\b",
+    re.IGNORECASE,
+)
+
+
 class ImapError(Exception):
     """A failure with a message fit to show the user."""
 
     def __init__(self, message: str, kind: str = "error"):
         super().__init__(message)
-        self.kind = kind  # auth | network | tls | protocol | error
+        self.kind = kind  # auth | limit | network | tls | protocol | error
 
 
 # --- modified UTF-7 (RFC 3501 §5.1.3) ---------------------------------------
@@ -260,6 +266,11 @@ def connect(server: Server, password: str | Credential, timeout: int = TIMEOUT) 
         with contextlib.suppress(Exception):
             conn.logout()
         text = str(exc)
+        if _LIMIT.search(text):
+            # No word about the password: too many connections, or too much.
+            raise ImapError(
+                f"The server does not let us in right now: {server_text(exc)}", "limit"
+            ) from exc
         if isinstance(credential, Bearer):
             raise ImapError(
                 "The server refused the sign-in token. Sign in with Google again; if that "

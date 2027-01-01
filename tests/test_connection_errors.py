@@ -8,6 +8,7 @@ by server", "[Errno -2] Name or service not known", or a 20-second
 
 from __future__ import annotations
 
+import imaplib
 import smtplib
 import socket
 import ssl
@@ -20,7 +21,7 @@ from fastapi.testclient import TestClient
 
 from metomail import smtp
 from metomail.accounts import Server
-from metomail.imap import ImapError
+from metomail.imap import ImapError, connect
 from metomail.providers import explain
 
 
@@ -173,3 +174,38 @@ def test_a_refused_port_and_an_auth_failure() -> None:
     assert "refused the connection: nothing answers on port 994" in message
     # Wrong passwords keep the server's own words.
     assert explain(server, "imap", ImapError("Login failed. ...", "auth")) is None
+
+
+@pytest.mark.parametrize(
+    ("said", "kind"),
+    [
+        ("[LIMIT] Maximum number of connections from user+IP exceeded", "limit"),
+        ("[ALERT] Too many simultaneous connections. (Failure)", "limit"),
+        ("[UNAVAILABLE] Temporary authentication failure", "limit"),
+        ("[AUTHENTICATIONFAILED] Invalid credentials (Failure)", "auth"),
+        ("LOGIN failed", "auth"),
+    ],
+)
+def test_too_many_connections_are_no_wrong_password(
+    monkeypatch: pytest.MonkeyPatch, said: str, kind: str
+) -> None:
+    class Refusing:
+        capabilities = ("IMAP4REV1",)
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def login(self, user: str, password: str) -> None:
+            raise imaplib.IMAP4.error(said.encode())
+
+        def logout(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        "metomail.imap.imaplib.IMAP4",
+        type("IMAP4", (Refusing,), {"error": imaplib.IMAP4.error, "abort": imaplib.IMAP4.abort}),
+    )
+    with pytest.raises(ImapError) as caught:
+        connect(Server("mail.example.test", 143, "none", "me"), "secret")
+    assert caught.value.kind == kind
+    assert said in str(caught.value)

@@ -7,11 +7,12 @@ one sync:
 1. regenerate the mbsync and notmuch configs from the account record;
 2. apply queued changes on the server (moves, deletions, Gmail labels, Sent
    copies), through IMAP, before mbsync sees anything;
-3. run mbsync, adapting its pipeline depth to the server's rate limits (AIMD):
-   once if all goes well, again after a failure that still brought mail or
-   while imported messages wait for upload, and during a first download until
-   nothing is left, indexing new mail as it lands so that it is usable before
-   it finishes;
+3. bring the lists of large folders up to date (lists.py), so that mbsync
+   need not wait for them, and run mbsync, adapting its pipeline depth to the
+   server's rate limits (AIMD): once if all goes well, again after a failure
+   that still brought mail or while imported messages wait for upload, and
+   during a first download until nothing is left, indexing new mail as it lands
+   so that it is usable before it finishes;
 4. index, and bring folder-derived tags in line with the files (skipped
    while changes are still queued, so it cannot undo them);
 5. for Gmail, import label changes;
@@ -24,22 +25,24 @@ the Maildir itself, indexes again and reconciles tags.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import imaplib
 import json
 import logging
+import socket
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from metomail import mbsync, progress
+from metomail import lists, mbsync, mbsync_journal, progress, relay
 from metomail.actions import run_pending
 from metomail.gmail import begin_first_download, retire_inbox_mirror
-from metomail.imap import ImapError, folder_prefix
+from metomail.imap import SEARCH_TIMEOUT, ImapError, connect, folder_prefix, socket_timeout
 from metomail.localstore import (
     FilesBusy,
     Spelling,
@@ -113,6 +116,8 @@ class SyncStatus:
     rate_limited: bool = False
     pending: int = 0
     resume_at: float = 0.0  # when a wait that the server asked for ends
+    # Folders that mbsync refuses, and when each last synced (0: never).
+    behind: list[dict[str, Any]] = field(default_factory=list)
     progress: progress.Progress = field(default_factory=progress.Progress)
     extra: dict[str, Any] = field(default_factory=dict)
 
@@ -131,6 +136,7 @@ class SyncStatus:
             "rate_limited": self.rate_limited,
             "pending": self.pending,
             "resumes_in": max(0, round(self.resume_at - time.time())),
+            "behind": self.behind,
             **self.progress.snapshot(),
         }
 
@@ -176,6 +182,8 @@ class AccountWorker:
     MAX_RUN_SECONDS = 6 * 3600
     INDEX_EVERY = 30
     FAILED_SYNCS = 3  # syncs that pull nothing and fail, which end a first download
+    GAVE_UP = 3  # times that the relay gave up in a row, after which it rests
+    REST = 24 * 3600
 
     def __init__(self, svc: AccountService, interval: int):
         self.svc = svc
@@ -190,6 +198,12 @@ class AccountWorker:
         # What mbsync could not sync: folders by name, or something else.
         self._broken: set[str] = set()
         self._elsewhere = False
+        self._refused: set[str] = set()  # folders, in the last pass
+        self._left_alone: set[Path] = set()  # broken journals, already logged
+        self._gave_up = 0  # times in a row that the relay did
+        # Folders to sync without it, by server_id and name: until when.
+        self._directly: dict[tuple[str, str], float] = {}
+        self._asks: imaplib.IMAP4 | None = None  # the connection of _bring_lists
         self._thread: threading.Thread | None = None
         self._proc: subprocess.Popen[str] | None = None
         self.rate = AdaptiveRate(svc.accounts.dir(svc.account.id) / "rate.json")
@@ -206,6 +220,20 @@ class AccountWorker:
         if run_now:
             self.kick()
 
+    def end(self) -> None:
+        """Ask the worker to stop and a running mbsync to end, without waiting."""
+        self._stop.set()
+        self._wake.set()
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+        asks = self._asks
+        if asks is not None:
+            # It may be waiting for an answer, for up to SEARCH_TIMEOUT. Not
+            # SSLSocket's own shutdown(), which is for the thread that reads.
+            with contextlib.suppress(OSError):
+                socket.socket.shutdown(asks.sock, socket.SHUT_RDWR)
+
     def stop(self, timeout: float = 30) -> bool:
         """Stop the worker, killing a running mbsync. True once it has exited.
 
@@ -213,11 +241,9 @@ class AccountWorker:
         running mbsync while its sync state survives, the missing files look
         like deletions and are expunged on the server.
         """
-        self._stop.set()
-        self._wake.set()
+        self.end()
         proc = self._proc
         if proc is not None and proc.poll() is None:
-            proc.terminate()
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -306,6 +332,8 @@ class AccountWorker:
                     st.error = ""
                 if self.svc.account is account:  # and not meanwhile at another server
                     self._note_state(st.error, settled, began, sent)
+                    if settled or self._caught_up:
+                        self._note_behind(sent)
                     if self._caught_up and not another:
                         self._upload_imports(offered)
                 # Asked again: an upload can take minutes.
@@ -384,6 +412,24 @@ class AccountWorker:
             store.set_meta(f"partial:{account_id}", json.dumps(state))
         elif settled:
             store.delete_meta(f"partial:{account_id}")
+
+    def _note_behind(self, sent: float) -> None:
+        """Since when each folder that mbsync refuses has not synced, for the
+        page: "will retry" alone hid one that stood still for five months."""
+        store, account = self.svc.store, self.svc.account
+        mail_dir = self.svc.nm.mail_dir
+        before = store.get_json(f"behind:{account.id}", {})
+        since = {}
+        for folder in sorted(self._refused):
+            changed = mbsync.state_changed(mail_dir / folder)
+            # Good until the sync before this one. Without a record of that,
+            # what mbsync wrote last: it writes nothing when nothing is new.
+            last = before.get("synced", changed) if changed else 0
+            since[folder] = before.get("folders", {}).get(folder, last)
+        store.set_json(f"behind:{account.id}", {"synced": sent, "folders": since})
+        self.status.behind = [
+            {"folder": mbsync.display_name(account, f), "since": t} for f, t in since.items()
+        ]
 
     def _learn_prefix(self) -> None:
         """Ask the server once, for an account from before 1.4.2, what it puts
@@ -489,15 +535,25 @@ class AccountWorker:
         """
         st = self.status
         deadline = time.time() + self.MAX_RUN_SECONDS
-        waiting = mbsync.newcomers(self.svc.account, self.svc.nm.mail_dir)
+        mail_dir = self.svc.nm.mail_dir
+        waiting = mbsync.newcomers(self.svc.account, mail_dir)
+        directly = self._downloading  # without the relay
         while time.time() < deadline and not self._stop.is_set():
             # Re-read each pass: switching between a password and Google sign-in
             # replaces the service (and deletes the old credential) mid-sync.
             account = self.svc.account
             self._check_credential()
-            config = mbsync.write_config(account, self.svc.accounts, self.rate.depth, waiting)
             st.phase = "mbsync"
             st.progress.round()
+            asked = time.time()
+            listed = {} if directly else self._bring_lists()
+            st.progress.quick({name for name, whole in listed.items() if not whole})
+            config = mbsync.write_config(
+                account, self.svc.accounts, self.rate.depth, waiting, asked if listed else None
+            )
+            mailboxes = {mbsync.server_folder(account, name): name for name in listed}
+            started, gave_up = not listed, ""
+            broken_before = set(self._broken), self._elsewhere
             pulled_before = st.pulled
             limited = False
             auth_error = ""
@@ -505,12 +561,17 @@ class AccountWorker:
             credential_error = False
             connect_error = ""
             first_error = ""
+            self._refused = set()
             remote = 0
             pulled = _PassCount(st)
 
-            def on_event(ev: mbsync.Event, pulled: _PassCount = pulled) -> None:
+            def on_event(
+                ev: mbsync.Event,
+                pulled: _PassCount = pulled,
+                mailboxes: dict[str, str] = mailboxes,
+            ) -> None:
                 nonlocal limited, auth_error, sasl_missing, credential_error, remote
-                nonlocal connect_error, first_error
+                nonlocal connect_error, first_error, started, gave_up
                 if ev.kind == "rate_limit":
                     limited = True
                 elif ev.kind == "auth_error":
@@ -523,6 +584,8 @@ class AccountWorker:
                     connect_error = connect_error or ev.value
                 elif ev.kind == "error":
                     first_error = first_error or ev.value
+                    if refused := mbsync.refused_folder(ev.value, mail_dir):
+                        self._refused.add(refused)
                     folder = mbsync.failed_folder(ev.value)
                     if folder:
                         self._broken.add(folder)
@@ -543,7 +606,18 @@ class AccountWorker:
                     st.remote_total = max(st.remote_total, remote)
                 elif ev.kind == "pulled":
                     pulled.reported(ev.count)
+                elif ev.kind == "relay":
+                    started = True
+                    if ev.value.startswith(relay.GAVE_UP):
+                        gave_up = ev.value.removeprefix(relay.GAVE_UP)
+                    elif ev.value != relay.STARTED:
+                        mailbox, _, what = ev.value.rpartition(f": {relay.WHOLE}")
+                        if what and mailbox in mailboxes:
+                            st.progress.whole(mailboxes[mailbox])
+                        level = logging.INFO if "whole list" in ev.value else logging.DEBUG
+                        log.log(level, "%s: %s", self.svc.account.id, ev.value)
 
+            mbsync_journal.mend(mail_dir, self._left_alone)
             code = self._run_indexing(
                 functools.partial(mbsync.run, config, account.id, on_event, on_start=self._track),
                 pulled.indexed,
@@ -559,6 +633,17 @@ class AccountWorker:
                 raise SyncFailed(
                     "mbsync could not get this account's password or sign-in token; will try again."
                 )
+            if code not in (0, 1) or not started or connect_error:
+                gave_up = gave_up or connect_error or f"mbsync exited with status {code}"
+            if listed and gave_up and code != 0 and not limited and not self._stop.is_set():
+                # Once more, as if there were no relay.
+                log.warning("%s: syncs without the relay: %s", account.id, gave_up)
+                self._broken, self._elsewhere = broken_before
+                directly = True
+                self._in_vain(listed)
+                continue
+            if listed:
+                self._gave_up = 0
             if connect_error and code != 0:
                 # mbsync exits 1 for these too; that is no partial sync.
                 raise SyncFailed(f"Cannot reach {account.server.host}: {connect_error}")
@@ -597,8 +682,99 @@ class AccountWorker:
             self._index_incrementally()
         return False  # out of time, or stopping
 
+    def _rest(self, folders: Iterable[str]) -> None:
+        """Sync these without the relay for a day."""
+        server = mbsync.server_id(self.svc.account)
+        until = time.time() + self.REST
+        self._directly.update({(server, name): until for name in folders})
+
+    def _in_vain(self, folders: Iterable[str]) -> None:
+        """The relay was of no use for these. Not for ever: it takes time."""
+        self._gave_up += 1
+        if self._gave_up >= self.GAVE_UP:
+            self._gave_up = 0
+            self._rest(folders)
+
+    def _bring_lists(self) -> dict[str, bool]:
+        """Bring the lists of large folders up to date, for the relay to hand to
+        mbsync. Returns those folders, each with whether the server has to give
+        its whole list all the same; none, and mbsync asks as ever."""
+        svc, account, now = self.svc, self.svc.account, time.time()
+        server = mbsync.server_id(account)
+        pace = svc.store.get_json(f"pace:{account.id}", {})
+        slow = {
+            name: known["list"]
+            for name, known in (pace.get("folders") or {}).items()
+            if known.get("list", 0) >= lists.SLOW and self._directly.get((server, name), 0) < now
+        }
+        listed: dict[str, bool] = {}
+        if not slow:
+            return listed
+        try:
+            conn = connect(account.server, svc.credential())
+        except (ImapError, OAuthError, OSError, ValueError, imaplib.IMAP4.error) as exc:
+            if isinstance(exc, ImapError) and exc.kind == "auth":
+                # One refused login a sync is enough, see _learn_prefix.
+                raise AuthFailed(self._auth_message()) from exc
+            # The sync that follows meets the same trouble, and says so.
+            log.warning("%s: could not ask what has changed: %s", account.id, exc)
+            return listed
+        self._asks = conn
+        try:
+            if not lists.able(conn):
+                self._rest(slow)
+            else:
+                with socket_timeout(conn.sock, SEARCH_TIMEOUT):
+                    for name, whole_takes in slow.items():
+                        if self._stop.is_set():
+                            break
+                        why = self._bring_list(conn, name, whole_takes)
+                        if why is not None:
+                            listed[name] = bool(why)
+                if not listed and not self._stop.is_set():
+                    self._in_vain(slow)
+            with contextlib.suppress(imaplib.IMAP4.error, OSError):
+                conn.logout()
+        except (OSError, ValueError, imaplib.IMAP4.error) as exc:
+            with contextlib.suppress(OSError):
+                conn.shutdown()  # it would wait for the answer to a LOGOUT, too
+            if not self._stop.is_set():
+                log.warning("%s: could not ask what has changed: %s", account.id, exc)
+                self._in_vain(slow)
+            return {}
+        finally:
+            self._asks = None
+        return listed
+
+    def _bring_list(self, conn: imaplib.IMAP4, name: str, whole_takes: float) -> str | None:
+        """One of them: why the server has to give the whole list, if it has to.
+        None without an answer."""
+        account = self.svc.account
+        book = lists.Book(
+            self.svc.accounts.lists_dir(account.id),
+            mbsync.server_id(account),
+            mbsync.server_folder(account, name),
+        ).load()
+        began = time.monotonic()
+        try:
+            why = lists.prepare(conn, book)
+        except (lists.NotNow, lists.Unable) as exc:
+            log.info("%s: no list of %s: %s", account.id, name, exc)
+            if isinstance(exc, lists.Unable):
+                self._rest([name])
+            return None
+        if why:
+            log.info("%s: the whole list of %s: %s", account.id, name, why)
+        took = time.monotonic() - began
+        if took > whole_takes + lists.LONGER and book.told < lists.FEW:
+            log.info("%s: the whole list of %s is quicker to have", account.id, name)
+            self._rest([name])
+        return why
+
     def _track(self, proc: subprocess.Popen[str]) -> None:
         self._proc = proc
+        if self._stop.is_set():  # since the last look at it: end() saw no mbsync
+            proc.terminate()
         self.status.progress.reads(functools.partial(mbsync.bytes_read, proc.pid))
 
     def _first_download_running(self) -> bool:
@@ -749,6 +925,7 @@ class SyncEngine:
     def __init__(self, interval: int):
         self.interval = interval
         self.workers: dict[str, AccountWorker] = {}
+        self._ending = False
         self._lock = threading.Lock()
 
     def ensure(self, svc: AccountService, start: bool = True) -> AccountWorker:
@@ -759,7 +936,7 @@ class SyncEngine:
                 self.workers[svc.account.id] = worker
             else:
                 worker.svc = svc
-            if start:
+            if start and not self._ending:
                 worker.start()
             return worker
 
@@ -774,7 +951,16 @@ class SyncEngine:
     def get(self, account_id: str) -> AccountWorker | None:
         return self.workers.get(account_id)
 
+    def end(self) -> None:
+        """Ask all workers to stop, without waiting; none starts after this."""
+        with self._lock:
+            self._ending = True
+            workers = list(self.workers.values())
+        for w in workers:
+            w.end()
+
     def stop(self) -> None:
+        self.end()  # all at once: they need not wait for one another
         with self._lock:
             workers = list(self.workers.values())
             self.workers.clear()

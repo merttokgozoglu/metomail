@@ -34,6 +34,7 @@ UI and stored in the data directory.
 │   ├── oauth-token.json     mode 0600, the current access token
 │   ├── mbsyncrc             generated on every sync
 │   ├── notmuch-config       generated on every sync
+│   ├── lists/               what large folders have on the server; safe to delete
 │   └── outbox/              copies waiting to be filed on the server (Sent, imports);
 │       └── failed/          those it refused, as a Maildir tree
 ├── import/                  exports and backups for the web UI to import (optional)
