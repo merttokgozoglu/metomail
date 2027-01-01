@@ -4,6 +4,27 @@ All notable changes to metomail are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.6.0] - 2027-01-01
+
+### Added
+
+- **The sync says where it stands.** Instead of "Syncing" and a bar that only
+  moved: which step of how many, which folder, the percentage and the time
+  left. They are measured against the account's last sync, so the first sync
+  after this update has no estimate. A first download counts the messages that
+  have arrived and says how long the folder will still take. The Sync button
+  shows the percentage too.
+
+### Changed
+
+- **New mail arrives in half the time in large mailboxes.** A sync that found
+  new mail read the list of every folder a second time to see if there was
+  more; for a Gmail account with 451,000 messages that was two to three
+  minutes. Now only a first download does so, and a sync with a failure or
+  with imported messages still to upload.
+- The Sync button cannot be pressed while a sync runs: that started the same
+  work once more when it was done.
+
 ## [1.5.1] - 2026-12-31
 
 Fixes for local archives and imports. If you use either, please update.

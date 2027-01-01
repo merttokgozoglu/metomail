@@ -359,3 +359,180 @@ def test_a_refused_login_is_tried_once_a_sync(
     worker.svc.account.prefix = None
     worker.sync()
     assert (worker.status.error_kind, ran) == ("auth", [])
+
+
+def _box(name: str, near: int, far: int) -> list[str]:
+    return [
+        f"Opening far side box {name}...",
+        f"Opening near side box {name}...",
+        "Loading far side box...",
+        "Loading near side box...",
+        f"near side: {near} messages, 0 recent",
+        f"far side: {far} messages, 0 recent",
+        "Synchronizing...",
+    ]
+
+
+def test_a_settled_account_reads_its_lists_once_even_when_mail_comes(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
+) -> None:
+    """Each round of mbsync reads the list of every folder, three minutes for
+    451,000 messages (live, 2027-01-01), and one new message cost a second."""
+    nm = worker.svc.nm
+    _deliver(nm, "0.x:2,S", "old@example.test")
+    monkeypatch.setattr(mbsync, "run", _settled)
+    worker.sync()
+    runs: list[int] = []
+
+    def run(config, group, on_event, timeout=0, ops=(), on_start=None):
+        runs.append(1)
+        for line in _box("INBOX", 1, 2):
+            on_event(mbsync.parse_line(line))
+        _deliver(nm, "1.x:2,S", "new@example.test")
+        on_event(mbsync.parse_line("Channels: 1    Boxes: 1    Far: +0 *0 #0 -0    Near: +1"))
+        return 0
+
+    monkeypatch.setattr(mbsync, "run", run)
+    worker.sync()
+    assert len(runs) == 1 and nm.count("tag:inbox") == 2
+    assert worker.svc.store.get_meta("fetched:a")  # it counts as caught up, for imports
+
+    # A round with a failure that still brought mail is tried again, as before.
+    runs.clear()
+    codes = iter([1, 0])
+
+    def failing(config, group, on_event, timeout=0, ops=(), on_start=None):
+        run(config, group, on_event)
+        return next(codes)
+
+    monkeypatch.setattr(mbsync, "run", failing)
+    worker.sync()
+    assert len(runs) == 2
+
+
+def test_the_status_says_how_far_it_is(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
+) -> None:
+    nm, seen = worker.svc.nm, []
+    _deliver(nm, "0.x:2,S", "old@example.test")
+
+    def run(config, group, on_event, timeout=0, ops=(), on_start=None):
+        for name in ("INBOX", "Archive"):
+            for line in _box(name, 1, 1):
+                on_event(mbsync.parse_line(line))
+                time.sleep(0.01)
+            seen.append(worker.status.to_dict())
+        return _settled(config, group, on_event)
+
+    monkeypatch.setattr(mbsync, "run", run)
+    worker.sync()
+    assert [(s["step"], s["steps"], s["percent"]) for s in seen] == [(2, 3, None)] * 2
+    pace = worker.svc.store.get_json("pace:a", {})
+    assert set(pace["folders"]) == {"INBOX", "Archive"}
+    seen.clear()
+    worker.sync()
+    first, second = (s["percent"] for s in seen)
+    assert 0 < first < second < 100
+    assert all(s["percent_of"] == "sync" and s["eta_seconds"] is not None for s in seen)
+    done = worker.status.to_dict()
+    assert (done["state"], done["step"], done["percent"]) == ("idle", 0, None)
+    worker.svc.accounts.delete(worker.svc.account)
+    assert worker.svc.store.get_meta("pace:a") is None
+
+
+def test_an_import_that_waits_for_upload_still_has_mbsync_look_again(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
+) -> None:
+    """A message that has just arrived must not go up a second time."""
+    nm = worker.svc.nm
+    _deliver(nm, "0.x:2,S", "old@example.test")
+    monkeypatch.setattr(mbsync, "run", _settled)
+    worker.sync()
+    worker.svc.store.enqueue_op("a", "import", {"dest": "INBOX"})
+    monkeypatch.setattr(worker, "_upload_imports", lambda offered: None)
+    runs: list[int] = []
+
+    def run(config, group, on_event, timeout=0, ops=(), on_start=None):
+        if runs.append(1) or len(runs) > 1:
+            return _settled(config, group, on_event)
+        _deliver(nm, "1.x:2,S", "new@example.test")
+        on_event(mbsync.parse_line("Channels: 1    Boxes: 1    Far: +0 *0 #0 -0    Near: +1"))
+        return 0
+
+    monkeypatch.setattr(mbsync, "run", run)
+    worker.sync()
+    assert len(runs) == 2
+
+
+def test_what_is_queued_while_changes_are_sent_counts_too(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
+) -> None:
+    """ "Sending your changes: 4 of 1", with a time left below zero."""
+    store, seen = worker.svc.store, []
+    store.enqueue_op("a", "move", {"ids": ["m0@x"], "dest": "Archive"})
+
+    def run_pending(svc, stop, on_applied, **kw):
+        for n in range(1, 4):
+            [op, *_] = store.pending_ops("a")
+            if n < 3:
+                store.enqueue_op("a", "move", {"ids": [f"m{n}@x"], "dest": "Archive"})
+            store.finish_op(op["id"])
+            on_applied(n)
+            seen.append(worker.status.to_dict())
+        return 3, 0
+
+    monkeypatch.setattr(sync, "run_pending", run_pending)
+    monkeypatch.setattr(mbsync, "run", _settled)
+    worker.sync()
+    assert [(s["done"], s["total"]) for s in seen] == [(1, 2), (2, 3), (3, 3)]
+    assert all((s["eta_seconds"] or 0) >= 0 for s in seen)
+
+
+def test_the_pace_of_another_server_is_not_kept(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
+) -> None:
+    def moves_away(offered: int) -> None:  # the user changes the server during an upload
+        worker.svc.account = Account(**{**vars(worker.svc.account)})
+        worker.svc.store.delete_meta("pace:a")
+
+    def run(config, group, on_event, timeout=0, ops=(), on_start=None):
+        for line in _box("INBOX", 1, 1):
+            on_event(mbsync.parse_line(line))
+        return 0
+
+    monkeypatch.setattr(mbsync, "run", run)
+    worker.sync()
+    assert worker.svc.store.get_meta("pace:a")
+    monkeypatch.setattr(worker, "_upload_imports", moves_away)
+    worker.sync()
+    assert worker.svc.store.get_meta("pace:a") is None
+
+
+def test_while_the_server_wants_a_pause_no_percentage_is_shown(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
+) -> None:
+    """It counted on to 99 % and "a few seconds left" while nothing ran, and a
+    whole round was still to come."""
+    _deliver(worker.svc.nm, "0.x:2,S", "old@example.test")
+    limited: list[bool] = []
+
+    def run(config, group, on_event, timeout=0, ops=(), on_start=None):
+        for line in _box("INBOX", 1, 1)[: 4 if limited else None]:
+            on_event(mbsync.parse_line(line))
+        if limited:
+            limited.clear()
+            on_event(mbsync.parse_line("IMAP error: [OVERQUOTA] Account exceeded command limits"))
+            return 1
+        return 0
+
+    monkeypatch.setattr(mbsync, "run", run)
+    worker.sync()
+    limited.append(True)
+    seen: list[dict] = []
+    monkeypatch.setattr(worker._stop, "wait", lambda s: seen.append(worker.status.to_dict()))
+    worker.sync()
+    [at] = seen
+    assert (at["phase"], at["step"]) == ("rate-limited", 2)
+    assert (at["percent"], at["eta_seconds"]) == (None, None)
+    assert at["resumes_in"] >= sync.AdaptiveRate.INITIAL_BACKOFF
+    assert worker.status.state == "idle"

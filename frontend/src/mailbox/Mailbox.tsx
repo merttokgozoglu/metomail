@@ -109,7 +109,8 @@ export function Mailbox({ account, accounts, statuses, config, prefs, allowed, t
         theme={theme} onCycleTheme={onCycleTheme}
         onHelp={() => setHelp(true)}
         onSettings={() => onOpenSettings()}
-        syncing={status?.state === 'syncing'} onSync={() => api.syncAccount(aid).catch(fail)}
+        syncing={status?.state === 'syncing'} percent={status?.percent_of === 'sync' ? status.percent : null}
+        onSync={() => api.syncAccount(aid).catch(fail)}
       />
 
       <SyncBanner status={status} account={account} hasMail={total > 0 || query !== DEFAULT_QUERY}

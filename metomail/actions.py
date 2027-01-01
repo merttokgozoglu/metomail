@@ -552,6 +552,7 @@ def run_pending(
     imports: bool = True,
     after: int | None = None,
     own_name: Callable[[str], str] | None = None,
+    on_applied: Callable[[int], None] = lambda n: None,
 ) -> tuple[int, int]:
     """Apply queued server operations (see ``_due`` for the order). Called by
     the sync worker before mbsync runs, without ``imports``, and again for
@@ -567,7 +568,8 @@ def run_pending(
     A local archive's changes are applied to its Maildir instead
     (:class:`metomail.localstore.LocalClient`); there is nothing to sign in to.
     ``own_name`` gives the folder for a name that 1.5.0 may have queued
-    (:class:`metomail.localstore.Spelling`).
+    (:class:`metomail.localstore.Spelling`). ``on_applied`` hears how many are
+    done after each.
     """
     store, account = svc.store, svc.account
     if not store.count_pending_ops(account.id, imports=None if imports else False):
@@ -608,6 +610,7 @@ def run_pending(
                     break
                 store.finish_op(op["id"])
                 applied += 1
+                on_applied(applied)
                 reconnects = 0
                 moved.update(m for m in op["payload"].get("ids", []) if client.uids.get(m))
                 if importing:

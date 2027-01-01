@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { addressList, emailOf, formatDuration, formatSize, forwardSubject, nameOf, replySubject,
-         shortRecipients, splitAddresses } from './util'
+         shortRecipients, splitAddresses, timeLeft } from './util'
 
 describe('addresses', () => {
   it('extracts addresses and names', () => {
@@ -136,5 +136,13 @@ describe('linkify', () => {
     expect(linkify('javascript:alert(1) and data:text/html,x')).toEqual(['javascript:alert(1) and data:text/html,x'])
     expect(linkify('no links here')).toEqual(['no links here'])
     expect(linkify('a http://x.test b https://y.test')).toHaveLength(4)
+  })
+})
+
+describe('time left', () => {
+  it('is no more precise than an estimate is', () => {
+    expect([4, 12, 21, 54, 55, 89, 100, 1700, 9000, 200000].map(timeLeft)).toEqual(
+      ['a few seconds left', 'about 10 seconds left', 'about 20 seconds left', 'about 55 seconds left',
+       'about 1 min left', 'about 1 min left', 'about 2 min left', 'about 28 min left', 'about 3 h left', 'about 2 days left'])
   })
 })

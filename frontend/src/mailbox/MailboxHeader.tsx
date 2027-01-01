@@ -12,13 +12,15 @@ interface Props {
   onHelp: () => void
   onSettings: () => void
   syncing: boolean
+  /** How far the whole sync is, if that can be told. */
+  percent: number | null
   onSync: () => void
 }
 
 /** The bar across the top: the phone's menu button, search, and the shortcut
  *  list, theme, Settings and Sync buttons. */
 export function MailboxHeader({ drawer, onMenu, search, onSearchChange, onSearch, searchRef, theme, onCycleTheme,
-                                onHelp, onSettings, syncing, onSync }: Props) {
+                                onHelp, onSettings, syncing, percent, onSync }: Props) {
   return (
     <header className="header">
       <button className="btn-icon menu-btn" onClick={onMenu}
@@ -48,11 +50,12 @@ export function MailboxHeader({ drawer, onMenu, search, onSearchChange, onSearch
         <button className="btn-icon" onClick={onSettings} title="Settings">
           <span aria-hidden="true" className="material-icons-outlined">settings</span>
         </button>
-        <button className={`btn ${syncing ? 'syncing' : ''}`}
-                onClick={onSync} title="Sync now">
+        {/* One more click while it syncs would only run it all again. */}
+        <button className={`btn ${syncing ? 'syncing' : ''}`} aria-disabled={syncing}
+                onClick={syncing ? undefined : onSync} title={syncing ? 'Syncing' : 'Sync now'}>
           <span aria-hidden="true" className={`material-icons-outlined ${syncing ? 'spin' : ''}`}
                 style={{ fontSize: 18 }}>sync</span>
-          {syncing ? 'Syncing…' : 'Sync'}
+          {!syncing ? 'Sync' : percent === null ? 'Syncing…' : `Syncing ${percent}%`}
         </button>
       </div>
     </header>

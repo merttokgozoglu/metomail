@@ -151,12 +151,14 @@ class LabelSync:
         nm: Notmuch,
         password: str | Credential,
         busy: Callable[[], bool] | None = None,
+        on_progress: Callable[[int, int], None] = lambda done, total: None,
     ):
         self.account = account
         self.nm = nm
         self.password = password
         # True while local changes wait to reach Gmail (see run()).
         self.busy = busy or (lambda: False)
+        self.on_progress = on_progress  # batches of new labels read, of how many
         self.state_path: Path = nm.mail_dir / STATE_FILE
         self.cache_path: Path = nm.mail_dir / INBOX_CACHE
 
@@ -223,8 +225,13 @@ class LabelSync:
             changed: dict[str, tuple[int, set[str], bool]] = {}
             start = int(state.get("last_uid", 0)) + 1
             upper = min((uidnext or 1) - 1, pulled)
-            for low in range(start, upper + 1, FETCH_BATCH):
+            batches = range(start, upper + 1, FETCH_BATCH)
+            for n, low in enumerate(batches):
+                if len(batches) > 1:
+                    self.on_progress(n, len(batches))
                 self._fetch(conn, f"{low}:{min(low + FETCH_BATCH - 1, upper)}", None, new)
+            if len(batches) > 1:
+                self.on_progress(len(batches), len(batches))
             modseq = int(state.get("modseq", 0))
             if modseq and highest and highest > modseq and start > 1:
                 self._fetch(conn, f"1:{start - 1}", modseq, changed)

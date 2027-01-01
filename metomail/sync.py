@@ -7,9 +7,11 @@ one sync:
 1. regenerate the mbsync and notmuch configs from the account record;
 2. apply queued changes on the server (moves, deletions, Gmail labels, Sent
    copies), through IMAP, before mbsync sees anything;
-3. run mbsync, repeating while it makes progress, adapting its pipeline
-   depth to the server's rate limits (AIMD), indexing new mail as it lands so
-   a long first sync is usable before it finishes;
+3. run mbsync, adapting its pipeline depth to the server's rate limits (AIMD):
+   once if all goes well, again after a failure that still brought mail or
+   while imported messages wait for upload, and during a first download until
+   nothing is left, indexing new mail as it lands so that it is usable before
+   it finishes;
 4. index, and bring folder-derived tags in line with the files (skipped
    while changes are still queued, so it cannot undo them);
 5. for Gmail, import label changes;
@@ -34,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from metomail import mbsync
+from metomail import mbsync, progress
 from metomail.actions import run_pending
 from metomail.gmail import begin_first_download, retire_inbox_mirror
 from metomail.imap import ImapError, folder_prefix
@@ -98,7 +100,8 @@ class AdaptiveRate:
 @dataclass
 class SyncStatus:
     state: str = "idle"  # idle | syncing | error
-    phase: str = ""  # pending | mbsync | indexing | labels | rate-limited | waiting
+    # pending | mbsync | indexing | labels | uploading | rate-limited | waiting
+    phase: str = ""
     folder: str = ""
     pulled: int = 0
     remote_total: int = 0
@@ -109,6 +112,8 @@ class SyncStatus:
     error_kind: str = ""
     rate_limited: bool = False
     pending: int = 0
+    resume_at: float = 0.0  # when a wait that the server asked for ends
+    progress: progress.Progress = field(default_factory=progress.Progress)
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -125,6 +130,8 @@ class SyncStatus:
             "error_kind": self.error_kind,
             "rate_limited": self.rate_limited,
             "pending": self.pending,
+            "resumes_in": max(0, round(self.resume_at - time.time())),
+            **self.progress.snapshot(),
         }
 
 
@@ -246,6 +253,7 @@ class AccountWorker:
             st.started_at, st.finished_at, st.pulled = time.time(), 0.0, 0
             st.rate_limited = False
             account, accounts = self.svc.account, self.svc.accounts
+            learn = settled = False
             try:
                 write_notmuch_config(account, accounts)
                 mail_dir = self.svc.nm.mail_dir
@@ -268,14 +276,21 @@ class AccountWorker:
                 self._downloading = self._first_download_running()
                 self._caught_up = False
                 began = time.time()
+                steps = [progress.SEND, progress.CHECK, progress.INDEX]
+                if gmail and account.gmail_labels:
+                    steps.append(progress.LABELS)
+                pace = self.svc.store.get_json(f"pace:{account.id}", {})
+                st.progress.begin(steps, pace, first=self._downloading)
                 offered, self._more = self.svc.store.last_op(account.id), False
                 self._apply_pending(imports=False)
                 another = self._more  # change to a message that has moved just now
                 sent = time.time()  # what went up until now comes down with this sync
                 self._broken, self._elsewhere = set(), False
+                st.progress.step(progress.CHECK)
                 settled = self._mbsync_passes()
                 self._end_download(settled)
                 st.phase = "indexing"
+                st.progress.step(progress.INDEX)
                 self.svc.nm.new()
                 if gmail and retire_inbox_mirror(account, self.svc.nm, settled):
                     self.svc.nm.new()
@@ -285,6 +300,7 @@ class AccountWorker:
                 reconcile(self.svc.nm, account, full=pending_left == 0)
                 if account.topology == "allmail" and account.gmail_labels:
                     st.phase = "labels"
+                    st.progress.step(progress.LABELS)
                     self._gmail_labels()
                 if st.error_kind != "partial":
                     st.error = ""
@@ -292,6 +308,8 @@ class AccountWorker:
                     self._note_state(st.error, settled, began, sent)
                     if self._caught_up and not another:
                         self._upload_imports(offered)
+                # Asked again: an upload can take minutes.
+                learn = (settled or self._caught_up) and self.svc.account is account
                 st.state, st.last_success = "idle", time.time()
             except AuthFailed as exc:
                 st.state, st.error, st.error_kind = "error", str(exc), "auth"
@@ -306,6 +324,8 @@ class AccountWorker:
                 log.exception("Sync of %s crashed", account.id)
             finally:
                 st.phase, st.folder = "", ""
+                if pace := st.progress.finish(learn, whole=settled):
+                    self.svc.store.set_json(f"pace:{account.id}", pace)
                 st.finished_at = time.time()
                 st.pending = self.svc.store.count_pending_ops(account.id)
                 self.svc.invalidate_counts()
@@ -400,8 +420,17 @@ class AccountWorker:
         own_name: Callable[[str], str] | None = None,
     ) -> int:
         """Apply queued changes, imported messages with ``imports`` only."""
-        self.status.phase = "pending"
-        svc = self.svc
+        svc, st = self.svc, self.status
+        uploading = after is not None
+
+        def count(applied: int) -> None:  # more can be queued meanwhile
+            left = svc.store.count_pending_ops(svc.account.id, imports=uploading)
+            st.progress.count(applied, applied + left)
+
+        st.phase = "uploading" if uploading else "pending"
+        if uploading:
+            st.progress.step(progress.UPLOAD)
+        count(0)
 
         def stop() -> bool:  # also when another server or credential was set meanwhile
             return self._stop.is_set() or self.svc is not svc
@@ -414,7 +443,13 @@ class AccountWorker:
         # that new mail comes in between: while they go well, the next sync
         # follows this one at once.
         applied, _ = run_pending(
-            svc, stop, more=more, imports=imports, after=after, own_name=own_name
+            svc,
+            stop,
+            more=more,
+            imports=imports,
+            after=after,
+            own_name=own_name,
+            on_applied=count,
         )
         self.status.pending = self.svc.store.count_pending_ops(self.svc.account.id)
         return applied
@@ -444,10 +479,16 @@ class AccountWorker:
         )
 
     def _mbsync_passes(self) -> bool:
-        """Run mbsync until a pass pulls nothing. True if it got there."""
+        """Run mbsync until all that the server has is here. True if it got there.
+
+        One pass without a failure brings everything. Only a first download,
+        which lasts for hours, has to look again for what came meanwhile, and
+        so has an import, which must not upload what has just arrived. Each
+        pass reads the list of every folder anew, which takes minutes for a
+        large mailbox, and up to 1.5.1 a single new message cost one more.
+        """
         st = self.status
         deadline = time.time() + self.MAX_RUN_SECONDS
-        idle_passes = 0
         waiting = mbsync.newcomers(self.svc.account, self.svc.nm.mail_dir)
         while time.time() < deadline and not self._stop.is_set():
             # Re-read each pass: switching between a password and Google sign-in
@@ -456,6 +497,7 @@ class AccountWorker:
             self._check_credential()
             config = mbsync.write_config(account, self.svc.accounts, self.rate.depth, waiting)
             st.phase = "mbsync"
+            st.progress.round()
             pulled_before = st.pulled
             limited = False
             auth_error = ""
@@ -488,7 +530,15 @@ class AccountWorker:
                         self._elsewhere = True
                 elif ev.kind == "folder":
                     st.folder = ev.value
+                    st.progress.folder(ev.value)
+                elif ev.kind == "listing":
+                    st.progress.asked()
+                elif ev.kind == "near_count":
+                    st.progress.near(ev.count)
+                elif ev.kind == "pulling":
+                    st.progress.pulling()
                 elif ev.kind == "far_count":
+                    st.progress.far(ev.count)
                     remote += ev.count
                     st.remote_total = max(st.remote_total, remote)
                 elif ev.kind == "pulled":
@@ -515,7 +565,8 @@ class AccountWorker:
             if limited:
                 st.rate_limited = True
                 self.rate.limited()
-                st.phase = "rate-limited"
+                st.phase, st.resume_at = "rate-limited", time.time() + self.rate.backoff
+                st.progress.wait()
                 log.info(
                     "%s: rate limited; depth %d, waiting %ds",
                     account.id,
@@ -537,18 +588,18 @@ class AccountWorker:
                 waiting = []
                 self._index_incrementally()
                 continue
-            if st.pulled == pulled_before:
-                idle_passes += 1
-                if idle_passes >= 1:
-                    self._caught_up = True  # nothing left to pull, maybe with a failure
-                    return code == 0
-            else:
-                idle_passes = 0
-                self._index_incrementally()
+            once = code == 0 and not (
+                self._downloading or self.svc.store.count_pending_ops(account.id, imports=True)
+            )
+            if st.pulled == pulled_before or once:
+                self._caught_up = True  # nothing left to pull, maybe with a failure
+                return code == 0
+            self._index_incrementally()
         return False  # out of time, or stopping
 
     def _track(self, proc: subprocess.Popen[str]) -> None:
         self._proc = proc
+        self.status.progress.reads(functools.partial(mbsync.bytes_read, proc.pid))
 
     def _first_download_running(self) -> bool:
         """Whether this account's mail is still coming down for the first time.
@@ -641,6 +692,9 @@ class AccountWorker:
             while not done.wait(self.INDEX_EVERY) and not self._stop.is_set():
                 try:
                     added = self._index_incrementally(files_moving=True)
+                    if folder := self.status.folder:  # spelled as it is on disk
+                        here = mbsync.count_messages(self.svc.nm.mail_dir / folder)
+                        self.status.progress.here(folder, here)
                 except Exception:  # never let the indexer take the sync down
                     log.exception("Incremental index of %s crashed", self.svc.account.id)
                     continue
@@ -682,6 +736,7 @@ class AccountWorker:
                 self.svc.account,
                 self.svc.nm,
                 self.svc.credential(),
+                on_progress=self.status.progress.count,
                 busy=lambda: self.svc.store.count_pending_ops(account_id, imports=False) > 0,
             ).run()
         except (ImapError, OAuthError, OSError, RuntimeError) as exc:

@@ -1160,6 +1160,14 @@ html, body, #root {
   opacity: 0.5;
   cursor: default;
 }
+/* Not available, but it keeps the focus and says how far the sync is. */
+.btn.syncing { opacity: 0.85; cursor: default; font-variant-numeric: tabular-nums; }
+.btn.syncing:hover { background: transparent; }
+
+.sr-only {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0;
+  overflow: hidden; clip-path: inset(50%); white-space: nowrap;
+}
 
 .btn-icon {
   width: 36px;
@@ -1362,7 +1370,9 @@ html, body, #root {
 
 .sync-status-text {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
+  gap: 2px 16px;
   font-size: 12px;
   color: var(--text-secondary);
 }

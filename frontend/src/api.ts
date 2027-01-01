@@ -21,6 +21,22 @@ export interface SyncStatus {
   error_kind: string
   rate_limited: boolean
   pending: number
+  /** Which step of how many is running; 0 when the sync is not made of steps (a local archive's). */
+  step: number
+  steps: number
+  /** Null while nothing tells, as in the first sync of an account. */
+  percent: number | null
+  /** What `percent` and `eta_seconds` are about: the whole sync, or only its
+   *  running step, or the folder that a first download is in. */
+  percent_of: '' | 'sync' | 'step' | 'folder'
+  eta_seconds: number | null
+  /** What the step has done, of how many: changes, or messages of the folder. */
+  done: number
+  total: number
+  /** New messages coming down from the folder: so many at least. */
+  downloading: number
+  /** Seconds until a wait that the server asked for ends. */
+  resumes_in: number
 }
 
 export interface Account {

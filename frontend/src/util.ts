@@ -121,6 +121,16 @@ export function formatDuration(seconds: number): string {
   return `${Math.floor(m / 60)}h ${m % 60}m`
 }
 
+/** Seconds left, no more precise than an estimate is. */
+export function timeLeft(seconds: number): string {
+  if (seconds < 10) return 'a few seconds left'
+  if (seconds < 55) return `about ${Math.round(seconds / 5) * 5} seconds left`
+  const minutes = Math.round(seconds / 60)
+  if (minutes < 60) return `about ${Math.max(1, minutes)} min left`
+  const hours = Math.round(minutes / 60)
+  return hours < 48 ? `about ${hours} h left` : `about ${Math.round(hours / 24)} days left`
+}
+
 export function formatMessageDate(dateStr: string, timestamp?: number) {
   const d = timestamp ? new Date(timestamp * 1000) : new Date(dateStr)
   if (isNaN(d.getTime())) return { short: dateStr, full: dateStr, relative: '' }

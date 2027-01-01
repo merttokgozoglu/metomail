@@ -13,7 +13,7 @@ vi.mock('./api', async orig => {
   return {
     ...real,
     listAccounts: vi.fn(), serverConfig: vi.fn(), getPreferences: vi.fn(), allowedImages: vi.fn(),
-    subscribeSync: vi.fn(() => () => {}), googleReturn: vi.fn(() => null), sidebar: vi.fn(),
+    syncAccount: vi.fn().mockResolvedValue({ ok: true }), subscribeSync: vi.fn(() => () => {}), googleReturn: vi.fn(() => null), sidebar: vi.fn(),
     listThreads: vi.fn(), snippets: vi.fn(), getThread: vi.fn(), getMessage: vi.fn(), act: vi.fn(),
     applyLabels: vi.fn(), attachments: vi.fn(), logout: vi.fn(),
   }
@@ -223,7 +223,9 @@ describe('browser Back', () => {
 
 describe('during a sync', () => {
   const syncing = { state: 'syncing', phase: 'mbsync', folder: 'INBOX', pulled: 10, remote_total: 900,
-                    elapsed_seconds: 30, last_success: 0, error: '', error_kind: '', rate_limited: false, pending: 0 }
+                    elapsed_seconds: 30, last_success: 0, error: '', error_kind: '', rate_limited: false, pending: 0,
+                    step: 2, steps: 3, percent: null, percent_of: '', eta_seconds: null, done: 0, total: 900,
+                    downloading: 0, resumes_in: 0 }
   afterEach(() => vi.useRealTimers())
 
   it('the list fills as mail is indexed, not only when the sync ends', async () => {
@@ -238,6 +240,29 @@ describe('during a sync', () => {
     mocked.listThreads.mockResolvedValue(page([row('aaaa')]))
     await flush(async () => { vi.advanceTimersByTime(FILL_EVERY_MS + 100) })
     await screen.findByText('Subject aaaa')
+  })
+
+  it('the Sync button says how far it is and cannot queue the same work again', async () => {
+    let tell: (s: Record<string, unknown>) => void = () => {}
+    mocked.subscribeSync.mockImplementation((cb: typeof tell) => { tell = cb; return () => {} })
+    mocked.listThreads.mockResolvedValue(page([row('aaaa')]))
+    render(<App onSignedOut={() => {}} />)
+    await screen.findByText('Subject aaaa')
+    const button = () => screen.getByRole('button', { name: /^Sync/ }) as HTMLButtonElement
+    mocked.syncAccount.mockResolvedValue({ ok: true })
+    button().focus()
+    fireEvent.click(button())
+    expect(mocked.syncAccount).toHaveBeenCalledTimes(1)
+    flush(() => tell({ a: { ...syncing, percent: 62, percent_of: 'sync' } }))
+    expect(button().textContent).toContain('Syncing 62%')
+    fireEvent.click(button())
+    expect(mocked.syncAccount).toHaveBeenCalledTimes(1)
+    expect(button().getAttribute('aria-disabled')).toBe('true')
+    expect(document.activeElement).toBe(button())  // a disabled one would lose it
+    flush(() => tell({ a: { ...syncing, percent: 10, percent_of: 'step' } }))
+    expect(button().textContent).toContain('Syncing…')
+    flush(() => tell({ a: { ...syncing, state: 'idle' } }))
+    expect(button().getAttribute('aria-disabled')).toBe('false')
   })
 
   it('a full first page is left alone until the sync ends', async () => {

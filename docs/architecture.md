@@ -11,6 +11,9 @@ synchronisation and `notmuch` for indexing and search.
    It regenerates the account's `mbsyncrc` and `notmuch-config`, applies
    queued local changes, runs `mbsync` (pipelining adapts to the server's rate
    limits), indexes new mail with `notmuch new`, and reconciles tags.
+   Nearly all of that time mbsync waits for the list of a large folder's
+   messages and says nothing. `progress.py` measures the bytes it has read
+   against the account's last sync, for the percentage and the time left.
 2. **Read.** API requests run `notmuch search` / `notmuch show` against the
    account's own database. Gmail syntax is translated by
    `metomail/query.py`, a tokenizer rather than a pile of regexes, so
@@ -166,6 +169,7 @@ never the session, settings or "delete forever".
 | `mbsync.py` | generated mbsync config, running mbsync |
 | `maildir.py` | notmuch config, folder-derived tags |
 | `sync.py` | per-account workers |
+| `progress.py` | how far a sync is and how long it will still take |
 | `localstore.py` | a local archive's Maildir: delivery, and the queue applied to its files |
 | `sources.py` | finding the folders and files of Tuta exports and Maildir backups |
 | `importer.py` | importing them: what is new, and where it goes |

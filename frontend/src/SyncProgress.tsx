@@ -1,5 +1,5 @@
 import type { Account, SyncStatus } from './api'
-import { formatDuration } from './util'
+import { formatDuration, timeLeft } from './util'
 
 interface Props {
   status?: SyncStatus
@@ -8,9 +8,56 @@ interface Props {
   onFix: () => void
 }
 
+// Before the server says more; also what one older than this page leaves out.
+const UNTOLD = { step: 0, steps: 0, percent: null, percent_of: '', eta_seconds: null, done: 0, total: 0,
+                 downloading: 0, resumes_in: 0 } as const
+
+/** What the sync is doing right now, in words. */
+function activity(s: SyncStatus): string {
+  const folder = s.folder === 'INBOX' ? 'Inbox' : s.folder.replace(/^\[(Gmail|Google Mail)\]\//, '')
+  const counted = `${s.done.toLocaleString()} of ${s.total.toLocaleString()}`
+  switch (s.phase) {
+    case 'pending': return s.total ? `Sending your changes: ${counted}` : 'Sending your changes'
+    case 'uploading': return s.total ? `Uploading imported messages: ${counted}` : 'Uploading imported messages'
+    case 'rate-limited': return `The mail server asked us to slow down. Going on in ${formatDuration(s.resumes_in)}`
+    case 'waiting': return 'Waiting for an import to let go of the archive…'
+    case 'indexing': return 'Making new mail searchable'
+    case 'labels': return 'Reading Gmail labels'
+  }
+  if (!folder) return s.phase === 'mbsync' ? 'Connecting to the mail server' : 'Syncing…'
+  if (s.downloading && s.percent_of === 'folder') return `Downloading ${folder}: ${counted}`
+  if (s.downloading) return `Downloading new mail from ${folder}`
+  const size = s.total ? ` (${s.total.toLocaleString()} message${s.total === 1 ? '' : 's'})` : ''
+  return `Checking ${folder} for changes${size}`
+}
+
+/** The same for a screen reader: only what changes a few times a sync. */
+function announcement(s: SyncStatus): string {
+  const what = s.phase === 'rate-limited' ? 'The mail server asked us to slow down'
+    : s.phase === 'mbsync' ? 'Checking for new mail' : activity({ ...s, total: 0 })
+  return s.step ? `Sync, step ${s.step} of ${s.steps}: ${what}` : what
+}
+
+/** How far it is and how long it will take, or that nobody can know. */
+function outlook(s: SyncStatus): string {
+  const parts: string[] = []
+  if (s.pulled) parts.push(`${s.pulled.toLocaleString()} new`)
+  if (s.phase === 'rate-limited' || s.phase === 'waiting') return parts.join(' · ')
+  const only = s.percent_of === 'folder' ? 'folder' : s.percent_of === 'step' ? 'step' : ''
+  if (s.percent !== null) parts.push(`${s.percent}%${only && ` of this ${only}`}`)
+  if (s.eta_seconds !== null) parts.push(timeLeft(s.eta_seconds) + (only && ' for it'))
+  else {
+    parts.push(`${formatDuration(s.elapsed_seconds)} so far`)
+    if (s.percent_of === 'sync') parts.push('longer than expected')
+    else if (s.percent === null && s.phase !== 'uploading') parts.push('no estimate yet')
+  }
+  return parts.join(' · ')
+}
+
 /** A thin banner under the header while an account syncs, or when its sync fails. */
-export function SyncBanner({ status, account, hasMail, onFix }: Props) {
-  if (!status) return null
+export function SyncBanner({ status: told, account, hasMail, onFix }: Props) {
+  if (!told) return null
+  const status: SyncStatus = { ...UNTOLD, ...told }
   if (status.state === 'error') {
     return (
       <div className="error-banner" role="alert">
@@ -30,29 +77,17 @@ export function SyncBanner({ status, account, hasMail, onFix }: Props) {
   // Routine background syncs of an established mailbox stay out of the way.
   if (hasMail && status.pulled < 20 && status.elapsed_seconds < 10) return null
 
-  let text = 'Syncing…'
-  if (status.phase === 'rate-limited') text = 'The server asked us to slow down — waiting before continuing'
-  else if (status.phase === 'indexing') text = 'Indexing new mail…'
-  else if (status.phase === 'waiting') text = 'Waiting for an import to let go of the archive…'
-  else if (status.phase === 'labels') text = 'Importing labels…'
-  else if (status.phase === 'pending') text = 'Sending your changes to the server…'
-  else if (status.folder) text = `Syncing ${status.folder}`
-
-  const parts: string[] = []
-  if (status.pulled) parts.push(`${status.pulled.toLocaleString()} new`)
-  if (status.remote_total) parts.push(`${status.remote_total.toLocaleString()} on server`)
-  if (status.elapsed_seconds > 2) parts.push(formatDuration(status.elapsed_seconds))
-  const progress = status.remote_total ? Math.min(100, (status.pulled / status.remote_total) * 100) : 0
-
   return (
-    <div className="sync-progress" role="status">
-      <div className={`sync-bar ${status.rate_limited ? 'rate-limited' : 'active'}`}>
-        <div className="sync-bar-fill" style={progress ? { width: `${progress}%` } : undefined} />
+    <div className="sync-progress">
+      <div className={`sync-bar ${status.phase === 'rate-limited' ? 'rate-limited' : 'active'}`} role="progressbar"
+           aria-label="Sync" aria-valuemin={0} aria-valuemax={100} aria-valuenow={status.percent ?? undefined}>
+        <div className="sync-bar-fill" style={status.percent === null ? undefined : { width: `${status.percent}%` }} />
       </div>
       <div className="sync-status-text">
-        <span>{text}</span>
-        <span className="sync-percent">{parts.join(' · ')}</span>
+        <span>{status.step > 0 && `Step ${status.step} of ${status.steps} · `}{activity(status)}</span>
+        <span className="sync-percent">{outlook(status)}</span>
       </div>
+      <div className="sr-only" role="status">{announcement(status)}</div>
     </div>
   )
 }

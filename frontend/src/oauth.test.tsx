@@ -106,7 +106,8 @@ describe('GoogleSignInButton', () => {
 describe('Fixing a sign-in error', () => {
   const failing = { state: 'error', phase: '', folder: '', pulled: 0, remote_total: 0, elapsed_seconds: 0,
                     last_success: 0, error: 'Sign in with Google again', error_kind: 'auth',
-                    rate_limited: false, pending: 0 } as const
+                    rate_limited: false, pending: 0, step: 0, steps: 0, percent: null, percent_of: '',
+                    eta_seconds: null, done: 0, total: 0, downloading: 0, resumes_in: 0 } as const
   const account = (auth: 'password' | 'oauth') => ({ id: 'a', email: 'me@gmail.com', auth }) as unknown as Account
 
   it('names the fix for the way the account signs in', () => {

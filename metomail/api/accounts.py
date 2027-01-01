@@ -278,6 +278,7 @@ def update_account(account_id: str, body: UpdateBody, request: Request) -> dict[
         ctx.store.forget_imports(account_id, uploaded=True)
         state = {"error": "the mail server was changed, and has not synced yet", "folders": None}
         ctx.store.set_meta(f"partial:{account_id}", json.dumps(state))
+        ctx.store.delete_meta(f"pace:{account_id}")
         why = "The mail server was changed since. Import again."
         not_whole(service_of(request, account_id), why)
     write_notmuch_config(account, ctx.accounts)

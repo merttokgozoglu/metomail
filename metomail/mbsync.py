@@ -11,6 +11,7 @@ first (Inbox, Sent, Drafts) arrive before a large archive does.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import os
 import re
@@ -359,8 +360,8 @@ def write_config(
 
 @dataclass
 class Event:
-    # channel | folder | far_count | pulled | rate_limit | auth_error | credential_error
-    # | sasl_missing | connect_error | error | line
+    # channel | folder | listing | far_count | near_count | pulling | pulled | rate_limit
+    # | auth_error | credential_error | sasl_missing | connect_error | error | line
     kind: str
     value: str = ""
     count: int = 0
@@ -424,9 +425,13 @@ def parse_line(line: str) -> Event:
     m = re.search(r"Opening far side box (.+?)\.\.\.", line)
     if m:
         return Event("folder", m.group(1))
-    m = re.search(r"far side:\s*(\d+)\s+messages?", line)
+    if line == "Loading far side box...":
+        return Event("listing")
+    m = re.search(r"(far|near) side:\s*(\d+)\s+messages?", line)
     if m:
-        return Event("far_count", count=int(m.group(1)))
+        return Event(f"{m.group(1)}_count", count=int(m.group(2)))
+    if line == "Synchronizing...":
+        return Event("pulling")
     m = re.search(r"Near:\s*\+(\d+)", line)
     if m:
         return Event("pulled", count=int(m.group(1)))
@@ -470,6 +475,26 @@ def run(
     finally:
         if proc.poll() is None:
             proc.kill()
+
+
+def count_messages(folder: Path) -> int:
+    """Messages in a Maildir folder, straight from the disk: the index counts a
+    message in two folders once (Gmail's INBOX and All Mail)."""
+    n = 0
+    for sub in ("cur", "new"):
+        with contextlib.suppress(OSError), os.scandir(folder / sub) as files:
+            n += sum(1 for _ in files)
+    return n
+
+
+def bytes_read(pid: int) -> int | None:
+    """Bytes a running process has read so far, from the network and from disk.
+    None where the system does not tell (Linux does), or once it has ended."""
+    try:
+        with open(f"/proc/{pid}/io") as f:
+            return int(f.readline().removeprefix("rchar:"))
+    except (OSError, ValueError):
+        return None
 
 
 def _lines(stream: object) -> Iterator[str]:

@@ -4,6 +4,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { Account, SyncStatus, Thread, ThreadDetail } from './api'
 import { LabelPicker } from './LabelPicker'
 import { StatusDot } from './Sidebar'
+import { SyncBanner } from './SyncProgress'
 import { ThreadView } from './ThreadView'
 import { LONG_PRESS_MS, ThreadList } from './ThreadList'
 
@@ -175,11 +176,13 @@ describe('Keyboard reach', () => {
   })
 })
 
+const status = (over: Partial<SyncStatus>): SyncStatus => ({
+  state: 'idle', phase: '', folder: '', pulled: 0, remote_total: 0, elapsed_seconds: 0,
+  last_success: 1, error: '', error_kind: '', rate_limited: false, pending: 0, step: 0, steps: 0, percent: null,
+  percent_of: '', eta_seconds: null, done: 0, total: 0, downloading: 0, resumes_in: 0, ...over,
+})
+
 describe('StatusDot', () => {
-  const status = (over: Partial<SyncStatus>): SyncStatus => ({
-    state: 'idle', phase: '', folder: '', pulled: 0, remote_total: 0, elapsed_seconds: 0,
-    last_success: 1, error: '', error_kind: '', rate_limited: false, pending: 0, ...over,
-  })
   it('warns after a partial sync, which used to show nothing', () => {
     const error = 'Some messages could not be synced; will retry. (Junk: message too large)'
     render(<StatusDot status={status({ error, error_kind: 'partial' })} />)
@@ -191,6 +194,66 @@ describe('StatusDot', () => {
     cleanup()
     const { container } = render(<StatusDot status={status({})} />)
     expect(container.innerHTML).toBe('')
+  })
+})
+
+describe('SyncBanner', () => {
+  const account = { id: 'a', email: 'me@x.test' } as unknown as Account
+  const says = (over: Partial<SyncStatus>) => {
+    cleanup()
+    const { container } = render(<SyncBanner status={status({ state: 'syncing', elapsed_seconds: 58, ...over })}
+                                             account={account} hasMail onFix={() => {}} />)
+    return [...container.querySelectorAll('.sync-status-text > span')].map(e => e.textContent)
+  }
+  const allMail = { phase: 'mbsync', folder: '[Gmail]/All Mail', step: 2, steps: 4, total: 451285 }
+
+  it('says which step, how far and how long, where it said only "Syncing" and "58s"', () => {
+    expect(says({ ...allMail, percent: 62, percent_of: 'sync', eta_seconds: 64 })).toEqual(
+      ['Step 2 of 4 · Checking All Mail for changes (451,285 messages)', '62% · about 1 min left'])
+    const bar = screen.getByRole('progressbar', { name: 'Sync' })
+    expect(bar.getAttribute('aria-valuenow')).toBe('62')
+    expect((bar.firstChild as HTMLElement).style.width).toBe('62%')
+  })
+  it('admits it when nobody can know yet', () => {
+    expect(says(allMail)[1]).toBe('58s so far · no estimate yet')
+    expect(screen.getByRole('progressbar').hasAttribute('aria-valuenow')).toBe(false)
+  })
+  it('counts a first download by message, and says that the percentage is of this folder', () => {
+    expect(says({ ...allMail, folder: 'INBOX', downloading: 180000, done: 18000, total: 180000, percent: 10,
+                  percent_of: 'folder', eta_seconds: 9000, pulled: 17950 })).toEqual(
+      ['Step 2 of 4 · Downloading Inbox: 18,000 of 180,000', '17,950 new · 10% of this folder · about 3 h left for it'])
+  })
+  it('names new mail, queued changes, uploads and a wait the server asked for', () => {
+    expect(says({ ...allMail, downloading: 1, percent: 97, percent_of: 'sync', eta_seconds: 4 })).toEqual(
+      ['Step 2 of 4 · Downloading new mail from All Mail', '97% · a few seconds left'])
+    // The first sync after an update knows no percentage, but it is no first download.
+    expect(says({ ...allMail, downloading: 5, done: 451280 })[0]).toBe('Step 2 of 4 · Downloading new mail from All Mail')
+    expect(says({ phase: 'pending', step: 1, steps: 3, done: 3, total: 12 })[0]).toBe('Step 1 of 3 · Sending your changes: 3 of 12')
+    expect(says({ phase: 'uploading', step: 5, steps: 5, done: 100, total: 3400 })[0])
+      .toBe('Step 5 of 5 · Uploading imported messages: 100 of 3,400')
+    expect(says({ ...allMail, phase: 'rate-limited', resumes_in: 45 })).toEqual(
+      ['Step 2 of 4 · The mail server asked us to slow down. Going on in 45s', ''])
+  })
+  it('says so when it takes longer than it should', () => {
+    expect(says({ ...allMail, percent_of: 'sync' })[1]).toBe('58s so far · longer than expected')
+  })
+  it('tells a screen reader the step, and not every second of it', () => {
+    says({ ...allMail, percent: 62, percent_of: 'sync', eta_seconds: 64 })
+    expect(screen.getByRole('status').textContent).toBe('Sync, step 2 of 4: Checking for new mail')
+    says({ phase: 'pending', step: 1, steps: 3, done: 3, total: 12 })
+    expect(screen.getByRole('status').textContent).toBe('Sync, step 1 of 3: Sending your changes')
+    says({ phase: 'uploading', step: 4, steps: 4, done: 100, total: 3400 })
+    expect(screen.getByRole('status').textContent).toBe('Sync, step 4 of 4: Uploading imported messages')
+  })
+  it('survives a server from before it, which says nothing of steps', () => {
+    const { step, steps, percent, percent_of, eta_seconds, done, total, downloading, resumes_in, ...old } =
+      status({ state: 'syncing', phase: 'mbsync', folder: 'INBOX', elapsed_seconds: 30 })
+    void [step, steps, percent, percent_of, eta_seconds, done, total, downloading, resumes_in]
+    const { container } = render(<SyncBanner status={old as SyncStatus} account={account} hasMail onFix={() => {}} />)
+    expect(container.textContent).toContain('Checking Inbox for changes')
+  })
+  it('says nothing of steps for a local archive, which has none', () => {
+    expect(says({ phase: 'waiting' })).toEqual(['Waiting for an import to let go of the archive…', ''])
   })
 })
 
