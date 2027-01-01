@@ -7,5 +7,7 @@ WORKDIR /src
 COPY requirements.lock ./
 RUN pip install --no-cache-dir --require-hashes -r requirements.lock \
  && pip install --no-cache-dir pytest pytest-cov httpx ruff mypy
+# As in the Dockerfile of metomail: away from Ubuntu's AppArmor profile.
+RUN mv /usr/bin/mbsync /usr/local/bin/mbsync
 ENV PYTHONDONTWRITEBYTECODE=1
 CMD ["python", "-m", "pytest", "-p", "no:cacheprovider"]

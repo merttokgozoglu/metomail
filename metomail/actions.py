@@ -48,7 +48,14 @@ from metomail.imap import ImapError, Outcome, WriteClient
 from metomail.localstore import LocalClient, as_shown
 from metomail.maildir import role_folder
 from metomail.mbsync import far_uid, local_folder, nested_under_inbox, server_folder
-from metomail.notmuch import Notmuch, NotmuchError, id_query, validate_tag
+from metomail.notmuch import (
+    Notmuch,
+    NotmuchError,
+    can_name,
+    id_query,
+    ids_query,
+    validate_tag,
+)
 from metomail.oauth import OAuthError
 from metomail.store import Store
 
@@ -90,10 +97,6 @@ class ActionError(ValueError):
     pass
 
 
-def _ids_query(message_ids: list[str]) -> str:
-    return " or ".join(id_query(m) for m in message_ids)
-
-
 def _chunks(items: list[str], size: int = CHUNK) -> Iterable[list[str]]:
     for i in range(0, len(items), size):
         yield items[i : i + size]
@@ -102,7 +105,8 @@ def _chunks(items: list[str], size: int = CHUNK) -> Iterable[list[str]]:
 class Result:
     def __init__(self) -> None:
         self.done = 0
-        self.skipped = 0  # left alone because the copy to act on was ambiguous
+        self.skipped = 0  # the copy to act on was ambiguous
+        self.unnamed = 0  # no query can name them (see can_name)
         # Local folder each moved message was taken from, for an exact undo.
         self.origins: dict[str, list[str]] = {}
 
@@ -146,23 +150,27 @@ class Actions:
                 raise ActionError("Unknown folder")
         result = Result()
         handler = getattr(self, f"_do_{action}")
-        for chunk in _chunks(message_ids):
+        result.unnamed = len({m for m in (*message_ids, *self._named) if not can_name(m)})
+        for chunk in _chunks([m for m in message_ids if can_name(m)]):
             handler(chunk, source_folder, folder, result)
         if result.done:
             self.svc.kick()
         return result
 
-    def labels(self, message_ids: list[str], add: list[str], remove: list[str]) -> None:
+    def labels(self, message_ids: list[str], add: list[str], remove: list[str]) -> int:
+        """Returns how many messages that was done for."""
         add = [validate_tag(t) for t in add]
         remove = [validate_tag(t) for t in remove]
         reserved = {"inbox", "sent", "draft", "deleted", "spam", "archive", "new"}
         if reserved & (set(add) | set(remove)):
             raise ActionError("Use the archive, trash and spam actions for system folders")
-        for chunk in _chunks(message_ids):
-            self.nm.tag(_ids_query(chunk), add=add, remove=remove)
+        nameable = [m for m in message_ids if can_name(m)]
+        for chunk in _chunks(nameable):
+            self.nm.tag(ids_query(chunk), add=add, remove=remove)
             if self.account.topology == "allmail" and self.account.gmail_labels:
                 self._queue("gmail_labels", chunk, add=add, remove=remove)
         self.svc.kick()
+        return len(nameable)
 
     def queue_append(self, role: str, raw: bytes, flags: str = "(\\Seen)") -> None:
         """Store a copy of a message on the server (e.g. in Sent), spooled to
@@ -269,9 +277,7 @@ class Actions:
         """Local folders holding a file of each message."""
         root = self.nm.mail_dir
         out: dict[str, set[str]] = {i: set() for i in ids}
-        messages = self.nm.show(
-            _ids_query(ids), entire_thread=False, body=False, include_html=False
-        )
+        messages = self.nm.show(ids_query(ids), entire_thread=False, body=False, include_html=False)
         for m in messages:
             files = m.get("filename") or []
             for f in files if isinstance(files, list) else [files]:
@@ -335,7 +341,7 @@ class Actions:
             if picked:
                 groups.setdefault(picked, []).append(mid)
         for from_folder, group in groups.items():
-            self.nm.tag(_ids_query(group), add=add, remove=remove)
+            self.nm.tag(ids_query(group), add=add, remove=remove)
             self._queue(
                 "move",
                 group,
@@ -349,19 +355,19 @@ class Actions:
     # --- flag actions (Maildir flags; mbsync pushes them) ------------------------
 
     def _do_read(self, ids: list[str], _s: str | None, _f: Any, result: Result) -> None:
-        self.nm.tag(_ids_query(ids), remove=["unread"])
+        self.nm.tag(ids_query(ids), remove=["unread"])
         result.done += len(ids)
 
     def _do_unread(self, ids: list[str], _s: str | None, _f: Any, result: Result) -> None:
-        self.nm.tag(_ids_query(ids), add=["unread"])
+        self.nm.tag(ids_query(ids), add=["unread"])
         result.done += len(ids)
 
     def _do_star(self, ids: list[str], _s: str | None, _f: Any, result: Result) -> None:
-        self.nm.tag(_ids_query(ids), add=["flagged"])
+        self.nm.tag(ids_query(ids), add=["flagged"])
         result.done += len(ids)
 
     def _do_unstar(self, ids: list[str], _s: str | None, _f: Any, result: Result) -> None:
-        self.nm.tag(_ids_query(ids), remove=["flagged"])
+        self.nm.tag(ids_query(ids), remove=["flagged"])
         result.done += len(ids)
 
     # --- folder actions -------------------------------------------------------------
@@ -376,10 +382,10 @@ class Actions:
         if self.account.topology == "allmail":
             # The Inbox is a label in Gmail; archiving removes it.
             group = self.nm.search_messages(
-                f"({_ids_query(ids)}) and tag:inbox", 0, len(ids) + 10, include_excluded=True
+                f"({ids_query(ids)}) and tag:inbox", 0, len(ids) + 10, include_excluded=True
             )
             if group:
-                self.nm.tag(_ids_query(group), remove=["inbox"])
+                self.nm.tag(ids_query(group), remove=["inbox"])
                 self._queue("gmail_archive", group)
                 result.done += len(group)
             return
@@ -404,7 +410,7 @@ class Actions:
         """Back to the inbox: from the viewed folder, or else from Archive,
         Trash and Spam. Not narrowed by where the files are now, because the
         action it undoes may still be queued; the server decides."""
-        self.nm.tag(_ids_query(ids), add=["inbox"], remove=["archive", "deleted", "spam"])
+        self.nm.tag(ids_query(ids), add=["inbox"], remove=["archive", "deleted", "spam"])
         roles = self.account.roles
         if self.account.topology == "allmail":
             # Out of Trash or Spam if it is there, else just the Inbox label.
@@ -461,7 +467,7 @@ class Actions:
         dest = self.account.roles.get(role)
         if not dest:
             raise ActionError(f"This Gmail account has no {role} folder")
-        self.nm.tag(_ids_query(ids), add=add, remove=remove)
+        self.nm.tag(ids_query(ids), add=add, remove=remove)
         roles = self.account.roles
         sources = [roles.get("all", "")] + [
             roles.get(r, "") for r in ("trash", "spam") if r != role

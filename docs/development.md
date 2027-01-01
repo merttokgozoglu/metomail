@@ -36,8 +36,9 @@ METOMAIL_TEST_IMAP=127.0.0.1:11143 pytest # plus end-to-end tests against the de
 
 The end-to-end tests (`tests/integration`) need `notmuch` and `mbsync` (with
 Cyrus SASL's XOAUTH2 plugin, `libsasl2-modules-kdexoauth2` on Debian and
-Ubuntu) on the machine running pytest and skip themselves otherwise. On macOS, run them in a
-container:
+Ubuntu) on the machine running pytest and skip themselves otherwise. On macOS, run
+them in a container; on Ubuntu 26.04 as well, whose AppArmor keeps `/usr/bin/mbsync`
+from the tests' files:
 
 ```bash
 docker build -t metomail-test -f dev/test.Dockerfile .

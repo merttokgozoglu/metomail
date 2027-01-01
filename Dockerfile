@@ -18,9 +18,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
+# mbsync moves because Ubuntu (26.04) has an AppArmor profile for /usr/bin/mbsync
+# that lets it open ~/Mail and little else. AppArmor goes by the path, so in a
+# container without a profile of its own (rootless Podman) the host's profile meets
+# this mbsync too: it could not read its config file, and no mail came.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends notmuch isync libsasl2-modules-kdexoauth2 ca-certificates tini \
  && rm -rf /var/lib/apt/lists/* \
+ && mv /usr/bin/mbsync /usr/local/bin/mbsync \
  && useradd --uid 1000 --create-home --shell /usr/sbin/nologin metomail \
  && install -d -o metomail -g metomail -m 0700 /data
 

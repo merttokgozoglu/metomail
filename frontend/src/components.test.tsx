@@ -269,6 +269,9 @@ describe('SyncBanner', () => {
     const five = ['A', 'B', 'C', 'D', 'E'].map(folder => ({ folder, since }))
     expect(show({ behind: five }).textContent).toContain('2 more folders do not sync.')
     expect(show({ behind: five.slice(1) }).textContent).toContain('1 more folder does not sync.')
+    expect(show({ behind: [{ ...spam, anew: false }] }).textContent).toMatch(/2026[^:]*:?[^:]*\. New mail there/)
+    expect(show({ behind: [{ ...spam, anew: true }] }).textContent)
+      .toContain(': it was made again on the server, and the messages here are from before. New mail there')
   })
   it('survives a server from before it, which says nothing of steps', () => {
     const { step, steps, percent, percent_of, eta_seconds, done, total, downloading, resumes_in, ...old } =

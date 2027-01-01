@@ -16,6 +16,10 @@ One instance is bound to one notmuch database (one account) through the
 
 from __future__ import annotations
 
+import base64
+import codecs
+import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -25,7 +29,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -35,6 +39,17 @@ log = logging.getLogger("metomail.notmuch")
 _THREAD_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 MAX_MESSAGE_ID_LENGTH = 512
 MAX_TAG_LENGTH = 128
+# notmuch keeps a Message-ID of up to this many bytes. A longer one it replaces
+# by RENAMED and the SHA-1 of the id with the NUL that ends it in C, and a
+# missing one by RENAMED and the SHA-1 of the file (measured, 0.38.3 and 0.39).
+KEPT_ID_BYTES = 189
+RENAMED = "notmuch-sha1-"
+NOTHING = 'id:""'  # the query no message matches; an empty one matches all
+_NO_QUERY_RE = re.compile("[\r\n\0\ud800-\udfff]")
+_WORD_RE = re.compile(rb"=\?([^?]*)\?([bBqQ])\?")  # an encoded word begins
+_MSGID_RE = re.compile(
+    rb"^Message-ID[ \t]*:[ \t]*(.*(?:\r?\n[ \t].*)*)", re.IGNORECASE | re.MULTILINE
+)
 
 
 class NotmuchError(RuntimeError):
@@ -52,10 +67,150 @@ def validate_message_id(message_id: str) -> str:
         not isinstance(message_id, str)
         or not message_id
         or len(message_id) > MAX_MESSAGE_ID_LENGTH
-        or any(c in message_id for c in "\r\n\0")
+        or _NO_QUERY_RE.search(message_id)
     ):
         raise ValueError("Invalid message id")
     return message_id
+
+
+def can_name(message_id: str) -> bool:
+    """Whether a query can name this message. A sender can see to it that none
+    can: a line break in an encoded word is one in the id that notmuch keeps."""
+    try:
+        validate_message_id(message_id)
+    except ValueError:
+        return False
+    return True
+
+
+def message_id_in(header: bytes) -> str | None:
+    """A header's Message-ID as notmuch reads it (its lib/message-id.c): inside <>,
+    else the bare value. Empty if no query can name it."""
+    m = _MSGID_RE.search(header)
+    if not m:
+        return None
+    raw = m.group(1).partition(b"\0")[0]  # it ends at a NUL, as in C
+    value = _decoded(re.sub(rb"[\r\n]", b"", raw)).strip(" \t")
+    rest = _past_comments(value).partition("<")[2]  # whatever text comes before it
+    inner, closed, _ = _past_comments(rest).partition(">")  # an unclosed <id counts as well
+    if len(inner.encode("utf-8", "replace")) > len(closed):  # "<x>" is none
+        value = re.sub(r"[ \t](.?)", r"\1", inner)  # of two blanks it drops one
+    elif not value:
+        return None
+    return "" if _NO_QUERY_RE.search(value) else value
+
+
+def _decoded(value: bytes) -> str:
+    """A header value with its encoded words decoded as notmuch's GMime does it.
+    Python's decode_header gives up on all of a header for one odd word, and
+    needs quadratic time."""
+    parts: list[tuple[str, list[bytes]]] = []  # (charset and encoding or nothing, text)
+    done = at = 0
+    while (at := value.find(b"=?", at)) >= 0:
+        word = _WORD_RE.match(value, at)
+        if not word:
+            at = value.find(b"?", at + 2)  # what looks like its charset is passed over
+            if at < 0:
+                break
+            continue
+        end = value.find(b"?=", word.end())
+        if end < 0:
+            break
+        charset = word[1].partition(b"*")[0]
+        if charset:
+            between = value[done:at]
+            if not parts or between.strip(b" \t"):
+                parts.append(("", [between]))
+            kind = f"{charset.decode('latin-1')}?{word[2].decode()}".lower()
+            if parts[-1][0] != kind:
+                parts.append((kind, []))
+            parts[-1][1].append(value[word.end() : end])  # a character can go on in the next
+            done = end + 2
+        at = end + 2
+    parts.append(("", [value[done:]]))
+    return "".join(_decoded_word(kind, b"".join(texts)) for kind, texts in parts)
+
+
+def _decoded_word(kind: str, text: bytes) -> str:
+    if not kind:
+        return "".join(map(_plain, re.split(rb"(?<=[ \t])|(?==\?)", text)))
+    charset, _, encoding = kind.rpartition("?")
+    if encoding == "b":
+        raw = bytearray()
+        for group in re.findall(rb"(?s).{4}", re.sub(rb"[^A-Za-z0-9+/=]", b"", text)):
+            with contextlib.suppress(ValueError):
+                raw += base64.b64decode(group)
+        text = bytes(raw)
+    else:
+        text = re.sub(
+            rb"=([0-9A-Fa-f]{2})", lambda m: bytes.fromhex(m[1].decode()), text.replace(b"_", b" ")
+        )
+    try:
+        codec = codecs.lookup(charset)
+        if "escape" in codec.name:
+            raise LookupError  # Python's own, no charsets
+        decoded = text.decode(codec.name, _EACH_BYTE).replace("\0", "?")
+        return decoded.encode("utf-8", "replace").decode("utf-8")  # UTF-7 can hold half a character
+    except (LookupError, ValueError):
+        return _plain(text.partition(b"\0")[0])
+
+
+def _plain(text: bytes) -> str:
+    """A word of no known charset: Latin-1 if it is not UTF-8."""
+    try:
+        return text.decode("utf-8")
+    except UnicodeDecodeError:
+        return text.decode("latin-1")
+
+
+_EACH_BYTE = "metomail.each-byte"
+codecs.register_error(
+    _EACH_BYTE,
+    lambda e: ("?" * (e.end - e.start), e.end),
+)
+
+
+def _past_comments(value: str) -> str:
+    """A header value from its first character that is no blank or (comment)."""
+    i, depth = 0, 0
+    while i < len(value) and (depth or value[i] in " \t\n\v\f\r("):
+        if value[i] == "\\" and depth:
+            i += 1
+        elif value[i] in "()":
+            depth += 1 if value[i] == "(" else -1
+        i += 1
+    return value[i:]
+
+
+def stored_id(message_id: str) -> str:
+    """The id notmuch has for a message with this Message-ID."""
+    raw = message_id.encode("utf-8", "replace")
+    if len(raw) <= KEPT_ID_BYTES:
+        return message_id
+    return RENAMED + hashlib.sha1(raw + b"\0", usedforsecurity=False).hexdigest()
+
+
+def id_of_file(path: str | Path) -> str | None:
+    """The id notmuch has for the message in this file; None if it is unreadable,
+    or if no query can name it."""
+    try:
+        with open(path, "rb") as f:
+            header = bytearray()
+            for line in f:
+                if not line.strip(b"\r\n"):
+                    break
+                header += line
+            mid = message_id_in(bytes(header))
+            if mid is not None:
+                return stored_id(mid) or None
+            f.seek(0)
+            return RENAMED + hashlib.file_digest(f, _sha1).hexdigest()
+    except OSError:
+        return None
+
+
+def _sha1() -> Any:
+    return hashlib.sha1(usedforsecurity=False)
 
 
 def validate_tag(tag: str) -> str:
@@ -79,6 +234,11 @@ def escape_phrase(value: str) -> str:
 
 def id_query(message_id: str) -> str:
     return f'id:"{escape_phrase(validate_message_id(message_id))}"'
+
+
+def ids_query(message_ids: Iterable[str]) -> str:
+    """A query for all of these messages that one can name."""
+    return " or ".join(id_query(m) for m in message_ids if can_name(m)) or NOTHING
 
 
 def tag_query(tag: str) -> str:
@@ -310,8 +470,7 @@ class Notmuch:
         """Read these messages' files again: lists show the subject and sender
         of the file that was indexed first, although it may be gone."""
         for i in range(0, len(message_ids), 200):
-            query = " or ".join(id_query(m) for m in message_ids[i : i + 200])
-            self.run("reindex", "--", query, check=True)
+            self.run("reindex", "--", ids_query(message_ids[i : i + 200]), check=True)
 
     def tag(self, query: str, add: Sequence[str] = (), remove: Sequence[str] = ()) -> None:
         self.tag_batch([(list(add), list(remove), query)])
@@ -405,16 +564,3 @@ def flatten(tree: Any) -> list[dict[str, Any]]:
         elif isinstance(node, list):
             stack.extend(reversed(node))
     return out
-
-
-def parts_in_order(parts: Any) -> Iterator[dict[str, Any]]:
-    """Every MIME part notmuch show lists, depth first, without recursion."""
-    stack = list(reversed(parts)) if isinstance(parts, list) else []
-    while stack:
-        part = stack.pop()
-        if not isinstance(part, dict):
-            continue
-        yield part
-        content = part.get("content")
-        if str(part.get("content-type", "")).startswith("multipart/") and isinstance(content, list):
-            stack.extend(reversed(content))

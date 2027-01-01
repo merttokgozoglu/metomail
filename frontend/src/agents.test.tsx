@@ -578,6 +578,9 @@ describe('Settings → Agents', () => {
     vi.stubGlobal('confirm', vi.fn(() => true))
     settings()
     await screen.findByText('Old Cursor')
+    // The focus moves in an effect: a moment after the row is gone.
+    const focused = (role: string, name: string | RegExp) =>
+      waitFor(() => expect(document.activeElement).toBe(screen.getByRole(role, { name })))
     const revoke = async (name: RegExp) => {
       const button = screen.getByRole('button', { name }) as HTMLButtonElement
       button.focus()
@@ -586,11 +589,11 @@ describe('Settings → Agents', () => {
       await waitFor(() => expect(screen.queryByRole('button', { name })).toBeNull())
     }
     await revoke(/^Revoke Claude Code/)        // the middle one: the next row's button
-    expect(document.activeElement).toBe(screen.getByRole('button', { name: /^Revoke Old Cursor/ }))
+    await focused('button', /^Revoke Old Cursor/)
     await revoke(/^Revoke Old Cursor/)         // the last one: the previous row's
-    expect(document.activeElement).toBe(screen.getByRole('button', { name: /^Revoke Codex/ }))
+    await focused('button', /^Revoke Codex/)
     await revoke(/^Revoke Codex/)              // none left: the heading
-    expect(document.activeElement).toBe(screen.getByRole('heading', { name: 'Tokens' }))
+    await focused('heading', 'Tokens')
   })
 
   it('asks the browser before a reload or closing the tab while the token is held', async () => {

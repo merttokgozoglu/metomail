@@ -32,6 +32,15 @@ synchronisation and `notmuch` for indexing and search.
    recovers, unless the folder could then get a message twice. A folder that
    mbsync refuses all the same is named on the page, with the time it last
    synced.
+   A folder that was deleted and made again on the server has a new
+   UIDVALIDITY. mbsync accepts that when no message it has paired contradicts
+   it, but goes on from the old folder's last number, and would never fetch the
+   messages up to that one. `mbsync_state.py` sees the new UIDVALIDITY in
+   mbsync's state file, sets that number (`MaxPulledUid`) to 0, drops the pairs
+   whose message is not here, and mbsync runs once more. When mbsync refuses the folder, and no message is in it here, its
+   state file goes and mbsync begins anew. With messages here nothing is
+   changed: they may be the only ones there are. The page then says what
+   happened ([how to go on](deployment.md#a-folder-that-was-made-again-on-the-server)).
 2. **Read.** API requests run `notmuch search` / `notmuch show` against the
    account's own database. Gmail syntax is translated by
    `metomail/query.py`, a tokenizer rather than a pile of regexes, so
@@ -100,6 +109,15 @@ Probing the server once, when an account is added, decides between:
   the same `WriteClient`. Labels are imported with `X-GM-LABELS`,
   incrementally via CONDSTORE; Gmail labels named like a system tag (e.g.
   "Spam") become "Spam (label)".
+  They are matched on Message-ID. Where that does not lead to the message (Gmail
+  stops reading at a broken header line, and notmuch has its own ids,
+  `notmuch-sha1-…`, for missing ones and those over 189 bytes), its UID does,
+  through mbsync's state and the file's name. Each sync reads the labels of new
+  mail first. Then it asks for the UIDs of what changed, puts them on a list, and
+  reads the labels of what is on it. Where Gmail refuses a batch or ends the
+  connection, metomail asks for it in halves, over a new connection if need be,
+  until the message that it is about is alone. That one, and what mbsync has not
+  stored yet, stays on the list for up to 300 syncs; the others do not wait.
 
 ## Local archives and imports
 
@@ -186,6 +204,7 @@ never the session, settings or "delete forever".
 | `providers.py` | presets for well-known providers |
 | `mbsync.py` | generated mbsync config, running mbsync |
 | `mbsync_journal.py` | mending mbsync's journal after a crash |
+| `mbsync_state.py` | mbsync's state of a folder that was made again on the server |
 | `lists.py` | what a large folder has on the server, kept between syncs |
 | `relay.py` | between mbsync and the server: answers with those lists |
 | `maildir.py` | notmuch config, folder-derived tags |

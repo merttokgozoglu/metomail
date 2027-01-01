@@ -41,6 +41,7 @@ IGNORE = (
     ".mbsyncstate.journal",
     ".mbsyncstate.new",
     ".mbsyncstate.lock",
+    ".mbsyncstate.metomail",
     ".uidvalidity",
     ".isyncuidmap.db",
     ".metomail",

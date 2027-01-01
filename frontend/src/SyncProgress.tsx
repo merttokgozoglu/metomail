@@ -18,9 +18,10 @@ const folderName = (folder: string) =>
 /** Which folders do not sync, and since when; '' when all do. */
 export function notSyncing(s?: SyncStatus): string {
   const behind = s?.behind ?? []
-  const said = behind.slice(0, 3).map(b => b.since
-    ? `${folderName(b.folder)} has not synced since ${formatMessageDate('', b.since).full}.`
-    : `${folderName(b.folder)} has never synced.`)
+  const said = behind.slice(0, 3).map(b => (b.since
+    ? `${folderName(b.folder)} has not synced since ${formatMessageDate('', b.since).full}`
+    : `${folderName(b.folder)} has never synced`)
+    + (b.anew ? ': it was made again on the server, and the messages here are from before.' : '.'))
   const more = behind.length - said.length
   if (more) said.push(more === 1 ? '1 more folder does not sync.' : `${more} more folders do not sync.`)
   return said.join(' ')

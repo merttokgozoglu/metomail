@@ -89,11 +89,42 @@ def test_one_image_referenced_thousands_of_times_is_inlined_within_a_budget(tmp_
     assert normal.count("data:image/png;base64,") == 3
 
 
-@pytest.mark.parametrize("hostile", ["<" * 200_000, "<style>" * 30_000, "<a<b" * 50_000])
+@pytest.mark.parametrize(
+    "hostile",
+    [
+        "<" * 200_000,
+        "<style>" * 30_000,
+        "<a<b" * 50_000,
+        "<!--" * 50_000,
+        "<!-->" * 40_000,
+        "<title></title" * 15_000,
+        "<blockquote>" * 20_000,
+        "<blockquote type=cite>" * 20_000,
+        "</blockquote" * 20_000,
+        '<a "' * 50_000,
+        "<a x='" * 50_000,
+        "<a x=" * 50_000 + "'",
+        "<a" + " x='y'" * 40_000,
+        "<a x" + "=" * 200_000,
+        "<a x=" + " " * 200_000,
+        "<svg><title/>" * 20_000,
+        "<textarea>" * 20_000,
+        "<a =" * 50_000,
+        "<a" + " x" * 100_000,
+        "<a x" + " " * 200_000 + "y",
+        "&#" + "0" * 200_000,
+        "&#" * 100_000,
+        "</a><a>" * 30_000,
+        "<!x" * 60_000,
+        "</" * 100_000,
+    ],
+)
 def test_html_to_text_is_linear(hostile: str) -> None:
-    started = time.perf_counter()
+    started = time.process_time()
     service.html_to_text(hostile)
-    assert time.perf_counter() - started < 1.0  # quadratic took 16 s on 200 KB
+    service.html_to_text(hostile, quotes=False)
+    service._snippet_text([_part("html", hostile)])
+    assert time.process_time() - started < 1.0  # quadratic took 16 s on 200 KB
 
 
 def test_html_to_text_keeps_only_visible_text() -> None:
@@ -101,7 +132,183 @@ def test_html_to_text_keeps_only_visible_text() -> None:
         "<p>Hello&nbsp;<b>world</b></p><STYLE type=x>p{}</style >"
         "<script>alert(1)</script>after<style>never closed"
     )
-    assert " ".join(service.html_to_text(markup).split()) == "Hello world after"
+    assert service.html_to_text(markup) == "Hello world\nafter"
+
+
+@pytest.mark.parametrize(
+    ("markup", "text"),
+    [
+        # Outlook's settings; 42 % of the live inbox's HTML mail began with "96".
+        ("<!--[if mso]><xml><o:PixelsPerInch>96</o:PixelsPerInch></xml><![endif]-->Hi", "Hi"),
+        ("<!--[if !mso]><!-->Shown elsewhere<!--<![endif]-->", "Shown elsewhere"),
+        ("<head><TITLE>$title</TITLE ></head><body>Dear you", "Dear you"),
+        ("a<!-->b<!--->c<!-- x --!>d<!-- <b>y</b> > -->e", "abcde"),
+        ("a<!-- never closed <b>b</b>", "a"),
+        ("<titles>a</titles><styled>b", "ab"),
+        # React puts a comment between any two pieces of a text.
+        (
+            "<p>You paid $<!-- -->12<!-- -->.<!-- -->50</p>https://x.test/<!-- -->7<!-- -->?k",
+            "You paid $12.50\nhttps://x.test/7?k",
+        ),
+        # Lower-casing makes "\u0130" two characters: the cut after it was off.
+        ("\u0130\u0130\u0130\u0130<style>p{}</style>\u0130yi", "\u0130\u0130\u0130\u0130 \u0130yi"),
+        ("a<\u017ftyle>b", "a<\u017ftyle>b"),  # no tag, for a browser
+        # A tag within a word, and what stands apart without a line of its own.
+        ("Hi <b>Ann</b>, <a href=x>x.test</a>, <span>1</span>5.", "Hi Ann, x.test, 15."),
+        ("<tr><td>Total</td><td>5</td></tr><tr><td>Tax</td></tr>", "Total 5\nTax"),
+        (
+            "Hi<br>there<br/>you<div>all</div><ul><li>1</li><li>2</li></ul>",
+            "Hi\nthere\nyou\nall\n1\n2",
+        ),
+        # What only looks like the start of something, in a tag's attribute.
+        ('a<a title="<!-- x">b</a>c', "abc"),
+        ("a<img alt='<title>'>b<img alt=\"it's > <style>\">c", "a b c"),
+        ("a<img alt = '>' src=x>b<a href=it's>c</a><a href=\"\">d", "a bc d"),
+        ("a<svg><title/><path/></svg>b<svg><title>t</title></svg>c", "ab c"),
+        ("a<svg/><title/>b</title>c", "a c"),
+        ("a<svg><style>p{}</svg>b<style>p{}</svg>c", "a b"),
+        ("a<!--!>b-->c", "ac"),
+        ("1 < 2 <3 <> & 4 &lt;b&gt;", "1 < 2 <3 <> & 4 <b>"),
+        ("a<!DOCTYPE html><?xml x?><![endif]></>b", "ab"),
+        ('a<a href="never closed>b</a>', "a"),
+        ("a<b", "a"),
+        ("a<B x='>y", "a"),
+        ("a<fieldset>b", "a b"),
+        ('a</\u00e9>b</\u015eirket c=">">d', 'ab">d'),  # comments, for a browser
+        ('a<b =">b</b>c<i x = y ="z>">d', 'abc">d'),
+        ("a<b x='>'y=z\"w>b", "ab"),
+        ('a<br/=">">b', 'a\n">b'),
+        (
+            "a<textarea><!-- &lt;b&gt;</textarea>b<xmp><b></xmp>c<iframe><!--</iframe>d",
+            "a <!-- <b> b <b> c d",
+        ),
+        ("<xmp>&lt;&#65;</xmp>", "&lt;&#65;"),
+        ("a<noembed><!--</noembed>b<noframes>x</noframes>c<textarea>d", "a b c d"),
+        ("Dear you,</br>12 is on</br>its way", "Dear you,\n12 is on\nits way"),
+        ("<a href=x><span>Yes</span></a><a href=y>No</a>, <a>1</a>2", "Yes No, 12"),
+        ("<a href='x'><b>Q3</b></a><a id=b href=\"x\">-report</a><a href=y>!</a>", "Q3-report !"),
+        ("<span style='display: block'>1</span><span style=\"x:y;display:flex\">2</span>", "1 2"),
+        ("<b style='display : grid'>1</b>2<b>3</b>4", "1 234"),
+        ("<b style=display:block>1<b>2</b>3</b>4<i style=display:block></i>", "123 4"),
+        ("a<title\x0b>b</title>c<title>d</title-x>e</title\f>f", "abc f"),
+        ("a<svg><title>b</svg-x>c</svg>d", "a d"),
+        ("<details><summary>a</summary>b</details><fieldset><legend>c</legend>d", "a b c d"),
+        (
+            "a&#" + "9" * 5000 + ";b&#" + "0" * 5000 + "65;&#0;&#65 &#x41;&#;",
+            "a\ufffdbA\ufffdA A&#;",
+        ),
+        ("a<!b", "a"),
+        ("a</style>b</title>c", "abc"),
+        ("a<style>p{}</styles>b</style>c", "a c"),
+    ],
+)
+def test_html_to_text_shows_what_a_browser_would(markup: str, text: str) -> None:
+    assert service.html_to_text(markup) == text
+
+
+def _part(kind: str, content: str, filename: str = "") -> dict:
+    part = {"content-type": f"text/{kind}", "content": content}
+    return part | ({"content-disposition": "inline", "filename": filename} if filename else {})
+
+
+def _multi(kind: str, *parts: dict) -> dict:
+    return {"content-type": f"multipart/{kind}", "content": list(parts)}
+
+
+def _mail(body: dict) -> dict:
+    """An email that is a part of another one, shown in it."""
+    inner = [{"headers": {"Subject": "s"}, "body": [body]}]
+    return {"content-type": "message/rfc822", "content-disposition": "inline", "content": inner}
+
+
+FOOTER = _part("plain", "--\nList")
+PICTURE = _part("html", "<img src=x>")
+
+
+@pytest.mark.parametrize(
+    ("body", "snippet"),
+    [
+        # Of two forms of a body, the one the reader shows.
+        (
+            _multi("alternative", _part("plain", "*****\nhttps://x/1"), _part("html", "<p>New")),
+            "New",
+        ),
+        (_multi("alternative", _part("plain", "Words"), PICTURE), "Words"),
+        (
+            _multi("mixed", _multi("alternative", _part("plain", "Words"), PICTURE), FOOTER),
+            "Words -- List",
+        ),
+        (
+            _multi(
+                "mixed",
+                _multi("alternative", _part("plain", "Words"), _part("html", "No", "a.html")),
+                FOOTER,
+            ),
+            "Words -- List",
+        ),
+        (
+            _multi(
+                "mixed",
+                _multi("alternative", _part("plain", "1"), _part("html", "One")),
+                _multi("alternative", _part("plain", "2"), _multi("related", _part("html", "Two"))),
+            ),
+            "One Two",
+        ),
+        # Not two forms: a text, and what a mailing list adds below it.
+        (_multi("mixed", _part("plain", "Words"), _part("html", "<p>List")), "Words List"),
+        # A head longer than what is read of a body.
+        (
+            _part("html", "<style>" + "p{}" * 30_000 + "</style><p>After the style"),
+            "After the style",
+        ),
+        (_part("html", "<p>Short" + "<td x='" + "y" * 40_000 + "'>"), "Short"),
+        # What a reply quotes stays out, unless there is nothing else.
+        (
+            _part("html", "<blockquote type=cite>a<blockquote>b</blockquote>c</blockquote>Mine"),
+            "Mine",
+        ),
+        (_part("html", "Mine</blockquote> too<blockquote type='cite'>quoted"), "Mine too"),
+        (_part("html", "<blockquote type=cite><textarea>quoted</textarea></blockquote>Me"), "Me"),
+        (_part("html", 'Mine<blockquote class="gmail_quote" style="x">quoted'), "Mine"),
+        (_part("html", "<blockquote type=cite>Begin forwarded message"), "Begin forwarded message"),
+        (_part("plain", "> quoted\nMine"), "Mine"),
+        (_part("plain", "> quoted"), "> quoted"),
+        (_part("html", "<div>&gt; quoted</div><div>Mine</div>"), "Mine"),
+        (_part("html", "Hi<br>&gt; quoted<br>Mine"), "Hi Mine"),
+        (
+            _multi("alternative", _part("plain", "Mine"), _part("html", "&gt; quoted")),
+            "Mine",
+        ),
+        # A <blockquote> for the looks: a newsletter's, and Gmail's indentation.
+        (_part("html", "<blockquote>News</blockquote>Unsubscribe"), "News Unsubscribe"),
+        (
+            _part(
+                "html",
+                'Bring <blockquote class="gmail_quote" style="border: none">a hat</blockquote>',
+            ),
+            "Bring a hat",
+        ),
+        # The content of a file, unless it is the whole message.
+        (_part("plain", "Words", "body.txt"), "Words"),
+        (_mail(_part("plain", "SECRET", "a.txt")), ""),
+        (
+            _mail(_multi("mixed", _part("plain", "See it"), _part("plain", "SECRET", "a.txt"))),
+            "See it",
+        ),
+    ],
+)
+def test_snippet_begins_as_the_message_does(body: dict, snippet: str) -> None:
+    assert service._snippet_text([body]) == snippet
+
+
+def test_a_snippet_takes_no_more_of_a_message_than_it_needs() -> None:
+    assert service.html_to_text("ab<i>" * 9, most=5) == "ababab"
+    assert service.html_to_text("ab<i>" * 9, tags=2) == "ababab"
+    for hostile in ("ab<!-->" * 300_000, "a\n" * 1_000_000):
+        started = time.process_time()
+        parts = [_part("html", hostile)] * 40
+        assert service._snippet_text([_multi("mixed", *parts)]).startswith("a")
+        assert time.process_time() - started < 1.5  # 7 s when all of it was read
 
 
 @needs_notmuch
@@ -115,9 +322,9 @@ def test_snippets_stay_fast_on_a_hostile_message(tmp_path: Path) -> None:
 
 
 def test_charset_meta_regex_is_linear() -> None:
-    started = time.perf_counter()
+    started = time.process_time()
     mime.strip_charset_meta('<meta charset="x"' + " " * 200_000 + "x")
-    assert time.perf_counter() - started < 0.5
+    assert time.process_time() - started < 0.5
     assert mime.strip_charset_meta('a<meta charset="latin1" />b<META CHARSET="x">c') == "abc"
 
 

@@ -35,8 +35,9 @@ from metomail.notmuch import (
     escape_phrase,
     flatten,
     folder_query,
+    id_of_file,
     id_query,
-    parts_in_order,
+    ids_query,
     tag_query,
     validate_message_id,
     validate_tag,
@@ -288,9 +289,7 @@ class AccountService:
         return {
             "thread_id": t.get("thread", ""),
             "subject": t.get("subject") or "(no subject)",
-            # notmuch separates authors of matching and non-matching messages
-            # with "| "; to a reader both are just participants.
-            "authors": t.get("authors", "").replace("| ", ", "),
+            "authors": _participants(t),
             "date_relative": t.get("date_relative", ""),
             "timestamp": t.get("timestamp", 0),
             "matched": t.get("matched", 0),
@@ -305,7 +304,7 @@ class AccountService:
             by_id = {
                 m["id"]: m
                 for m in self.nm.show(
-                    " or ".join(id_query(i) for i in ids),
+                    ids_query(ids),
                     entire_thread=False,
                     body=False,
                     include_html=False,
@@ -351,19 +350,18 @@ class AccountService:
             except OSError:
                 continue
             if lo <= size <= hi:
-                mid = message_id_from_file(path)
+                mid = id_of_file(path)
                 if mid and mid not in seen:
                     seen.add(mid)
                     matched_ids.append(mid)
         page_ids = matched_ids[page * page_size : (page + 1) * page_size]
         rows: list[dict[str, Any]] = []
         if page_ids:
-            query = " or ".join(id_query(m) for m in page_ids if _safe_id(m))
-            if query:
-                rows = [
-                    self._thread_row(t)
-                    for t in self.nm.search_threads(query, 0, page_size, include_excluded=True)
-                ]
+            query = ids_query(page_ids)
+            rows = [
+                self._thread_row(t)
+                for t in self.nm.search_threads(query, 0, page_size, include_excluded=True)
+            ]
         return {
             "threads": rows,
             "total": len(matched_ids),
@@ -406,7 +404,7 @@ class AccountService:
             "--include-html",
             "--exclude=false",
             "--",
-            " or ".join(id_query(mid) for mid in newest.values()),
+            ids_query(newest.values()),
         )
         for msg in flatten(raw):
             owner = id_to_thread.get(str(msg.get("id", "")))
@@ -501,7 +499,11 @@ class AccountService:
                 # A file, as the reader's file list sees it: its content stays
                 # out of what an agent reads, unless it is the whole message.
                 if isinstance(content, str) and single and not _is_attachment(part):
-                    filed_text.append(content if ctype == "text/plain" else html_to_text(content))
+                    filed_text.append(
+                        content
+                        if ctype == "text/plain"
+                        else html_to_text(content[: QUOTABLE_TEXT * 4])
+                    )
                 continue
             if ctype == "text/html" and part.get("content-disposition") != "attachment":
                 html_parts.append(part.get("content", ""))
@@ -551,7 +553,7 @@ class AccountService:
             # HTML-only mail: replies and forwards quote body_text, and quoted
             # nothing at all (compose audit).
             source = "\n".join(p for p in html_parts if isinstance(p, str))
-            body_text = html_to_text(source[: QUOTABLE_TEXT * 4], lines=True)[:QUOTABLE_TEXT]
+            body_text = html_to_text(source[: QUOTABLE_TEXT * 4])[:QUOTABLE_TEXT]
         if without_files and not body_text.strip() and filed_text:
             # A message that is nothing but one named inline text part (some
             # gateways send one): that text is the message, not a file beside it.
@@ -884,7 +886,7 @@ class AccountService:
         if thread_ids:
             parts.append(" or ".join(f"thread:{validate_thread_id(t)}" for t in thread_ids))
         if message_ids:
-            parts.append(" or ".join(id_query(m) for m in message_ids))
+            parts.append(ids_query(message_ids))
         if query is not None:
             translated = self.translate(query).query
             if translated == "*":
@@ -911,15 +913,20 @@ def _addresses(header: str) -> list[dict[str, str]]:
     return out
 
 
+def _participants(thread: dict[str, Any]) -> str:
+    """notmuch puts "| " after the authors of the matching messages, before those
+    of the others; to a reader all are participants. It puts none when every
+    message matches, and a name can hold one of its own ("Shop | News")."""
+    authors = str(thread.get("authors", ""))
+    if thread.get("matched", 0) >= thread.get("total", 0):
+        return authors
+    return re.sub(r"(?<!\s)\| ", ", ", authors, count=1)
+
+
 # Characters of a body that a snippet is made from: enough for the ~200 shown,
 # and a bound on work done on sender-controlled HTML.
 SNIPPET_SOURCE = 32_000
-_TAG_RE = re.compile(r"<[^<>]*>")  # linear: never backtracks across another "<"
-# Tags that end a line of text; one alternation over a tag name, so linear too.
-_BLOCK_RE = re.compile(
-    r"<(?:br|/?p|/?div|/li|/tr|/h[1-6]|/?blockquote|/?pre|hr|/table|/ul|/ol)\b[^<>]*>",
-    re.IGNORECASE,
-)
+SNIPPET_TAGS = 10_000
 QUOTABLE_TEXT = 500_000  # characters of an HTML-only body offered as text
 # Whatever sits between angle brackets: linear, as the class excludes both
 # brackets. An id pattern with "@" in the middle took quadratic time on a long
@@ -944,7 +951,7 @@ def _written_text(raw: mime.EmailMessage, files: list[dict[str, Any]]) -> str:
         elif kind == "text/html" and not markup:
             markup = mime.part_text(part)
     if not text.strip() and markup:
-        text = html_to_text(markup[: QUOTABLE_TEXT * 4], lines=True)[:QUOTABLE_TEXT]
+        text = html_to_text(markup[: QUOTABLE_TEXT * 4])[:QUOTABLE_TEXT]
     return text
 
 
@@ -967,40 +974,126 @@ def _usable_id(token: str) -> bool:
     )
 
 
-def html_to_text(markup: str, lines: bool = False) -> str:
-    """The visible text of an HTML fragment, in time linear in its length.
+# The start of a tag or comment; "a < b" is none.
+_MARKUP_RE = re.compile(r"<(?:(!--)|[a-z/!?])", re.IGNORECASE | re.ASCII)
+# A tag with its attributes: a ">" within quotes does not end it. Possessive, or a
+# quote that never closes would be looked for again from every tag before it.
+# An attribute's name can begin with "=", and what follows is then no value.
+# The blanks are HTML's: a vertical tab is a letter of a name there.
+_TAG_RE = re.compile(
+    r"<(/?)([a-z][^ \t\n\r\f/>]*+)"
+    r"((?:[ \t\n\r\f/]++|[^ \t\n\r\f/>][^ \t\n\r\f/>=]*+"
+    r"(?:[ \t\n\r\f]*+=[ \t\n\r\f]*+(?:\"[^\"]*+\"|'[^']*+'|(?![\"'])[^ \t\n\r\f>]*+)"
+    r"|(?![ \t\n\r\f]*+=)))*+)>",
+    re.IGNORECASE | re.ASCII,
+)
+_UNFINISHED_RE = re.compile(r"</?[a-z]", re.IGNORECASE | re.ASCII)  # not "</\u00e9>"
+# "&#65;" with more digits than any character has: int() refuses 4,300 of them.
+_LONG_NUMBER_RE = re.compile(r"(?<=&#)0*(?=[0-9])([0-9]{1,8})[0-9]*+")
+_COMMENT_END = re.compile(r"(?:(?<=<!--)-?|--!?)>")  # "<!-->" is a whole one
+# Elements whose text is not shown, and those that show it as it is written. ASCII,
+# or "\u017f" would count as an "s". In a picture they are elements like others, and
+# end with it at the latest.
+_UNSEEN = ("style", "script", "title", "iframe", "noembed", "noframes")
+_AS_WRITTEN = ("textarea", "xmp")
+_NAME_ENDS = r"(?=[ \t\n\r\f/>]|\Z)"
+_UNSEEN_END, _UNSEEN_END_IN_SVG = (
+    {
+        name: re.compile(rf"{or_at}</{name}{_NAME_ENDS}[^>]*+(?:>|\Z)", re.IGNORECASE | re.ASCII)
+        for name in (*_UNSEEN, *_AS_WRITTEN)
+    }
+    for or_at in ("", rf"(?=</svg{_NAME_ENDS})|")
+)
+_HEADINGS = frozenset(f"h{n}" for n in range(1, 7))
+# What ends a line of text, and what only keeps the words beside it apart.
+_LINE_STARTS = frozenset({"br", "p", "div", "blockquote", "pre", "hr"})
+_LINE_ENDS = _HEADINGS | {"br", "p", "div", "blockquote", "pre", "li", "tr", "table", "ul", "ol"}
+_APART = _HEADINGS | frozenset(
+    "address article aside button caption center dd details dl dt fieldset figcaption figure "  # noqa: SIM905
+    "footer form header img legend li main nav ol option section summary table td th tr ul".split()
+)
+_BLOCK_STYLE_RE = re.compile(
+    r"\bdisplay\s*:\s*(?:block|flex|grid|list-item|table)", re.IGNORECASE | re.ASCII
+)
+_HREF_RE = re.compile(r"\bhref\s*=\s*(\"[^\"]*|'[^']*|[^\s\"']+)", re.IGNORECASE | re.ASCII)
+# A <blockquote> that holds what a reply quotes, as mail programs mark it. Others
+# are for the looks: Gmail indents with one that has no border.
+_CITES_RE = re.compile(r"\btype\s*=\s*[\"']?cite\b|\w_quote\b", re.IGNORECASE | re.ASCII)
+_BORDERLESS_RE = re.compile(r"\bborder:\s*none", re.IGNORECASE | re.ASCII)
 
-    Style and script blocks are skipped with str.find rather than a lazy regex,
-    which costs quadratic time on a body of unclosed "<style>" tags (a 200 KB
-    message took 16 s; robustness audit).
+
+def html_to_text(
+    markup: str, quotes: bool = True, most: int | None = None, tags: int | None = None
+) -> str:
+    """The text a browser shows for an HTML fragment, in time linear in its length.
+
+    Without ``quotes``, what a reply quotes is left out. ``most`` characters of
+    text or ``tags`` tags are enough, for a preview.
     """
-    lower = markup.lower()
     out: list[str] = []
-    i = 0
-    next_style, next_script = lower.find("<style"), lower.find("<script")
-    while True:
-        if 0 <= next_style < i:
-            next_style = lower.find("<style", i)
-        if 0 <= next_script < i:
-            next_script = lower.find("<script", i)
-        starts = [p for p in (next_style, next_script) if p >= 0]
-        if not starts:
-            out.append(markup[i:])
+    i = size = seen = in_svg = in_quote = link_end = 0
+    link = ""  # where the last one leads
+    blocks: dict[str, list[bool]] = {}  # open elements by name; which are blocks by their style
+    while m := _MARKUP_RE.search(markup, i):
+        if not in_quote:
+            out.append(markup[i : m.start()])
+            size += m.start() - i
+        seen += 1
+        if (most and size >= most) or (tags and seen > tags):
             break
-        start = min(starts)
-        out.append(markup[i:start])
-        closing = "</style" if start == next_style else "</script"
-        end = lower.find(closing, start)
-        if end < 0:
-            break  # unclosed: nothing after it is visible text
-        gt = lower.find(">", end)
-        i = len(markup) if gt < 0 else gt + 1
-    visible = " ".join(out)
-    if not lines:
-        return html.unescape(_TAG_RE.sub(" ", visible))
-    # Keep the lines (for a reply's quote): break at block tags, then tidy.
-    text = html.unescape(_TAG_RE.sub("", _BLOCK_RE.sub("\n", visible)))
-    rows = [" ".join(row.split()) for row in text.replace("\xa0", " ").splitlines()]
+        if m.group(1):  # a comment
+            end = _COMMENT_END.search(markup, m.end())
+            if not end:
+                break  # as with all that follows: nothing after it is shown
+            i = end.end()
+            continue
+        tag = _TAG_RE.match(markup, m.start())
+        if not tag:
+            i = markup.find(">", m.start()) + 1
+            if not i or _UNFINISHED_RE.match(markup, m.start()):
+                break
+            continue  # <!DOCTYPE>, <![endif]>, <?xml?>, </>
+        i = tag.end()
+        closes, name, rest = tag.group(1), tag.group(2).lower(), tag.group(3)
+        empty = rest.endswith("/")
+        if name in _UNSEEN_END and not closes and not (in_svg and empty):
+            out.append(" ")
+            end = (_UNSEEN_END_IN_SVG if in_svg else _UNSEEN_END)[name].search(markup, i)
+            if name in _AS_WRITTEN and not in_quote:
+                text = markup[i : end.start() if end else len(markup)]
+                out += text.replace("&", "&amp;") if name == "xmp" else text, " "
+            if not end:
+                break
+            i = end.end()
+        elif name == "svg" and not empty:
+            in_svg = max(0, in_svg - 1) if closes else in_svg + 1
+        elif name == "blockquote" and not quotes:
+            if closes:
+                in_quote = max(0, in_quote - 1)
+            elif in_quote or (_CITES_RE.search(rest) and not _BORDERLESS_RE.search(rest)):
+                in_quote += 1
+        opened = blocks.get(name)
+        if closes:
+            block = bool(opened and opened.pop())
+        else:
+            block = bool(_BLOCK_STYLE_RE.search(rest))
+            if block or opened:
+                blocks.setdefault(name, []).append(block)
+        if name in (_LINE_ENDS if closes else _LINE_STARTS):
+            out.append("\n")
+        elif name in _APART or block:
+            out.append(" ")
+        elif name == "a" and not closes:
+            before, link = link, href[1].strip("\"'") if (href := _HREF_RE.search(rest)) else ""
+            if link_end == tag.start() and link != before:  # a menu, or Yes, No and Maybe
+                out.append(" ")
+        if name == "a" and closes:
+            link_end = i
+    else:
+        if not in_quote:
+            out.append(markup[i:])
+    text = html.unescape(_LONG_NUMBER_RE.sub(r"\1", "".join(out))).replace("\xa0", " ")
+    rows = [" ".join(row.split()) for row in text.splitlines()]
     return re.sub(r"\n{3,}", "\n\n", "\n".join(rows)).strip()
 
 
@@ -1008,15 +1101,15 @@ _FORWARDED = "x-metomail/forwarded"
 _FORWARD_HEADERS = ("From", "Date", "Subject", "To", "Cc")
 
 
-def _body_parts(parts: Any) -> Iterator[tuple[dict[str, Any], bool]]:
+def _body_parts(parts: Any) -> Iterator[tuple[dict[str, Any], dict[str, Any] | None]]:
     """(part, covered) for every part notmuch show lists, depth first, without
-    recursion; ``covered`` when a multipart/alternative also offers HTML.
+    recursion; ``covered``: the multipart/alternative it is in, if that offers HTML.
 
     An email forwarded inline (message/rfc822 with an inline disposition) is
     neither an attachment nor body text to notmuch: it was shown nowhere.
     It comes out as a forwarded-message header, then its own parts."""
-    stack: list[tuple[Any, bool]] = (
-        [(p, False) for p in reversed(parts)] if isinstance(parts, list) else []
+    stack: list[tuple[Any, dict[str, Any] | None]] = (
+        [(p, None) for p in reversed(parts)] if isinstance(parts, list) else []
     )
     while stack:
         part, covered = stack.pop()
@@ -1027,10 +1120,10 @@ def _body_parts(parts: Any) -> Iterator[tuple[dict[str, Any], bool]]:
         if ctype == "message/rfc822" and part.get("content-disposition") == "inline":
             inner = content[0] if isinstance(content, list) and content else None
             if isinstance(inner, dict):
-                yield _forward_header(inner.get("headers")), False
+                yield _forward_header(inner.get("headers")), None
                 body = inner.get("body")
                 if isinstance(body, list):
-                    stack.extend((p, False) for p in reversed(body))
+                    stack.extend((p, None) for p in reversed(body))
             continue
         yield part, covered
         if ctype.startswith("multipart/") and isinstance(content, list):
@@ -1042,7 +1135,8 @@ def _body_parts(parts: Any) -> Iterator[tuple[dict[str, Any], bool]]:
                 )
                 for c in content
             )
-            stack.extend((c, covered or richer) for c in reversed(content))
+            inside = covered or (part if richer else None)
+            stack.extend((c, inside) for c in reversed(content))
 
 
 def _forward_header(headers: Any) -> dict[str, Any]:
@@ -1082,26 +1176,49 @@ def _single_part(body: list[Any]) -> bool:
 
 
 def _snippet_text(parts: list[Any]) -> str:
-    texts: list[str] = []
-    htmls: list[str] = []
+    """The first words of a message, as the reader shows it: of a body in two forms
+    from the HTML one, as the plain one is often a poor copy of it, with long
+    links and rows of signs. Without what it quotes, unless there is nothing else."""
+    # (HTML, plain) texts: of one alternative, or one part that has none.
+    bodies: list[tuple[list[str], list[str]]] = []
+    left = QUOTABLE_TEXT * 4
     single = _single_part(parts)
-    for p in parts_in_order(parts):
+    last: Any = None
+    for p, alternative in _body_parts(parts):
+        ctype, content = p.get("content-type", ""), p.get("content")
+        if ctype not in ("text/plain", "text/html") or not isinstance(content, str):
+            continue
         # Files stay out, also an "inline" text file (Apple Mail), whose start
         # would otherwise show as the message's snippet; a message that is one
         # named inline part keeps it as its text.
-        if _is_attachment(p) or (_is_file(p) and not single):
+        if _is_attachment(p) or (_is_file(p) and not (single and p is parts[0])):
             continue
-        ctype = p.get("content-type", "")
-        if ctype == "text/plain" and isinstance(p.get("content"), str):
-            texts.append(p["content"])
-        elif ctype == "text/html" and isinstance(p.get("content"), str):
-            htmls.append(p["content"])
-    text = " ".join(texts)[:SNIPPET_SOURCE]
-    if not text.strip() and htmls:
-        text = html_to_text(" ".join(htmls)[:SNIPPET_SOURCE])
-    # Drop quoted replies so the snippet shows what is new.
-    lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith(">")]
-    return re.sub(r"\s+", " ", " ".join(lines)).strip()
+        if alternative is None or alternative is not last:
+            bodies.append(([], []))
+        last = alternative
+        if ctype == "text/html":
+            bodies[-1][0].append(content[:left])
+            left = max(0, left - len(content))
+        else:
+            bodies[-1][1].append(content[:SNIPPET_SOURCE])
+
+    for quotes in (False, True):
+        text = " ".join(
+            _first_of(
+                [html_to_text(h, quotes, SNIPPET_SOURCE, SNIPPET_TAGS) for h in htmls], quotes
+            )
+            or _first_of(plains, quotes)
+            for htmls, plains in bodies
+        )
+        if text.strip():
+            break
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _first_of(texts: list[str], quotes: bool) -> str:
+    """The lines of these texts, without quoted ones (">") unless ``quotes``."""
+    lines = [ln for text in texts for ln in text.splitlines()]
+    return "\n".join(ln for ln in lines if quotes or not ln.lstrip().startswith(">")).strip()
 
 
 def message_id_from_file(path: str) -> str | None:
@@ -1118,14 +1235,6 @@ def message_id_from_file(path: str) -> str | None:
     except OSError:
         return None
     return None
-
-
-def _safe_id(mid: str) -> bool:
-    try:
-        validate_message_id(mid)
-        return True
-    except ValueError:
-        return False
 
 
 __all__ = ["ROLE_TAGS", "AccountService", "escape_phrase", "local_folder"]

@@ -291,6 +291,10 @@ def test_tls_keyword_follows_the_installed_isync(monkeypatch: pytest.MonkeyPatch
         ("Cannot connect to dovecot (172.25.0.2:1): Connection refused", "connect_error"),
         ("No working address found for dovecot", "connect_error"),
         (
+            "Cannot open config file '/data/accounts/a/mbsyncrc': Permission denied",
+            "config_error",
+        ),
+        (
             "Socket error: secure connect to dovecot (172.25.0.2:143): "
             "error:0A00010B:SSL routines::wrong version number",
             "connect_error",

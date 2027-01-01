@@ -210,7 +210,7 @@ def test_a_folder_that_stays_blocked_is_named_with_its_last_sync(
     for _ in range(2):  # the second sync knows it still
         status = sync(app_client, account["id"])
         assert (status["state"], status["error_kind"]) == ("idle", "partial"), status
-        assert status["behind"] == [{"folder": "Junk", "since": good}]
+        assert status["behind"] == [{"folder": "Junk", "since": good, "anew": False}]
     assert (junk / JOURNAL).read_bytes() == content
     assert threads(app_client, account["id"], "subject:m1")["total"] == 1  # the rest goes on
     (junk / JOURNAL).unlink()

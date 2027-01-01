@@ -99,6 +99,7 @@ export function useListActions({ account, view, query, rows, thread, refresh, re
     try {
       outcome = await api.act(aid, action, sel, folder, source)
     } catch (e) { return fail(e) }
+    const unnamed = outcome.unnamed ?? 0
     let left = ''
     if (outcome.skipped) {
       const many = outcome.skipped > 1
@@ -107,6 +108,12 @@ export function useListActions({ account, view, query, rows, thread, refresh, re
           'the same ID. If it still does, that mail is in another folder.'
         : `${outcome.skipped} message${many ? 's are' : ' is'} in more than one folder ` +
           `and ${many ? 'were' : 'was'} left alone. Open the folder to act on one copy.`
+    }
+    if (unnamed) {
+      left = [left, `${unnamed} message${unnamed > 1 ? 's were' : ' was'} left alone: the sender gave ` +
+                    `${unnamed > 1 ? 'them' : 'it'} an ID that cannot be searched for.`].filter(Boolean).join(' ')
+    }
+    if (left) {
       notify({ text: left })
       if (!outcome.messages) {
         if (action === 'delete_forever') load(query, page, true)

@@ -48,7 +48,9 @@ jobs:
       - name: Release notes from CHANGELOG.md
         run: |
           version="${GITHUB_REF_NAME#v}"
-          awk -v v="$version" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md > notes.md
+          # A release page has no folder that the changelog's links could start from.
+          awk -v v="$version" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md |
+            sed -E "s|\]\(([A-Za-z][A-Za-z0-9_/.-]*(#[a-z0-9-]*)?)\)|](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/\1)|g" > notes.md
           test -s notes.md || echo "See CHANGELOG.md" > notes.md
       - name: Installers and their checksums
         # Served at releases/latest/download/install.sh (and .ps1).

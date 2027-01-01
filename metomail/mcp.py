@@ -37,7 +37,7 @@ from metomail.api.mail import (
 )
 from metomail.context import AppContext
 from metomail.mime import unescape_header
-from metomail.notmuch import NotmuchError
+from metomail.notmuch import NotmuchError, can_name
 from metomail.service import AccountService
 
 log = logging.getLogger("metomail.mcp")
@@ -284,7 +284,7 @@ def _read(ctx: AppContext, agent: AgentToken, args: dict[str, Any]) -> dict[str,
     messages = []
     for m in shown:
         body = m["body_text"] or ""  # the reader's text without files (get_thread)
-        files = svc.attachments(m["id"]) if m["has_attachment"] else []
+        files = svc.attachments(m["id"]) if m["has_attachment"] and can_name(m["id"]) else []
         messages.append(
             {
                 "message_id": m["id"],
@@ -352,7 +352,8 @@ def _update(ctx: AppContext, agent: AgentToken, args: dict[str, Any]) -> dict[st
         done = apply_action(svc, _ACTIONS[action], threads, [], agent=True)
     except ActionError as exc:
         raise ToolError(str(exc)) from exc
-    return {"action": action, "messages": done["messages"], "skipped": done["skipped"]}
+    left = done["skipped"] + done["unnamed"]
+    return {"action": action, "messages": done["messages"], "skipped": left}
 
 
 def _apply_labels(ctx: AppContext, agent: AgentToken, args: dict[str, Any]) -> dict[str, Any]:
@@ -367,11 +368,11 @@ def _apply_labels(ctx: AppContext, agent: AgentToken, args: dict[str, Any]) -> d
         raise ToolError("Labels starting with \\ are Gmail's system labels; not allowed")
     ids = svc.message_ids(threads, [], None, limit=10_000)
     try:
-        Actions(svc).labels(ids, add, remove)
+        changed = Actions(svc).labels(ids, add, remove)
     except ActionError as exc:
         raise ToolError(str(exc)) from exc
     svc.invalidate_counts()
-    return {"messages": len(ids), "added": add, "removed": remove}
+    return {"messages": changed, "added": add, "removed": remove}
 
 
 # --- write --------------------------------------------------------------------------

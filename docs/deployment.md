@@ -105,6 +105,60 @@ The search index (`mail/*/.notmuch`) can always be rebuilt from the message
 files, but labels and read/unread state that exist only locally live in it,
 so include it.
 
+## A folder that was made again on the server
+
+Each folder on a mail server has a number of its own, its UIDVALIDITY. When a
+folder is deleted and made again under the same name, or the mail is moved to
+another server or restored from a backup, that number is new, and so are those
+of the messages. metomail then goes on by itself when the messages are still
+the same ones, or when none from before is left here.
+
+Otherwise the page says that the folder **was made again on the server**, and
+metomail leaves it alone: it removes nothing here, uploads nothing and fetches
+nothing. The messages here may be the only ones left, or be on the server under
+other numbers, and some may never have been uploaded. To go on, put the old
+folder aside and let metomail fetch the new one. Labels that exist only in
+metomail are lost for its messages. (When it is Gmail's All Mail, labels and
+archiving done in Gmail do not come here either until then.)
+
+The log has the names of all such folders as you need them here, after "made
+again, not synced" (`docker compose logs metomail`). They are the folders below
+`/data/mail/ID`, where ID is the account: the inbox is `INBOX`, and a folder in
+another one is `Projects/2026`. Put all of them aside at once, and leave out
+those below another one of them, which go with it:
+
+```bash
+docker compose stop metomail
+docker run --rm -v metomail_metomail-data:/data alpine sh -ec '
+    cd /data/mail/ID
+    before=/data/before/ID
+    for folder in "Projects/2026" "Travel"; do
+        mkdir -p "$before/$(dirname "$folder")"
+        mv "$folder" "$before/$(dirname "$folder")/"
+    done
+    mkdir -p "$before/INBOX/cur" "$before/INBOX/new"'
+docker compose start metomail
+```
+
+(The last line makes an empty inbox beside them, if there is none: by it the
+import knows that `Projects/2026` is a folder in `Projects`.)
+
+After the next sync the folders have what the server has. If something from
+before is missing, [import](import.md) what you put aside. See first, with
+`--dry-run`, that it names the folders as they were:
+
+```bash
+docker compose exec metomail metomail import /data/before/ID --account ID --dry-run
+docker compose exec metomail metomail import /data/before/ID --account ID
+```
+
+That uploads only messages that the account does not have, but among them those
+that were deleted on the server on purpose. It leaves out messages that an
+earlier import brought here, and says of them that they were deleted here since:
+to get those back, import the folder [into a new local archive](import.md#what-is-left-out).
+
+Keep `/data/before` until the import says that all of it is on the mail server.
+
 ## Upgrades
 
 ```bash
@@ -124,6 +178,9 @@ pip install .                           # in a checkout of this repository
 METOMAIL_DATA_DIR=~/.local/share/metomail metomail serve
 ```
 
+On Ubuntu 26.04 mbsync needs a permission first, or no mail is synced: see
+[below](#mbsync-may-not-read-its-config-file).
+
 Build the web UI once and tell the server where it is:
 
 ```bash
@@ -136,3 +193,36 @@ the server finds no UI it says so in its log and serves only the API.)
 
 On Windows, use the [installer](install.md): metomail needs `notmuch` and
 `mbsync`, which run there only inside its container.
+
+## mbsync may not read its config file
+
+Ubuntu 26.04 has an AppArmor profile for `/usr/bin/mbsync`. It lets mbsync open
+`~/.mbsyncrc` and the mail in `~/Mail`, but not metomail's files, and it does not
+let mbsync run the command that gives it the password. No mail is synced then,
+and the page says that mbsync is not allowed to read its config file. Before
+1.7.2 it said only "Some messages could not be synced; will retry."
+
+**In a container** this concerns images before 1.7.2, where the container has no
+AppArmor profile of its own: in rootless Podman, and probably in rootless Docker
+(not tried). AppArmor goes by the program's path, also within such a container. In
+later images mbsync is at another path. [Update](install.md#updating-and-removing),
+and the mail comes; nothing has to be changed on the computer.
+
+**Without a container** the profile needs an addition of your own. For the data
+directory used above:
+
+```bash
+sudo tee -a /etc/apparmor.d/local/mbsync <<'END'
+owner @{HOME}/.local/share/metomail/accounts/*/mbsyncrc r,
+owner @{HOME}/.local/share/metomail/mail/{,**} rwk,
+/usr/bin/dash Ux,
+END
+sudo apparmor_parser -r /etc/apparmor.d/mbsync
+```
+
+The first two lines are for the config file and the mail. With another
+`METOMAIL_DATA_DIR`, change the paths in them; a directory below `~/Mail` needs
+them as well. The third lets mbsync start a shell that the profile does not
+hold, for the password. It applies to every use of mbsync on this computer, so
+the profile then protects much less than it did. (Tried with Ubuntu 26.04.1 and
+an account that signs in with a password.)

@@ -3,8 +3,9 @@
 mbsync (isync) does the heavy lifting: it mirrors IMAP folders into Maildir
 in both directions, so a flag change or a file moved between local folders
 reaches the server on the next run. metomail writes its config file and reads
-its progress output. Of mbsync's state it changes one thing: the broken end
-that a crash left in a journal (mbsync_journal.py).
+its progress output. Of mbsync's state it changes two things: the broken end
+that a crash left in a journal (mbsync_journal.py), and what is no longer true
+of a folder that was made again on the server (mbsync_state.py).
 
 Each account gets two channels run in order, so the folders a person looks at
 first (Inbox, Sent, Drafts) arrive before a large archive does.
@@ -69,19 +70,34 @@ def has_synced(account: Account, mail_dir: Path) -> bool:
     the server has."""
     marker = mail_dir / DOWNLOADING
     if marker.exists():
-        return read_marker(marker) < 0
+        return read_marker(marker) < 0 and has_state(account, mail_dir)
     if first_download(mail_dir):
         return False
     return has_state(account, mail_dir)
 
 
 _BOX = re.compile(r"\b(?:far|near) side box (.+?)(?: \(at UID \d+\))?(?:: | cannot be opened)")
+# The first as isync 1.4 and 1.5 say it, where the messages with one number are
+# not the same; the others when too few of them are left to tell.
+_ANEW = re.compile(
+    r"^Error: channel \S+, far side box (.+?)(?: \(at UID \d+\))?: (?:"
+    r"UIDVALIDITY genuinely changed(?: \(at UID \d+\))?"
+    r"|Unable to recover from UIDVALIDITY change"
+    r"|Unable to recover from both-sided UIDVALIDITY change, as .*)\.$"
+)
 
 
 def failed_folder(error: str) -> str | None:
     """The local folder an mbsync error is about: one that no longer matches
     the server's. None when it says nothing of one."""
-    found = _BOX.search(error)
+    found = _ANEW.match(error) or _BOX.search(error)
+    return found[1] if found else None
+
+
+def made_anew(error: str) -> str | None:
+    """The local folder that mbsync refuses because the server's is another one
+    by now, deleted and made again or moved; None for any other error."""
+    found = _ANEW.match(error)
     return found[1] if found else None
 
 
@@ -231,6 +247,25 @@ def far_uid(folder_dir: Path, near_uid: int) -> tuple[int, int] | None:
     except OSError:
         return None
     return None
+
+
+def numbers(folder_dir: Path, validity: int) -> Iterator[tuple[int, int]]:
+    """(server UID, near UID) of every message in a local folder, from mbsync's
+    sync state. Nothing if that cannot be read, or if its numbers are those of
+    another UIDVALIDITY than the server's: they are other messages' by now."""
+    known = False
+    try:
+        with open(folder_dir / STATE, "rb") as f:
+            for line in f:
+                fields = line.split(None, 2)
+                if len(fields) < 2 or not fields[1].isdigit():
+                    continue
+                if fields[0] == b"FarUidValidity":
+                    known = int(fields[1]) == validity
+                elif fields[0].isdigit() and int(fields[0]) and known:
+                    yield int(fields[0]), int(fields[1])
+    except OSError:
+        return
 
 
 def newcomers(account: Account, mail_dir: Path) -> list[str]:
@@ -416,7 +451,8 @@ def write_config(
 @dataclass
 class Event:
     # channel | folder | listing | far_count | near_count | pulling | pulled | rate_limit
-    # | auth_error | credential_error | sasl_missing | connect_error | error | relay | line
+    # | auth_error | credential_error | sasl_missing | connect_error | config_error | error
+    # | relay | line
     kind: str
     value: str = ""
     count: int = 0
@@ -440,6 +476,9 @@ _SASL_MISSING = re.compile(r"SASL mechanism\(s\) not available")
 _CONNECT = re.compile(
     r"^(?:Error: Cannot resolve server|Cannot connect to|No working address found|Socket error)"
 )
+# All that mbsync says when it cannot open its config file; it then exits with 1,
+# as it does when one folder of many failed.
+_CONFIG = re.compile(r"^Cannot open config file '.*': (.+)$")
 # mbsync's own reports. Everything else it prints carries names (folders, the
 # account, paths) that users and servers choose: "Opening far side box Budget
 # exceeded..." is not a rate limit (robustness audit, 2026-12-07).
@@ -476,6 +515,9 @@ def parse_line(line: str) -> Event:
         if _CONNECT.match(line):
             return Event("connect_error", line)
         return Event("error", line)
+    m = _CONFIG.match(line)
+    if m:
+        return Event("config_error", m.group(1))
     m = re.match(r"^Channel\s+(\S+)", line)
     if m:
         return Event("channel", m.group(1))

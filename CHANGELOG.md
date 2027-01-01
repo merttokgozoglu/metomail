@@ -4,6 +4,93 @@ All notable changes to metomail are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.7.2] - 2027-01-02
+
+### Fixed
+
+- **Mail is synced in rootless Podman on Ubuntu 26.04.** No message ever came
+  there. Ubuntu has an AppArmor profile for `/usr/bin/mbsync` that allows it
+  little more than `~/Mail`, and it also applied to the mbsync in metomail's
+  container, which could not read its config file. In the image mbsync is now at
+  another path. Update the image, and the mail comes; nothing has to be changed
+  on the computer. (Rootless Docker should have had the same fault, and the same
+  cure; not tried.) Without a container, mbsync needs a permission: the
+  [deployment guide](docs/deployment.md#mbsync-may-not-read-its-config-file) has
+  it.
+- **When mbsync cannot open its config file, the page says so**, and what to do,
+  instead of "Some messages could not be synced; will retry".
+
+Coming from 1.7.0, you also get what is new in [1.7.1](CHANGELOG.md), which was not
+released as an image: Gmail messages with a long Message-ID reach the inbox and get
+their labels (the first sync after the update puts right what was missed), labels are
+not missed when Gmail gives no answer, previews begin with the message's first words,
+and a "|" stays in a sender's name. On other servers, a folder that is made again no
+longer lacks its first messages here. One that lost messages this way before is not
+found by it: the [deployment guide](docs/deployment.md#a-folder-that-was-made-again-on-the-server)
+says how to get them.
+
+## [1.7.1] - 2027-01-01
+
+### Fixed
+
+- **A folder that was emptied, deleted and made again on the server no longer
+  lacks its first messages here.** mbsync went on from the old folder's last
+  number, and never fetched the new messages up to that one; nothing said so.
+  The same happened to new messages in a folder that was restored with its old
+  ones. They were safe on the server all the time. metomail now sees that the
+  folder is a new one and has mbsync go through all of it. A folder that lost
+  messages this way before this update is not found by it: to get them, put the
+  folder aside as the [deployment guide](docs/deployment.md#a-folder-that-was-made-again-on-the-server)
+  has it. Gmail accounts were not affected. (One case is left, with isync 1.5:
+  a folder that is restored between two syncs, right after a message was deleted
+  from it here. A new message that gets that one's number is then marked as
+  deleted on the server.)
+- **A folder made again on the server while it was empty here syncs again.**
+  With isync 1.5, mbsync could refuse it for good though there was nothing to
+  lose.
+- **When messages from before are still here, the page says what happened** and
+  that they stay as they are, instead of "will retry". metomail removes and
+  uploads none of them, for they may be the only ones left. The deployment guide
+  says how to go on, also for a folder in another one, and the log names all
+  folders that this is about.
+- **Gmail: mail with a long Message-ID reaches the inbox, and gets its labels.**
+  notmuch keeps an id of up to 189 bytes and stores a longer one under another
+  name, where metomail did not look: such a message was in All Mail and in the
+  search, but not in the inbox. The same goes for messages that Gmail gives no
+  Message-ID for, as their header has a broken line, and for those that have
+  none. The first sync after the update puts right what was missed, in both
+  directions: what was archived in Gmail leaves the inbox here as well. (Only
+  your own labels on a message with a broken header wait for their next change.)
+- **Gmail: labels are not missed when Gmail gives no answer.** metomail went on
+  behind the messages it had none for: when the connection ended half way, and
+  when Gmail refused a whole batch for one message in it. It now looks for that
+  message at once, over a new connection if need be, reads the others without it,
+  and asks again for what is missing with the next syncs. New mail is read first,
+  so that trouble with older messages does not keep it out of the inbox; if you
+  change something while a sync runs, it comes with the next one.
+- **Gmail: when All Mail is made anew on the server, the inbox here stays as it
+  is** until mbsync has gone through it, and labels that are gone at Gmail go here
+  too.
+- **One message with an odd Message-ID no longer stops the others.** A line break
+  hidden in it ended Gmail's label pass at every sync, kept the previews of the
+  whole page away, and made an agent's search or reading of a conversation fail.
+  Actions now leave such a message alone and say so. An id in a charset that
+  nobody knows is read as notmuch reads it, so that such mail reaches the inbox.
+- **The preview in the list shows the message's first words.** It began with
+  what no mail program shows, like the "96" and "<!--" of Outlook's settings or
+  the page's title, and with long links and rows of asterisks where a newsletter
+  has those in its plain-text form. It now comes from the form that the reader
+  shows, without what a reply quotes. An agent's search results have the same
+  preview.
+- **One message can no longer keep the previews of a whole page away.** A number
+  of some thousand digits where HTML names a character (`&#65;`) did, and an
+  agent's search failed with it.
+- **A reply quotes the text of a message without a plain-text form as a browser
+  shows it**, and so does what an agent reads: without the page's title and
+  Outlook's settings, and with table cells apart.
+- **A sender's name keeps its "|".** "Shop | News" was listed as "Shop , News".
+- A search by size lists messages with a long, folded or missing Message-ID too.
+
 ## [1.7.0] - 2027-01-01
 
 ### Changed

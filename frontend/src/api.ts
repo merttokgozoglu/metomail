@@ -37,8 +37,9 @@ export interface SyncStatus {
   downloading: number
   /** Seconds until a wait that the server asked for ends. */
   resumes_in: number
-  /** Folders that do not sync, and when each last did (0: never). Absent from an older server. */
-  behind?: { folder: string; since: number }[]
+  /** Folders that do not sync, when each last did (0: never), and whether it is because the server's was
+   *  deleted and made again. Absent from an older server. */
+  behind?: { folder: string; since: number; anew?: boolean }[]
 }
 
 export interface Account {
@@ -575,7 +576,8 @@ export const rawMessageUrl = (account: string, messageId: string) =>
  * "drafts", "spam", "trash" or "folder:<name>"); only copies there move. */
 /** The folder a moved message was taken from (folder accounts), for an exact undo. */
 export interface Origin { folder: string; role: string | null; message_ids: string[] }
-export interface ActOutcome { ok: boolean; messages: number; skipped: number; origins?: Origin[] }
+/** `skipped`: more than one copy, or other mail with that ID; `unnamed`: the ID cannot be searched for. */
+export interface ActOutcome { ok: boolean; messages: number; skipped: number; unnamed?: number; origins?: Origin[] }
 
 export const act = (account: string, action: Action, selection: Selection, folder?: string,
                     source?: string | null) =>

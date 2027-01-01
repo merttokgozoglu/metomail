@@ -420,10 +420,10 @@ def test_a_hostile_references_header_cannot_stall_a_reply() -> None:
     # One "<" and 100 000 "@": the first id pattern took ~43 s on this, holding
     # the GIL, so every request and sync waited.
     raw = b"Message-ID: <p@x.example>\r\nReferences: <" + b"@" * 100_000 + b"\r\n\r\nbody\r\n"
-    started = time.perf_counter()
+    started = time.process_time()
     refs = AccountService.reply_references(_with_raw(raw), "p@x.example")  # type: ignore[arg-type]
     assert refs == "<p@x.example>"
-    assert time.perf_counter() - started < 1.0
+    assert time.process_time() - started < 1.0
 
 
 def test_overlong_ids_stay_out_of_references() -> None:
@@ -462,9 +462,9 @@ def test_deeply_nested_attached_emails_are_listed_once_without_crashing() -> Non
 
 def test_listing_nested_attached_emails_takes_linear_time() -> None:
     raw = mime.parse_raw(_nested(120, (b"A" * 76 + b"\r\n") * 40_000))  # ~3 MB
-    started = time.perf_counter()
+    started = time.process_time()
     [eml] = mime.list_attachments(raw)
-    assert time.perf_counter() - started < 1.0
+    assert time.process_time() - started < 1.0
     assert eml["size"] > 3_000_000
 
 
@@ -535,16 +535,16 @@ def test_600_parens_in_an_attached_emails_header_do_not_hide_the_files() -> None
 
 def test_listing_an_attached_email_with_a_long_address_list_is_fast() -> None:
     raw = mime.parse_raw(_outer(b"To: " + b"a@b," * 80_000 + b"\r\n"))
-    started = time.perf_counter()
+    started = time.process_time()
     mime.list_attachments(raw)
-    assert time.perf_counter() - started < 1.0
+    assert time.process_time() - started < 1.0
 
 
 def test_many_headers_in_an_attached_email_list_fast() -> None:
     raw = mime.parse_raw(_outer(b"To:a@b\r\n" * 80_000))  # 640 KB
-    started = time.perf_counter()
+    started = time.process_time()
     mime.list_attachments(raw)
-    assert time.perf_counter() - started < 1.0
+    assert time.process_time() - started < 1.0
 
 
 @pytest.mark.parametrize("bad", ["<@x.example>", "<x.example@>", "<@>"])
@@ -602,9 +602,9 @@ def test_an_attached_emails_long_subject_is_named_cheaply() -> None:
         _outer_with_part(b"Content-Type: text/plain\r\n", b"=?utf-8?q?a?= " * 16_000)
     )
     before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    started = time.perf_counter()
+    started = time.process_time()
     listing = mime.list_attachments(raw)
-    assert time.perf_counter() - started < 1.0
+    assert time.process_time() - started < 1.0
     # ru_maxrss is KB on Linux (the test image); 1.7 GB before this change
     assert (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before) // 1024 < 200
     [eml] = [a for a in listing if a["content_type"] == "message/rfc822"]

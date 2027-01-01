@@ -265,7 +265,13 @@ def apply_action(
         {"folder": f, "role": role_of.get(f), "message_ids": moved}
         for f, moved in result.origins.items()
     ]
-    return {"ok": True, "messages": result.done, "skipped": result.skipped, "origins": origins}
+    return {
+        "ok": True,
+        "messages": result.done,
+        "skipped": result.skipped,
+        "unnamed": result.unnamed,
+        "origins": origins,
+    }
 
 
 @router.post("/accounts/{account_id}/labels/apply")
@@ -275,11 +281,11 @@ def apply_labels(account_id: str, body: LabelBody, request: Request) -> dict[str
     svc = service_of(request, account_id)
     ids = svc.message_ids(body.thread_ids, body.message_ids, body.query, limit=MAX_SELECTION)
     try:
-        Actions(svc).labels(ids, body.add, body.remove)
+        done = Actions(svc).labels(ids, body.add, body.remove)
     except ActionError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     svc.invalidate_counts()
-    return {"ok": True, "messages": len(ids)}
+    return {"ok": True, "messages": done}
 
 
 @router.post("/accounts/{account_id}/labels/settings")

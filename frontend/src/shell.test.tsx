@@ -107,6 +107,19 @@ describe('the list after an action', () => {
     await screen.findByText(/^Deleted forever: 2 messages. 1 message was not deleted: /)
   })
 
+  it('says why a message with an odd ID was left alone', async () => {
+    await mailbox([row('aaaa')])
+    mocked.act.mockResolvedValue({ ok: true, messages: 0, skipped: 0, unnamed: 1, origins: [] })
+    fireEvent.click(screen.getAllByRole('checkbox')[1])
+    fireEvent.click(screen.getByTitle('Archive (e)'))
+    await screen.findByText('1 message was left alone: the sender gave it an ID that cannot be searched for.')
+    screen.getByText('Subject aaaa')
+    mocked.act.mockResolvedValue({ ok: true, messages: 3, skipped: 1, unnamed: 2, origins: [] })
+    fireEvent.click(screen.getByTitle('Archive (e)'))
+    await screen.findByText(new RegExp('^Archived: 3 messages. 1 message is in more than one folder .* ' +
+                                       '2 messages were left alone: the sender gave them an ID'))
+  })
+
   it('a page emptied by an action shows the last page that has mail', async () => {
     await mailbox([row('aaaa')])
     mocked.listThreads.mockImplementation((_a, _q, p: number) =>

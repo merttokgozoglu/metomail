@@ -217,9 +217,9 @@ def test_calendar_unfolding_is_linear() -> None:
     import time
 
     ics = "BEGIN:VEVENT\r\nDESCRIPTION:x\r\n" + " y\r\n" * 200_000 + "SUMMARY:s\r\nEND:VEVENT\r\n"
-    started = time.perf_counter()
+    started = time.process_time()
     [event] = mime.parse_ics_events(ics)
-    assert time.perf_counter() - started < 2
+    assert time.process_time() - started < 2
     assert len(event["description"]) == 200_001
 
 

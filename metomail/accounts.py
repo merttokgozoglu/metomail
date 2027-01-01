@@ -396,6 +396,7 @@ class Accounts:
             self.store.delete_meta(f"fetched:{account_id}")
             self.store.delete_meta(f"pace:{account_id}")
             self.store.delete_meta(f"behind:{account_id}")
+            self.store.delete_meta(f"validity:{account_id}")
 
     # Beside kept mail of a removed account: whose it was. An account of
     # another kind must not take it over: an old archive would be uploaded to

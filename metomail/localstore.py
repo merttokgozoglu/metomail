@@ -47,6 +47,7 @@ from metomail.notmuch import (
     _current_file,
     folder_query,
     id_query,
+    ids_query,
     read_indexed,
 )
 
@@ -308,7 +309,7 @@ def _different(
         ids = nm.json("search", *only, "--", query, check=True)
         if not ids:
             continue
-        query = " or ".join(id_query(m) for m in ids)
+        query = ids_query(ids)
         for m in nm.show(query, entire_thread=False, body=False, include_html=False):
             contents = []
             for f in map(Path, m.get("filename") or []):

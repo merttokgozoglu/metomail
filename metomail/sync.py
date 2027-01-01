@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from metomail import lists, mbsync, mbsync_journal, progress, relay
+from metomail import lists, mbsync, mbsync_journal, mbsync_state, progress, relay
 from metomail.actions import run_pending
 from metomail.gmail import begin_first_download, retire_inbox_mirror
 from metomail.imap import SEARCH_TIMEOUT, ImapError, connect, folder_prefix, socket_timeout
@@ -52,7 +52,7 @@ from metomail.localstore import (
 )
 from metomail.maildir import ensure_database, reconcile, write_notmuch_config
 from metomail.mbsync import DOWNLOADING, OVER, OVER_141
-from metomail.notmuch import NotmuchError, id_query
+from metomail.notmuch import NotmuchError, can_name, id_query
 from metomail.oauth import OAuthError
 
 if TYPE_CHECKING:
@@ -116,7 +116,8 @@ class SyncStatus:
     rate_limited: bool = False
     pending: int = 0
     resume_at: float = 0.0  # when a wait that the server asked for ends
-    # Folders that mbsync refuses, and when each last synced (0: never).
+    # Folders that mbsync refuses, when each last synced (0: never), and whether
+    # that is because it was made again on the server.
     behind: list[dict[str, Any]] = field(default_factory=list)
     progress: progress.Progress = field(default_factory=progress.Progress)
     extra: dict[str, Any] = field(default_factory=dict)
@@ -178,6 +179,23 @@ class SyncFailed(Exception):
     pass
 
 
+class ConfigUnread(Exception):
+    """mbsync could not open its config file: a matter of this computer, not of
+    the mail server."""
+
+    def __init__(self, why: str):
+        # metomail wrote that file a moment ago, as the same user. If mbsync may
+        # not read it, something forbids it to that program.
+        super().__init__(
+            "No mail is synced: mbsync is not allowed to read its config file. A security "
+            "profile of the computer that metomail runs on forbids it; Ubuntu has such a "
+            "profile (AppArmor) for /usr/bin/mbsync. What to do: see "
+            '"mbsync may not read its config file" in docs/deployment.md.'
+            if why == "Permission denied"
+            else f"No mail is synced: mbsync cannot open its config file ({why})."
+        )
+
+
 class AccountWorker:
     MAX_RUN_SECONDS = 6 * 3600
     INDEX_EVERY = 30
@@ -199,6 +217,8 @@ class AccountWorker:
         self._broken: set[str] = set()
         self._elsewhere = False
         self._refused: set[str] = set()  # folders, in the last pass
+        self._anew: set[str] = set()  # those of them made again on the server
+        self._anew_logged: set[str] = set()
         self._left_alone: set[Path] = set()  # broken journals, already logged
         self._gave_up = 0  # times in a row that the relay did
         # Folders to sync without it, by server_id and name: until when.
@@ -344,7 +364,7 @@ class AccountWorker:
             except SyncFailed as exc:
                 st.state, st.error, st.error_kind = "error", str(exc), "server"
                 log.warning("Sync of %s stopped: %s", account.id, exc)
-            except (NotmuchError, OSError) as exc:
+            except (ConfigUnread, NotmuchError, OSError) as exc:
                 st.state, st.error, st.error_kind = "error", str(exc), "local"
                 log.error("Sync of %s failed: %s", account.id, exc)
             except Exception as exc:  # never leave the status stuck on "syncing"
@@ -386,7 +406,7 @@ class AccountWorker:
                 nm.new()
                 svc.list_anew()
                 moved, svc.moved = svc.moved, set()
-                show_what_opens(nm, [id_query(m) for m in moved])
+                show_what_opens(nm, [id_query(m) for m in moved if can_name(m)])
                 pending_left = store.count_pending_ops(account.id)
                 reconcile(nm, account, full=pending_left == 0)
                 if spelling and not renamed and not pending_left:
@@ -428,8 +448,22 @@ class AccountWorker:
             since[folder] = before.get("folders", {}).get(folder, last)
         store.set_json(f"behind:{account.id}", {"synced": sent, "folders": since})
         self.status.behind = [
-            {"folder": mbsync.display_name(account, f), "since": t} for f, t in since.items()
+            {"folder": mbsync.display_name(account, f), "since": t, "anew": f in self._anew}
+            for f, t in since.items()
         ]
+
+    def _look_again(self, refused: Iterable[str] = ()) -> set[str]:
+        """Folders that were made again on the server, and that mbsync has to go
+        through once more to have all of their messages."""
+        store, key = self.svc.store, f"validity:{self.svc.account.id}"
+        mail_dir = self.svc.nm.mail_dir
+        known = store.get_json(key, {})
+        before = dict(known)
+        anew = mbsync_state.start_over(mail_dir, set(refused))
+        anew |= mbsync_state.fetch_from_the_first(mail_dir, known)
+        if known != before:
+            store.set_json(key, known)
+        return anew
 
     def _learn_prefix(self) -> None:
         """Ask the server once, for an account from before 1.4.2, what it puts
@@ -529,7 +563,8 @@ class AccountWorker:
 
         One pass without a failure brings everything. Only a first download,
         which lasts for hours, has to look again for what came meanwhile, and
-        so has an import, which must not upload what has just arrived. Each
+        so has an import, which must not upload what has just arrived, and a
+        folder that was made again on the server (mbsync_state.py). Each
         pass reads the list of every folder anew, which takes minutes for a
         large mailbox, and up to 1.5.1 a single new message cost one more.
         """
@@ -538,6 +573,7 @@ class AccountWorker:
         mail_dir = self.svc.nm.mail_dir
         waiting = mbsync.newcomers(self.svc.account, mail_dir)
         directly = self._downloading  # without the relay
+        again: set[str] = set()  # made anew; once for each, should it never end
         while time.time() < deadline and not self._stop.is_set():
             # Re-read each pass: switching between a password and Google sign-in
             # replaces the service (and deletes the old credential) mid-sync.
@@ -560,8 +596,9 @@ class AccountWorker:
             sasl_missing = False
             credential_error = False
             connect_error = ""
-            first_error = ""
-            self._refused = set()
+            config_error = ""
+            errors: dict[str | None, str] = {}  # the first of each folder
+            self._refused, self._anew = set(), set()
             remote = 0
             pulled = _PassCount(st)
 
@@ -569,9 +606,10 @@ class AccountWorker:
                 ev: mbsync.Event,
                 pulled: _PassCount = pulled,
                 mailboxes: dict[str, str] = mailboxes,
+                errors: dict[str | None, str] = errors,
             ) -> None:
                 nonlocal limited, auth_error, sasl_missing, credential_error, remote
-                nonlocal connect_error, first_error, started, gave_up
+                nonlocal connect_error, config_error, started, gave_up
                 if ev.kind == "rate_limit":
                     limited = True
                 elif ev.kind == "auth_error":
@@ -582,11 +620,16 @@ class AccountWorker:
                     credential_error = True
                 elif ev.kind == "connect_error":
                     connect_error = connect_error or ev.value
+                elif ev.kind == "config_error":
+                    config_error = ev.value
                 elif ev.kind == "error":
-                    first_error = first_error or ev.value
-                    if refused := mbsync.refused_folder(ev.value, mail_dir):
+                    refused = mbsync.refused_folder(ev.value, mail_dir)
+                    if refused:
                         self._refused.add(refused)
+                        if mbsync.made_anew(ev.value):
+                            self._anew.add(refused)
                     folder = mbsync.failed_folder(ev.value)
+                    errors.setdefault(refused or folder, ev.value)
                     if folder:
                         self._broken.add(folder)
                     else:
@@ -618,10 +661,15 @@ class AccountWorker:
                         log.log(level, "%s: %s", self.svc.account.id, ev.value)
 
             mbsync_journal.mend(mail_dir, self._left_alone)
+            # What the last one left, if it was cut short; and the folders as they
+            # are now, should none be noted yet.
+            self._look_again()
             code = self._run_indexing(
                 functools.partial(mbsync.run, config, account.id, on_event, on_start=self._track),
                 pulled.indexed,
             )
+            if config_error:
+                raise ConfigUnread(config_error)
             if sasl_missing:
                 raise SyncFailed(
                     "mbsync cannot sign in with OAuth: Cyrus SASL's XOAUTH2 plugin is not "
@@ -662,15 +710,22 @@ class AccountWorker:
                 continue
             if code not in (0, 1):
                 raise SyncFailed(f"mbsync exited with status {code}")
-            if code == 1:
+            anew = self._look_again(self._anew)
+            mended = anew & self._anew
+            for refusals in (self._refused, self._anew, self._broken):
+                refusals -= mended
+            if self._anew != self._anew_logged:  # the page names three at most
+                self._anew_logged = set(self._anew)
+                if self._anew:
+                    log.warning("%s: made again, not synced: %s", account.id, sorted(self._anew))
+            failed = {folder: error for folder, error in errors.items() if folder not in mended}
+            if code == 1 and (failed or not mended):
                 # Some folder or message failed; the rest synced. Say so, retry later.
-                st.error = "Some messages could not be synced; will retry." + (
-                    f" ({first_error})" if first_error else ""
-                )
+                st.error = self._partly(failed)
                 st.error_kind = "partial"
             self.rate.success()
-            if waiting:  # now that new mail is here, these as well
-                waiting = []
+            if waiting or anew - again:  # now that new mail is here, these as well
+                waiting, again = [], again | anew
                 self._index_incrementally()
                 continue
             once = code == 0 and not (
@@ -681,6 +736,19 @@ class AccountWorker:
                 return code == 0
             self._index_incrementally()
         return False  # out of time, or stopping
+
+    def _partly(self, errors: dict[str | None, str]) -> str:
+        """What to say of a sync in which these went wrong."""
+        if errors.keys() - self._anew or not errors:
+            why = next((e for folder, e in errors.items() if folder not in self._anew), "")
+            return "Some messages could not be synced; will retry." + (f" ({why})" if why else "")
+        names = [mbsync.display_name(self.svc.account, f) for f in sorted(self._anew)]
+        named = ", ".join(names[:3]) + (f" and {len(names) - 3} more" if len(names) > 3 else "")
+        return (
+            f"Not synced: {named}. Deleted and made again on the server, or the server was moved: "
+            "the messages here are from before, and stay as they are. How to go on: see "
+            '"A folder that was made again on the server" in docs/deployment.md.'
+        )
 
     def _rest(self, folders: Iterable[str]) -> None:
         """Sync these without the relay for a day."""
@@ -791,9 +859,11 @@ class AccountWorker:
         if marker.exists():
             failed = mbsync.read_marker(marker)
             unseen = gmail and not mbsync.all_mail_synced(self.svc.account, mail_dir)
-            if failed == OVER_141 and unseen:
+            if (failed == OVER_141 and unseen) or (gmail and failed < 0 and self._nothing_came()):
                 # Its All Mail has a name that is not plain ASCII, and the inbox
-                # was taken for all there is: the download only begins now.
+                # was taken for all there is. Or mbsync never got as far as the
+                # server: up to 1.7.1, a config file it may not read counted as a
+                # failing folder. The download only begins now.
                 failed = 0
                 marker.write_text("0")
             if failed >= 0:
@@ -818,6 +888,10 @@ class AccountWorker:
             mail_dir.mkdir(parents=True, exist_ok=True)
             marker.touch()
         return empty
+
+    def _nothing_came(self) -> bool:
+        mail_dir = self.svc.nm.mail_dir
+        return not mbsync.has_state(self.svc.account, mail_dir) and not mbsync.has_mail(mail_dir)
 
     def _end_download(self, settled: bool) -> None:
         """End the first download when it is over, at the end of a sync.
@@ -915,7 +989,14 @@ class AccountWorker:
                 on_progress=self.status.progress.count,
                 busy=lambda: self.svc.store.count_pending_ops(account_id, imports=False) > 0,
             ).run()
-        except (ImapError, OAuthError, OSError, RuntimeError) as exc:
+        except (
+            ImapError,
+            imaplib.IMAP4.error,
+            OAuthError,
+            OSError,
+            RuntimeError,
+            ValueError,
+        ) as exc:
             log.warning("Gmail label import for %s failed: %s", self.svc.account.id, exc)
 
 

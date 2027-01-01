@@ -1019,6 +1019,10 @@ def test_no_import_before_the_first_download_is_over(tmp_path: Path) -> None:
         importer.check_ready(svc)
     (mail / mbsync.DOWNLOADING).write_text(str(mbsync.OVER))
     importer.check_ready(svc)
+    (mail / "INBOX" / ".mbsyncstate").unlink()  # "over" after failures alone
+    with pytest.raises(importer.ImportError_):
+        importer.check_ready(svc)
+    put(mail / "INBOX" / ".mbsyncstate", b"")
     importer.check_ready(service(tmp_path / "local"))
 
 

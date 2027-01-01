@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import imaplib
 import os
 import shutil
 import signal
@@ -9,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from metomail import mbsync, sync
+from metomail import gmail, mbsync, sync
 from metomail.accounts import Account, Accounts, Server
 from metomail.service import AccountService
 from metomail.settings import Settings
@@ -102,6 +103,52 @@ def test_auth_failure_is_named(monkeypatch: pytest.MonkeyPatch, worker: sync.Acc
     assert worker.status.error_kind == "auth"
 
 
+@pytest.mark.skipif(not shutil.which("mbsync"), reason="needs mbsync")
+def test_a_config_that_mbsync_may_not_read_is_named(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker, tmp_path: Path
+) -> None:
+    """Ubuntu's AppArmor profile for /usr/bin/mbsync keeps the config file from
+    it, and mbsync exits with 1, as after a partial sync: "Some messages could
+    not be synced; will retry", while no mail ever came (measured with Ubuntu
+    26.04 and 1.7.0 in rootless Podman, 2027-01-01). Here the file's mode does
+    it, to the real mbsync: what counts is how that one says it."""
+    write = mbsync.write_config
+
+    def unreadable(*args, **kwargs) -> Path:
+        path = write(*args, **kwargs)
+        path.chmod(0)
+        return path
+
+    monkeypatch.setattr(mbsync, "write_config", unreadable)
+    if os.geteuid() == 0:  # who may read any file: mbsync runs as somebody else
+        as_nobody = tmp_path / "bin" / "mbsync"
+        as_nobody.parent.mkdir()
+        as_nobody.write_text(
+            f'#!/bin/sh\nexec setpriv --reuid 65534 {shutil.which("mbsync")} "$@"\n'
+        )
+        as_nobody.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{as_nobody.parent}:{os.environ['PATH']}")
+    worker.sync()
+    status = worker.status
+    assert (status.state, status.error_kind) == ("error", "local"), status
+    assert "not allowed to read its config file" in status.error
+    heading = "mbsync may not read its config file"
+    assert f'"{heading}" in docs/deployment.md' in status.error
+    guide = Path(__file__).parent.parent / "docs" / "deployment.md"
+    assert f"\n## {heading}\n" in guide.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(not shutil.which("mbsync"), reason="needs mbsync")
+def test_a_config_that_mbsync_cannot_open_is_no_partial_sync(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(mbsync, "write_config", lambda *args, **kwargs: tmp_path / "gone")
+    worker.sync()
+    status = worker.status
+    assert (status.state, status.error_kind) == ("error", "local"), status
+    assert "mbsync cannot open its config file (No such file or directory)" in status.error
+
+
 def test_unexpected_errors_do_not_leave_the_status_syncing(
     monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
 ) -> None:
@@ -135,6 +182,17 @@ def test_no_worker_starts_once_the_server_stops(worker: sync.AccountWorker) -> N
     engine.end()
     late = engine.ensure(worker.svc)  # a request that is still running adds an account
     assert late._thread is None
+
+
+@pytest.mark.parametrize("error", [ValueError("odd"), imaplib.IMAP4.error("BAD"), TimeoutError()])
+def test_labels_that_cannot_be_read_do_not_end_a_sync(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker, error: Exception
+) -> None:
+    def fail(self: gmail.LabelSync) -> None:
+        raise error
+
+    monkeypatch.setattr(gmail.LabelSync, "run", fail)
+    worker._gmail_labels()
 
 
 def test_an_outage_does_not_use_up_attempts(
@@ -313,6 +371,32 @@ def test_gmails_own_marker_does_not_restart_a_first_download_that_is_over(
     (nm.mail_dir / mbsync.FIRST_DOWNLOAD).unlink()
     assert not worker._first_download_running()
     assert not (nm.mail_dir / sync.DOWNLOADING).exists()
+
+
+def test_a_download_that_never_began_is_not_over(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
+) -> None:
+    """Up to 1.7.1, three syncs in which mbsync could not read its config file ended
+    the first download of a Gmail account. Once it could, the mail of hours of
+    download was shown at the end only."""
+    mail_dir = worker.svc.nm.mail_dir
+    mail_dir.mkdir(parents=True, exist_ok=True)
+    (mail_dir / mbsync.FIRST_DOWNLOAD).touch()
+    monkeypatch.setattr(mbsync, "run", _failing)
+    for _ in range(worker.FAILED_SYNCS):
+        worker.sync()
+    marker = mail_dir / sync.DOWNLOADING
+    assert mbsync.read_marker(marker) == mbsync.OVER
+    assert worker._first_download_running()
+    assert mbsync.read_marker(marker) == 0
+    # With a message here, or a folder that mbsync has synced, it had begun.
+    marker.write_text(str(mbsync.OVER))
+    _deliver(worker.svc.nm, "0.x:2,S", "first@example.test")
+    assert not worker._first_download_running()
+    shutil.rmtree(mail_dir / "INBOX")
+    (mail_dir / "INBOX").mkdir()
+    (mail_dir / "INBOX" / mbsync.STATE).touch()
+    assert not worker._first_download_running()
 
 
 def test_a_failing_count_is_not_an_empty_index(
@@ -589,3 +673,78 @@ def test_the_status_says_since_when_a_folder_has_not_synced(
     assert behind() == {} and worker.status.error == ""
     # Broken since: when it last went well.
     assert began <= behind("Spam")["Spam"] <= time.time()
+
+
+def _made_anew(mail_dir: Path, name: str, validity: int, *messages: str) -> Path:
+    for sub in ("cur", "new", "tmp"):
+        (mail_dir / name / sub).mkdir(parents=True, exist_ok=True)
+    for message in messages:
+        (mail_dir / name / "cur" / message).write_bytes(b"Subject: x\n\nx\n")
+    state = mail_dir / name / mbsync.STATE
+    state.write_text(
+        f"FarUidValidity {validity}\nNearUidValidity 1\nMaxPulledUid 3\nMaxPushedUid 3\n\n3 3 \n"
+    )
+    return state
+
+
+def test_a_server_that_numbers_anew_every_time_costs_one_more_pass_and_no_more(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
+) -> None:
+    passes: list[int] = []
+
+    def run(config, group, on_event, timeout=0, ops=(), on_start=None):
+        passes.append(1)
+        for name in ("INBOX", "Sent"):
+            _made_anew(worker.svc.nm.mail_dir, name, len(passes))
+        return 0
+
+    worker.svc.nm.mail_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(worker, "_first_download_running", lambda: False)
+    monkeypatch.setattr(mbsync, "run", run)
+    worker.sync()
+    assert len(passes) == 1  # seen for the first time
+    worker.sync()
+    assert len(passes) == 3
+    assert (worker.status.state, worker.status.error) == ("idle", "")
+
+
+def test_a_mended_folder_hides_no_other_failure(
+    monkeypatch: pytest.MonkeyPatch, worker: sync.AccountWorker
+) -> None:
+    mail_dir = worker.svc.nm.mail_dir
+    monkeypatch.setattr(worker, "_first_download_running", lambda: False)
+    _made_anew(mail_dir, "Full", 1, "1.x,U=3:2,S")
+    anew = "Error: channel a-rest, far side box {}: Unable to recover from UIDVALIDITY change."
+    gone = "Error: channel a-rest: far side box Gone cannot be opened anymore."
+    (mail_dir / "Gone").mkdir()
+
+    def sync_with(*lines: str) -> tuple[int, str, list[dict]]:
+        state = _made_anew(mail_dir, "Empty", 1)
+        passes = []
+
+        def run(config, group, on_event, timeout=0, ops=(), on_start=None):
+            passes.append(1)
+            said = [line for line in lines if "Empty" not in line or state.exists()]
+            for line in said:
+                on_event(mbsync.parse_line(line))
+            return 1 if said else 0
+
+        monkeypatch.setattr(mbsync, "run", run)
+        worker.sync()
+        return len(passes), worker.status.error, worker.status.to_dict()["behind"]
+
+    empty, full = anew.format("Empty"), anew.format("Full")
+    assert sync_with(empty) == (2, "", [])
+    passes, error, behind = sync_with(empty, gone)
+    assert (passes, [b["folder"] for b in behind]) == (2, ["Gone"])
+    assert error == f"Some messages could not be synced; will retry. ({gone})"
+    passes, error, behind = sync_with(full, gone)
+    assert (passes, [(b["folder"], b["anew"]) for b in behind]) == (
+        1,
+        [("Full", True), ("Gone", False)],
+    )
+    assert error == f"Some messages could not be synced; will retry. ({gone})"
+    passes, error, behind = sync_with(empty, full)
+    assert (passes, [b["folder"] for b in behind]) == (2, ["Full"])
+    assert error.startswith("Not synced: Full. Deleted and made again on the server")
+    assert mbsync.count_messages(mail_dir / "Full") == 1
