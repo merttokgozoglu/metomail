@@ -87,6 +87,8 @@ class Settings:
     sync_interval: int = 300
     # People one agent token may send to in an hour; 0: agents never send.
     agent_recipients_per_hour: int = 50
+    # Read attached documents, so that a search finds what is in them.
+    attachment_search: bool = True
     log_level: str = "info"
     frontend_dir: Path | None = None
     # Where the web UI looks for exports and backups to import; None means
@@ -132,6 +134,7 @@ class Settings:
             auth_enabled=_flag("METOMAIL_AUTH", True),
             sync_interval=max(0, _int("METOMAIL_SYNC_INTERVAL", 300)),
             agent_recipients_per_hour=_count("METOMAIL_AGENT_RECIPIENTS_PER_HOUR", 50),
+            attachment_search=_flag("METOMAIL_ATTACHMENT_SEARCH", True),
             log_level=os.environ.get("METOMAIL_LOG_LEVEL", "info").strip().lower() or "info",
             frontend_dir=Path(frontend) if frontend else None,
             import_dir=Path(import_dir).expanduser() if import_dir else None,

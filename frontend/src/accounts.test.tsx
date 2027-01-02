@@ -90,6 +90,33 @@ describe('Settings', () => {
     await waitFor(() => expect(scrolled).toContain(alert))
   })
 
+  it('says what can be searched in attached documents, and what cannot', async () => {
+    const counts = { text: 5100, scanned: 790, locked: 12, old: 3, toolong: 1, failed: 0 }
+    const shown = async (answer: object) => {
+      api({
+        '/oauth': [200, { google: { configured: false, client_id: '', source: null, docs: '' } }],
+        '/accounts/d-me/documents': [200, { searched: true, unreadable: '', unsearched: null, ...answer }],
+      })
+      settings('accounts')
+      const label = await screen.findByText('Search in attached documents')
+      const text = label.nextElementSibling?.textContent ?? ''
+      cleanup()
+      return text
+    }
+    const n = (x: number) => x.toLocaleString()
+    const done = await shown(counts)
+    expect(done).toMatch(new RegExp(`^${n(5100)} PDF, Word`))
+    expect(done).toContain(`Not searched: ${n(790)} without text (scans and other pictures), 12 with a password, `
+      + '3 in a format from before 2007 (.doc, .xls, .ppt), 1 too large or too slow to read.')
+    expect(done).not.toContain('damaged')
+    expect(done).not.toContain('Not finished')
+    expect(await shown({ ...counts, unsearched: { left: 1200, total: 6000, stopped: '' } }))
+      .toContain(`Not finished: ${n(1200)} of ${n(6000)} messages with documents are still to be read`)
+    expect(await shown({ searched: false })).toContain('Switched off')
+    expect(await shown({ searched: false, unreadable: 'pypdfium2 is not installed' }))
+      .toBe('Not possible on this server: pypdfium2 is not installed.')
+  })
+
   it('keeps a refused image allow-list entry for correcting', async () => {
     const policy = { groups: {}, group_info: {}, domains: [], senders: [] }
     const calls = api({

@@ -184,6 +184,20 @@ def get_account(account_id: str, request: Request) -> dict[str, Any]:
     return _public(request, service_of(request, account_id).account)
 
 
+@router.get("/accounts/{account_id}/documents")
+def documents(account_id: str, request: Request) -> dict[str, Any]:
+    """How far the reading of attached documents is, for searching in them."""
+    index = service_of(request, account_id).documents
+    if index is None:
+        return {"searched": False, "unreadable": "", "unsearched": None}
+    return {
+        "searched": not index.unreadable,
+        "unreadable": index.unreadable,
+        "unsearched": index.unsearched(),
+        **index.counts(),
+    }
+
+
 @router.patch("/accounts/{account_id}")
 def update_account(account_id: str, body: UpdateBody, request: Request) -> dict[str, Any]:
     ctx = ctx_of(request)

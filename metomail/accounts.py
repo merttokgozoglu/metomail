@@ -213,6 +213,9 @@ class Accounts:
     def mbsyncrc(self, account_id: str) -> Path:
         return self.dir(account_id) / "mbsyncrc"
 
+    def attachments(self, account_id: str) -> Path:
+        return self.dir(account_id) / "attachments.db"
+
     def lists_dir(self, account_id: str) -> Path:
         return self.dir(account_id) / "lists"
 

@@ -21,7 +21,7 @@ interface Options {
 /** The open conversation: opening one from the list, stepping to the next or
  *  previous one (across pages), and back to the list where it was left. */
 export function useOpenThread({ aid, view, query, rows, pageSize, conversation, fail, refreshSidebar }: Options) {
-  const { list, threads, page, setList, setPage, setCursor, load, toTopRef } = rows
+  const { list, threads, page, show, setCursor, reload, rowsNow, toTopRef } = rows
   // The open conversation and its list row. Actions and j/k find the row by
   // its id: by position, a list refreshed under it (new mail on top) made e
   // archive the conversation above the one on screen.
@@ -39,10 +39,11 @@ export function useOpenThread({ aid, view, query, rows, pageSize, conversation, 
   // the top.
   const pane = useRef<HTMLElement>(null)
   const listTop = useRef(0)
-  const isOpen = open !== null
+  // A conversation starts at its top, and may then go to the message that was found.
+  const opened = open?.row.thread_id
   useLayoutEffect(() => {
-    if (!isOpen && pane.current) pane.current.scrollTop = listTop.current
-  }, [isOpen])
+    if (pane.current) pane.current.scrollTop = opened === undefined ? listTop.current : 0
+  }, [opened])
   useLayoutEffect(() => {
     if (toTopRef.current && pane.current) pane.current.scrollTop = 0
     toTopRef.current = false
@@ -54,41 +55,53 @@ export function useOpenThread({ aid, view, query, rows, pageSize, conversation, 
 
   const openRef = useRef(open)
   useEffect(() => { openRef.current = open }, [open])
+  // The conversation to show, from the moment it is asked for; null on the
+  // list. An answer for another one comes too late: it is not wanted any more.
+  const wanted = useRef<string | null>(null)
 
   const openThread = useCallback(async (index: number, source: Thread[] = threads) => {
     const t = source[index]
     if (!t) return
+    wanted.current = t.thread_id
     try {
       const detail = await detailOf(t)
+      if (wanted.current !== t.thread_id) return
       // One history entry per visit to a conversation, so the browser's back
       // button returns to the list instead of leaving the app.
       if (history.state?.metomail !== 'thread') {
         history.pushState({ metomail: 'thread', aid, key: view, q: query } satisfies Place, '')
       }
       if (!openRef.current && pane.current) listTop.current = pane.current.scrollTop
-      openRef.current = { detail, row: t, index }
-      setOpen({ detail, row: t, index })
-      setCursor(index)
+      // A refresh may have moved its row meanwhile.
+      const now = rowsNow.current.findIndex(r => r.thread_id === t.thread_id)
+      openRef.current = { detail, row: t, index: now >= 0 ? now : index }
+      setOpen(openRef.current)
+      setCursor(openRef.current.index)
       if (detail.tags.includes('unread')) {
         api.act(aid, 'read', selectionOf([t])).then(refreshSidebar).catch(() => {})
       }
-    } catch (e) { fail(e) }
-  }, [aid, view, query, threads, detailOf, fail, refreshSidebar, setCursor])
+    } catch (e) {
+      if (wanted.current !== t.thread_id) return
+      wanted.current = openRef.current?.row.thread_id ?? null
+      fail(e)
+    }
+  }, [aid, view, query, threads, rowsNow, detailOf, fail, refreshSidebar, setCursor])
 
   // Close the conversation without touching history.
   const clearOpen = useCallback(() => {
-    openRef.current = null
+    openRef.current = wanted.current = null
     setOpen(null)
   }, [])
 
   const closeThread = useCallback(() => {
+    wanted.current = null
     if (history.state?.metomail === 'thread') {
       history.back()  // the popstate handler (useViewHistory) closes the conversation
       return
     }
     clearOpen()
-    load(query, page, true)
-  }, [load, query, page, clearOpen])
+    reload()
+  }, [reload, clearOpen])
 
   const navigate = useCallback(async (delta: number) => {
     if (!open) return
@@ -97,12 +110,15 @@ export function useOpenThread({ aid, view, query, rows, pageSize, conversation, 
     const total = list?.total ?? 0
     const p = page + (delta > 0 ? 1 : -1)
     if (p < 0 || p * pageSize >= total) return
-    const data = await api.listThreads(aid, query, p, pageSize, conversation)
-    setList(data)
-    setPage(p)
-    openThread(delta > 0 ? 0 : data.threads.length - 1, data.threads)
-  }, [open, openAt, threads, openThread, list, page, pageSize, aid, query, conversation, setList, setPage])
+    const from = open.row.thread_id
+    try {
+      const data = await api.listThreads(aid, query, p, pageSize, conversation)
+      if (wanted.current !== from) return  // gone elsewhere meanwhile
+      show(data, p)
+      openThread(delta > 0 ? 0 : data.threads.length - 1, data.threads)
+    } catch (e) { fail(e) }
+  }, [open, openAt, threads, openThread, list, page, pageSize, aid, query, conversation, show, fail])
 
-  return { open, setOpen, openAt, pane, detailOf, openThread, closeThread, clearOpen, navigate }
+  return { open, setOpen, openAt, wanted, pane, detailOf, openThread, closeThread, clearOpen, navigate }
 }
 export type OpenThreadState = ReturnType<typeof useOpenThread>

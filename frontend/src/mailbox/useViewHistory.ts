@@ -18,8 +18,8 @@ interface Options {
   setQuery: (q: string) => void
   view: string | null
   setView: (key: string | null) => void
-  page: number
-  load: (q: string, p: number, keepCursor?: boolean) => Promise<void>
+  load: (q: string, p: number) => Promise<void>
+  reload: () => Promise<void>
   clearOpen: () => void
   refreshSidebar: () => void
 }
@@ -27,7 +27,7 @@ interface Options {
 /** Moving between views (sidebar entries and searches) and in and out of the
  *  phone's drawer, each with a browser history entry, so Back goes back
  *  through them instead of leaving the app. */
-export function useViewHistory({ aid, query, setQuery, view, setView, page, load, clearOpen,
+export function useViewHistory({ aid, query, setQuery, view, setView, load, reload, clearOpen,
                                  refreshSidebar }: Options) {
   // The search box; a search being shown starts in it.
   const [search, setSearch] = useState(view === null ? query : '')
@@ -60,11 +60,11 @@ export function useViewHistory({ aid, query, setQuery, view, setView, page, load
       const to = placeOf(state, aid)
       if (to.q !== query || to.key !== view) { show(to.key, to.q); return }
       clearOpen()
-      load(query, page, true)
+      reload()
     }
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
-  }, [aid, drawer, view, query, page, load, show, clearOpen])
+  }, [aid, drawer, view, query, reload, show, clearOpen])
 
   const openDrawer = () => {
     history.pushState({ ...(history.state ?? {}), drawer: true }, '')

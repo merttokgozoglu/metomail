@@ -6,10 +6,14 @@ import type { ThreadRows } from './useThreadList'
 /** How often a list still filling during a sync looks for new mail. */
 export const FILL_EVERY_MS = 8000
 
-/** Keeps the list up to date while the account syncs. */
+/** How soon after a sync the few documents that it brought have been read. */
+const READ_AFTER_MS = 2000
+
+/** Keeps the list up to date while the account syncs, and while the documents
+ *  attached to its mail are read. */
 export function useSyncRefresh(status: SyncStatus | undefined, open: OpenThread | null, rows: ThreadRows,
                                pageSize: number, refresh: () => void) {
-  const { page, checked, threads } = rows
+  const { page, checked, threads, list, loading, reload } = rows
 
   // When a sync finishes, show what arrived. A sync shorter than the status
   // stream's tick (a local archive's, after an import) is never seen as
@@ -35,4 +39,14 @@ export function useSyncRefresh(status: SyncStatus | undefined, open: OpenThread 
     const timer = setInterval(refresh, FILL_EVERY_MS)
     return () => clearInterval(timer)
   }, [filling, refresh])
+
+  // Documents are read after the sync that brought them. A search finds more
+  // by and by, and its note about that has to go.
+  const reading = list?.unsearched?.left && !list.unsearched.stopped ? FILL_EVERY_MS
+    : list?.looking ? READ_AFTER_MS : 0
+  useEffect(() => {
+    if (!reading || open || loading) return
+    const timer = setTimeout(reload, reading)
+    return () => clearTimeout(timer)
+  }, [list, loading, reading, open, reload])
 }

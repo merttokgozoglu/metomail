@@ -26,6 +26,20 @@ interface Props {
   onStar: (thread: Thread) => void
 }
 
+/** The attached document that a search found the conversation by. */
+function FoundIn({ names, total }: { names: string[]; total: number }) {
+  const unnamed = total - names.length
+  return (
+    <span className="thread-document"
+          title={`Found in ${names.join(', ')}${unnamed > 0 ? ` and ${unnamed.toLocaleString()} more` : ''}`}>
+      <span aria-hidden="true" className="material-icons-outlined">description</span>
+      <span className="sr-only">Found in </span>
+      <bdi className="name">{names[0]}</bdi>
+      {total > 1 && <span>+{(total - 1).toLocaleString()}</span>}
+    </span>
+  )
+}
+
 export function ThreadList({ threads, cursor, checked, snippets, hiddenLabels, onOpen, onCursor,
                              onCheck, onStar }: Props) {
   const listRef = useRef<HTMLUListElement>(null)
@@ -72,16 +86,22 @@ export function ThreadList({ threads, cursor, checked, snippets, hiddenLabels, o
 
   // The cursor row is kept in view when the keyboard moves it, not when the
   // mouse does: hovering a row half under the toolbar or the window's edge
-  // scrolled the list under the pointer.
+  // scrolled the list under the pointer. Nor when a refresh moves the row, and
+  // the cursor with it.
   const byPointer = useRef(false)
+  const cursorRow = threads[cursor]?.thread_id
+  const last = useRef<{ cursor: number; row: string | undefined } | null>(null)
   useEffect(() => {
+    const was = last.current
+    last.current = { cursor, row: cursorRow }
     if (byPointer.current) {
       byPointer.current = false
       return
     }
+    if (was && (was.cursor === cursor || was.row === cursorRow)) return
     const el = listRef.current?.children[cursor] as HTMLElement | undefined
     el?.scrollIntoView({ block: 'nearest' })
-  }, [cursor])
+  }, [cursor, cursorRow])
 
   function pointTo(i: number) {
     if (i === cursor) return
@@ -134,6 +154,7 @@ export function ThreadList({ threads, cursor, checked, snippets, hiddenLabels, o
               {labels.length > 3 && (
                 <span className="tag more" title={labels.slice(3).join(', ')}>+{labels.length - 3}</span>
               )}
+              {t.found_in && <FoundIn {...t.found_in} />}
               <span className="thread-subject">{t.subject}</span>
               {snippet && <span className="thread-snippet"> — {snippet}</span>}
             </div>

@@ -558,6 +558,27 @@ html, body, #root {
   min-width: 0;
 }
 
+/* The attached document that a search found the message by. */
+.thread-document {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 1 auto;
+  min-width: 48px;
+  max-width: min(220px, 40%);
+  overflow: hidden;
+  padding: 0 6px;
+  height: 18px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.thread-document .material-icons-outlined { font-size: 13px; }
+.thread-document .name { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+
 .thread-tags {
   display: flex;
   gap: 4px;
@@ -2750,6 +2771,7 @@ button.msg-to-line { width: auto; padding: 0; }
     order: 4; flex-basis: 100%; white-space: normal; overflow: hidden;
     display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.35;
   }
+  .thread-document { max-width: 60%; margin-right: 6px; vertical-align: middle; }
   .select-all { display: none; }
   /* Selecting on a phone (long press): checkboxes, select all and a way out;
      the actions scroll sideways rather than push the page wider. */

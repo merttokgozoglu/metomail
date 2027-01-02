@@ -13,6 +13,7 @@ from metomail import mcp
 from metomail.actions import Actions
 from metomail.api.mail import apply_action
 from metomail.notmuch import RENAMED, id_of_file, ids_query, message_id_in, stored_id
+from metomail.query import Translation
 from tests.test_hostile_mail import _deliver, _service, needs_notmuch
 
 pytestmark = needs_notmuch
@@ -191,7 +192,7 @@ def test_a_bar_in_a_name_stays(tmp_path: Path, query: str, authors: str) -> None
         _message(b"Message-ID: <3@x>", "s", 'From: "Bo| By" <bo@x>\r\nReferences: <1@x>\r\n', 12),
     )
     [row] = svc.nm.search_threads(query)
-    assert svc._thread_row(row)["authors"] == authors
+    assert svc._thread_row(row, Translation("*"))["authors"] == authors
 
 
 def test_stored_id_leaves_what_it_made() -> None:

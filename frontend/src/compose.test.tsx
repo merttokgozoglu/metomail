@@ -195,6 +195,7 @@ async function openThread(messages: Message[], account: Account = ACCOUNT) {
   fireEvent.click(row)
   if (account.smtp) await screen.findAllByText(/^Reply$/)
   else await waitFor(() => { if (!document.querySelector('.msg-expanded')) throw new Error('not open yet') })
+  await act(async () => {})  // the keys are the conversation's now
 }
 
 async function click(label: RegExp) {

@@ -31,7 +31,10 @@ off. Without the HTTP API a token reaches `/mcp` only, whose tools give the
 text the reader shows minus the files (an attachment's content stays out of
 results and snippets, also a text file a mail program marked "inline", though
 a search can still match words inside one), name attachments without handing
-them out, and send plain text. No token can
+them out, and send plain text. A search also finds words
+[inside attached documents](search.md#inside-attached-documents); the result has
+the names of the files as `matching_documents`, and, as long as some have not
+been read, says so as `documents_not_searched_yet`. No token can
 delete mail forever, empty Trash, change settings or accounts, see or create
 tokens, or change the password, whatever it was given. A token with the HTTP
 API sees the accounts' server settings (host, user name), never their

@@ -118,6 +118,67 @@ test('search', async ({ page }) => {
   await expect(page.getByText('Nothing matches.')).toBeVisible()
 })
 
+test('search inside an attached document', async ({ page }) => {
+  const box = page.getByRole('searchbox', { name: 'Search mail' })
+  // Documents are read after the sync that brought them.
+  await expect(async () => {
+    await box.fill('narwhalfig')
+    await box.press('Enter')
+    await expect(row(page, 'Flow: with a document')).toBeVisible({ timeout: 2_000 })
+  }).toPass({ timeout: 30_000 })
+  await expect(page.locator('li.thread-row')).toHaveCount(1)
+  const named = page.getByTitle('Found in Quarterly plan with a name that goes on and on.docx')
+  await expect(named).toBeVisible()
+  const [chip, list] = await Promise.all([named.boundingBox(), page.locator('li.thread-row').boundingBox()])
+  expect(chip!.x + chip!.width).toBeLessThanOrEqual(list!.x + list!.width)
+  // The icon is in the font: a missing one shows as its name, far wider.
+  expect((await named.locator('.material-icons-outlined').boundingBox())!.width).toBeLessThan(20)
+  const subject = page.locator('li.thread-row .thread-subject')
+  for (const width of [1280, 1024, 820, 390]) {
+    await page.setViewportSize({ width, height: 844 })
+    await expect(named).toBeVisible()
+    // Narrow, the sidebar slides away first.
+    await expect(async () => expect(await page.locator('nav.sidebar').evaluate(e => e.getAnimations().length)).toBe(0)).toPass()
+    const [chip, text, whole] = (await Promise.all([named, subject, page.locator('li.thread-row .thread-content')]
+      .map(l => l.boundingBox()))).map(b => b!)
+    // The name is cut short to leave room for the subject, and nothing sticks out.
+    expect(chip.width, `name at ${width}`).toBeGreaterThan(47)
+    expect(chip.x + chip.width, `name at ${width}`).toBeLessThanOrEqual(whole.x + whole.width + 1)
+    expect(Math.min(text.x + text.width, whole.x + whole.width) - text.x, `subject at ${width}`).toBeGreaterThan(75)
+    await page.screenshot({ path: `test-results/found-in-a-document-${width}.png` })
+  }
+})
+
+test('a conversation opens at the message that has the document, between long ones', async ({ page }) => {
+  // The first is unread, and has its height only once its frame has been parsed.
+  await page.route(/\/threads\/[0-9a-f]{16}$/, async route => {
+    const response = await route.fetch()
+    const detail = await response.json()
+    const long = (id: string, tags: string[]) => ({ ...detail.messages[0], id, tags, has_attachment: false,
+                                                    body_html: '<p>A line of a long message.</p>'.repeat(150) })
+    const messages = [long('before@e2e', ['unread']), detail.messages[0], long('after@e2e', [])]
+    await route.fulfill({ response, json: { ...detail, messages } })
+  })
+  const box = page.getByRole('searchbox', { name: 'Search mail' })
+  await expect(async () => {
+    await box.fill('narwhalfig')
+    await box.press('Enter')
+    await expect(row(page, 'Flow: with a document')).toBeVisible({ timeout: 2_000 })
+  }).toPass({ timeout: 30_000 })
+  await row(page, 'Flow: with a document').click()
+  const messages = page.locator('.messages-list > div')
+  await expect(messages).toHaveCount(3)
+  await expect.poll(async () => (await messages.first().boundingBox())!.height).toBeGreaterThan(2000)
+  const top = async () => (await messages.nth(1).boundingBox())!.y
+  await expect.poll(top).toBeLessThan(250)
+  // From then on the page is the reader's.
+  await page.mouse.move(700, 300)
+  await page.mouse.wheel(0, -600)
+  await expect.poll(top).toBeGreaterThan(400)
+  await page.waitForTimeout(300)
+  expect(await top()).toBeGreaterThan(400)
+})
+
 test('compose and send', async ({ page }) => {
   const subject = `E2E compose ${Date.now()}`
   await page.locator('nav.sidebar').getByTitle('Compose (c)').click()

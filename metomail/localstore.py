@@ -44,7 +44,7 @@ from metomail.mime import decode_words
 from metomail.notmuch import (
     Notmuch,
     NotmuchError,
-    _current_file,
+    current_file,
     folder_query,
     id_query,
     ids_query,
@@ -347,7 +347,7 @@ def as_shown(
 
     shown: dict[str, str | None] = {}
     for mid, files in _different(nm, [id_query(m) for m in message_ids], folder).items():
-        if not all(_current_file(f, nm.mail_dir) for f, _ in files):
+        if not all(current_file(f, nm.mail_dir) for f, _ in files):
             shown[mid] = None
             continue
         before = listed(mid)
@@ -495,11 +495,11 @@ class LocalClient:
             log.warning("Cannot look up a message in %s: %s", folder, exc)
             names = []
         for name in names:
-            current = _current_file(Path(name), self.mail_dir)
+            current = current_file(Path(name), self.mail_dir)
             if current is not None and current.parent.parent == directory:
                 found[current] = None
         for path in self._placed.get(message_id, {}).get(folder, set()):
-            current = _current_file(path, self.mail_dir)
+            current = current_file(path, self.mail_dir)
             if current is not None:
                 found[current] = None
         return list(found)
@@ -529,7 +529,7 @@ class LocalClient:
             target = ensure_folder(self.mail_dir, dest) / path.parent.name / path.name
             # An import was killed, and stored it again. Looked for only where
             # the message is: that reads the whole folder.
-            if target.exists() or (beside is not None and _current_file(target, self.mail_dir)):
+            if target.exists() or (beside is not None and current_file(target, self.mail_dir)):
                 target = target.with_name(f"{unique_name()}:2,{_flags_of(path)}")
             if beside is not None:
                 beside.add(_stem(target))

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "metomail"
-version = "1.7.2"
+version = "1.8.0"
 description = "Self-hosted, local-first webmail: your IMAP mail on your disk, searched in milliseconds."
 readme = "README.md"
 license = "AGPL-3.0-or-later"
@@ -24,6 +24,7 @@ dependencies = [
     "fastapi>=0.115,<1",
     "uvicorn[standard]>=0.34,<1",
     "python-multipart>=0.0.18",
+    "pypdfium2>=5,<6",
 ]
 
 [project.optional-dependencies]

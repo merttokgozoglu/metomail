@@ -4,6 +4,58 @@ All notable changes to metomail are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.0] - 2027-01-02
+
+### Added
+
+- **Search finds words inside attached PDF, Word, Excel, PowerPoint and OpenDocument
+  files**, and the row names the file. All operators work with it. After the update
+  metomail reads the documents you already have, the newest first and with the
+  lowest priority; until it is through, the results say so. Settings → Accounts
+  shows how many can be searched, and how many cannot: scanned pages, for one, are
+  pictures, and there is no OCR. Agents get the file's name, not its text. The
+  documents are read on your server by a process that can do nothing else. Linux on
+  x86-64 and arm64 only, which the image is for; `METOMAIL_ATTACHMENT_SEARCH=false`
+  turns it off. More in the [search guide](docs/search.md#inside-attached-documents).
+
+### Fixed
+
+- **A search that begins with something to leave out finds only what it should.**
+  `is:read older_than:2y` and `-from:ana invoice` found nearly all mail: all but
+  the messages that are both unread and old, or both from Ana and about an
+  invoice. With the minus or `is:read` last, the search was right. In all versions
+  so far. A script of yours that selects mail by such a search through the HTTP API
+  acted on all that was found.
+- **"near" and "adj" in a search are words**, also in "near-term". notmuch has
+  operators of that name, and a search with such a word could find nothing at all.
+  In capitals they still are operators: `invoice NEAR/5 overdue`.
+- **`in:inbox is:unread` finds what is unread in the inbox.** It listed the whole
+  inbox and all unread mail: of two `is:`, `in:`, `label:`, `from:` or `subject:`,
+  one was enough, and `after:` with `before:` found all mail. In all versions so far.
+- **`from:(alice OR bob)` looks for senders.** The "from:" was dropped, and any mail
+  with one of the words found; after a minus, so was the minus. The same for `to:`,
+  `subject:`, `label:` and the others.
+- **Signs in a search do not matter**, as in a pasted "Europe -> Asia", which found
+  other mail than it should.
+- **A page of the list stays turned.** When a sync ended while the next page was
+  being loaded, the page before came back. In the same way the list before could
+  replace what was searched for.
+- **What e or # is for does not change under your hands**: when new mail moves the
+  rows, the marked one stays the same conversation.
+- **A conversation opens at its top**, and no longer as far down as the list, or the
+  one before it, was scrolled.
+- **A slow answer changes nothing behind your back.** While a sync was writing, a
+  label or an archive could take seconds. Who had gone on meanwhile could have the
+  conversation before on screen again while e and # were for the next one, or saw one
+  open that they had not asked for.
+- **Pasted text is found**: "order ready...", `docker run --rm` and „near miss“ were
+  errors, or took the rest of the search for text.
+- A script that acts on a whole search through the HTTP API gets what the list shows:
+  nothing from Spam and Trash unless the search asks for it, and an error for a search
+  by size, which was left out of account.
+- When notmuch gives no answer, because memory is short for one, the page says so,
+  and not that nothing was found.
+
 ## [1.7.2] - 2027-01-02
 
 ### Fixed

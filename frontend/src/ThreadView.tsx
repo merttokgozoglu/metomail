@@ -11,6 +11,8 @@ interface Props {
   thread: ThreadDetail
   allowed: AllowedImages | null
   translation: Preferences | null
+  /** The messages whose attached documents the search found: shown open. */
+  foundIn?: string[]
   position: number
   total: number
   folders: string[]
@@ -39,12 +41,35 @@ const SYSTEM = new Set(['unread', 'inbox', 'flagged', 'attachment', 'signed', 'e
 
 export function ThreadView(props: Props) {
   const { account, thread, position, total, onBack, onPrev, onNext, onAction, onStar, onLabels,
-          onMove, folders, hiddenLabels, canMoveToInbox = true } = props
+          onMove, folders, hiddenLabels, canMoveToInbox = true, foundIn = [] } = props
   const [expanded, setExpanded] = useState<Record<string, boolean>>(() => {
     const last = thread.messages.length - 1
     return Object.fromEntries(thread.messages.map((m, i) =>
-      [m.id, i === last || m.tags.includes('unread')]))
+      [m.id, i === last || m.tags.includes('unread') || foundIn.includes(m.id)]))
   })
+  // In a long conversation, go to the message that has the document.
+  const found = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const at = found.current
+    if (!at?.parentElement) return
+    const go = () => at.scrollIntoView({ block: 'start' })
+    go()
+    // The messages above get their height only when they have been parsed. Go
+    // along with it, until the reader scrolls, and not for long.
+    if (typeof ResizeObserver === 'undefined') return
+    const grown = new ResizeObserver(go)
+    const byReader = ['wheel', 'touchstart', 'pointerdown', 'keydown']
+    const stop = () => {
+      grown.disconnect()
+      clearTimeout(timer)
+      for (const e of byReader) window.removeEventListener(e, stop, true)
+    }
+    const timer = setTimeout(stop, 2000)
+    for (const e of byReader) window.addEventListener(e, stop, { capture: true, passive: true })
+    grown.observe(at.parentElement)
+    return stop
+  }, [])
+  const firstFound = thread.messages.findIndex(m => foundIn.includes(m.id))
   const [moveOpen, setMoveOpen] = useState(false)
   const tags = new Set(thread.tags)
   const inInbox = tags.has('inbox')
@@ -98,9 +123,11 @@ export function ThreadView(props: Props) {
 
       <div className="messages-list">
         {thread.messages.map((m, i) => (
-          <MessageCard key={m.id} {...props} account={account} message={m}
-                       expanded={!!expanded[m.id]} last={i === thread.messages.length - 1}
-                       onToggle={() => setExpanded(e => ({ ...e, [m.id]: !e[m.id] }))} />
+          <div key={m.id} ref={i > 0 && i === firstFound ? found : undefined}>
+            <MessageCard {...props} account={account} message={m}
+                         expanded={!!expanded[m.id]} last={i === thread.messages.length - 1}
+                         onToggle={() => setExpanded(e => ({ ...e, [m.id]: !e[m.id] }))} />
+          </div>
         ))}
       </div>
     </div>

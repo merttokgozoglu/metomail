@@ -6,6 +6,7 @@ import { ComposeDialog } from '../ComposeDialog'
 import { LabelPicker } from '../LabelPicker'
 import type { SettingsTab } from '../Settings'
 import { Sidebar } from '../Sidebar'
+import { Unsearched } from '../Unsearched'
 import { SyncBanner } from '../SyncProgress'
 import { ThreadList } from '../ThreadList'
 import { ThreadView } from '../ThreadView'
@@ -69,26 +70,26 @@ export function Mailbox({ account, accounts, statuses, config, prefs, allowed, t
   }, [aid])
 
   const rows = useThreadList(aid, query, pageSize, conversation, fail)
-  const { page, list, loading, snippets, cursor, setCursor, checked, setChecked, threads, load } = rows
+  const { page, list, loading, snippets, cursor, setCursor, checked, setChecked, threads, load, reload } = rows
   const thread = useOpenThread({ aid, view, query, rows, pageSize, conversation, fail, refreshSidebar })
   const { open, openAt, pane, openThread, closeThread, clearOpen, navigate } = thread
 
   const refresh = useCallback(() => {
-    load(query, page, true)
+    reload()
     refreshSidebar()
-  }, [load, query, page, refreshSidebar])
+  }, [reload, refreshSidebar])
 
   useEffect(() => { refreshSidebar() }, [refreshSidebar])
   useSyncRefresh(status, open, rows, pageSize, refresh)
 
   const { search, setSearch, drawer, openDrawer, closeDrawer, goTo, submitSearch } = useViewHistory({
-    aid, query, setQuery, view, setView, page, load, clearOpen, refreshSidebar })
+    aid, query, setQuery, view, setView, load, reload, clearOpen, refreshSidebar })
   const { compose, openCompose, closeCompose, reply, forward, editDraft, draftBusy, sent } =
     useCompose(aid, account.email, notify)
   // The conversation on screen when a send finishes, which may not be the one it began in.
   const openNow = useRef(open)
   useEffect(() => { openNow.current = open }, [open])
-  const actions = useListActions({ account, view, query, rows, thread, refresh, refreshSidebar, notify, fail })
+  const actions = useListActions({ account, view, rows, thread, refresh, refreshSidebar, notify, fail })
   const { targets, perform, toggleStar, applyLabels } = actions
   useShortcuts({ paused: compose !== null || picker !== null || labelMenu !== null, help, setHelp, searchRef,
                  canSend, rows, thread, actions, composer: { openCompose, reply, forward }, setPicker })
@@ -136,6 +137,7 @@ export function Mailbox({ account, accounts, statuses, config, prefs, allowed, t
               thread={open.detail}
               allowed={allowed}
               translation={config?.translation.enabled ? prefs : null}
+              foundIn={open.row.found_in?.messages}
               position={page * pageSize + openAt + 1}
               total={total}
               onBack={closeThread}
@@ -170,6 +172,17 @@ export function Mailbox({ account, accounts, statuses, config, prefs, allowed, t
                   Ignored operators metomail cannot search locally: {list.ignored.join(', ')}
                 </div>
               ) : null}
+              {list?.unsearched && (
+                <div className="search-note" role="status">
+                  This search can miss what is only in an attached document: <Unsearched {...list.unsearched} />
+                </div>
+              )}
+              {list?.too_common && (
+                <div className="search-note" role="status">
+                  Attached documents were not searched: these words are in too many of them. In quotes
+                  they are looked for as they stand.
+                </div>
+              )}
               {loading && !list ? (
                 <div className="loading">Loading…</div>
               ) : threads.length === 0 ? (

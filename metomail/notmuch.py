@@ -27,9 +27,10 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -253,6 +254,22 @@ def encode_batch_tag(tag: str) -> str:
     return quote(validate_tag(tag), safe="")
 
 
+@contextlib.contextmanager
+def _for_a_program(content: bytes) -> Iterator[tuple[str, tuple[int, ...]]]:
+    """A file's name, and what the program that reads it has to be passed. On
+    Linux it needs no room on the disk: one can search when that is full."""
+    if sys.platform == "linux":
+        with os.fdopen(os.memfd_create("metomail"), "wb") as file:
+            file.write(content)
+            file.flush()
+            yield f"/proc/self/fd/{file.fileno()}", (file.fileno(),)
+    else:
+        with tempfile.NamedTemporaryFile() as file:
+            file.write(content)
+            file.flush()
+            yield file.name, ()
+
+
 class Notmuch:
     def __init__(self, config_path: Path, mail_dir: Path, timeout: int = 60):
         self.config_path = config_path
@@ -275,6 +292,26 @@ class Notmuch:
     _OVERTAKEN = re.compile(rb"DatabaseModified|revision being read|Internal error:")
     _READ_RETRIES = 10
 
+    # Linux takes 128 KiB for one argument of a program. A search that many
+    # attached documents match names their messages, and is longer.
+    _LONGEST = 100_000
+
+    @contextlib.contextmanager
+    def _shortened(
+        self, args: tuple[str, ...]
+    ) -> Iterator[tuple[tuple[str, ...], dict[str, str], tuple[int, ...]]]:
+        """Arguments, environment and open files for a call. A query that is
+        too long goes as a named one, in a copy of the config file."""
+        if not args or len(args[-1].encode("utf-8", "surrogateescape")) <= self._LONGEST:
+            yield args, self._env(), ()
+            return
+        if "\n" in args[-1] or "\r" in args[-1]:
+            raise ValueError("Query contains a line break")
+        config = self.config_path.read_text()
+        query = args[-1].replace("\\", "\\\\")
+        with _for_a_program(f"{config}\n[query]\nlong={query}\n".encode()) as (path, files):
+            yield (*args[:-1], "query:long"), {**self._env(), "NOTMUCH_CONFIG": path}, files
+
     def run(
         self,
         *args: str,
@@ -282,6 +319,19 @@ class Notmuch:
         timeout: int | None = None,
         check: bool = False,
         ok_codes: tuple[int, ...] = (0,),
+    ) -> bytes:
+        with self._shortened(args) as (short, env, files):
+            return self._run(short, env, files, stdin, timeout, check, ok_codes)
+
+    def _run(
+        self,
+        args: tuple[str, ...],
+        env: dict[str, str],
+        files: tuple[int, ...],
+        stdin: bytes | None,
+        timeout: int | None,
+        check: bool,
+        ok_codes: tuple[int, ...],
     ) -> bytes:
         writes = bool(args) and args[0] in self._WRITERS
         attempts = self._LOCK_RETRIES if writes else self._READ_RETRIES
@@ -292,7 +342,8 @@ class Notmuch:
                     input=stdin,
                     capture_output=True,
                     timeout=timeout or self.timeout,
-                    env=self._env(),
+                    env=env,
+                    pass_fds=files,
                 )
             except subprocess.TimeoutExpired as exc:
                 raise NotmuchError(f"notmuch {args[0]} timed out") from exc
@@ -308,6 +359,8 @@ class Notmuch:
             if not again:
                 break
             time.sleep(0.25 if writes else 0.05)
+        if proc.returncode < 0:  # as when memory is short: half an answer is none
+            raise NotmuchError(f"notmuch {args[0]} was ended by signal {-proc.returncode}")
         if proc.returncode not in ok_codes:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
             if check:
@@ -450,7 +503,7 @@ class Notmuch:
         for name in self.text("search", "--output=files", "--exclude=false", "--", query).split(
             "\n"
         ):
-            found = _current_file(Path(name), self.mail_dir) if name else None
+            found = current_file(Path(name), self.mail_dir) if name else None
             if found is not None:
                 return found.read_bytes()
         return out
@@ -488,7 +541,7 @@ class Notmuch:
             self.run("tag", "--batch", stdin=("\n".join(lines) + "\n").encode(), check=True)
 
 
-def _current_file(path: Path, mail_dir: Path) -> Path | None:
+def current_file(path: Path, mail_dir: Path) -> Path | None:
     """``path`` or, renamed since it was indexed, the same Maildir message
     under other flags: same unique name, in ``cur`` or ``new``."""
     try:
@@ -517,7 +570,7 @@ def read_indexed(path: Path, mail_dir: Path) -> bytes | None:
         try:
             return path.read_bytes()
         except FileNotFoundError:
-            current = _current_file(path, mail_dir)
+            current = current_file(path, mail_dir)
             if current is None:
                 return None
             path = current

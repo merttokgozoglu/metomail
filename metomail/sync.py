@@ -203,9 +203,16 @@ class AccountWorker:
     GAVE_UP = 3  # times that the relay gave up in a row, after which it rests
     REST = 24 * 3600
 
-    def __init__(self, svc: AccountService, interval: int):
+    def __init__(
+        self,
+        svc: AccountService,
+        interval: int,
+        synced: Callable[[AccountService, bool], None] = lambda svc, whole: None,
+    ):
         self.svc = svc
         self.interval = interval
+        # Called after every sync, with whether the index has all mail now.
+        self.synced = synced
         self.status = SyncStatus()
         self.lock = threading.Lock()  # held for the whole sync: owns the Maildir
         self._wake = threading.Event()
@@ -299,7 +306,7 @@ class AccountWorker:
             st.started_at, st.finished_at, st.pulled = time.time(), 0.0, 0
             st.rate_limited = False
             account, accounts = self.svc.account, self.svc.accounts
-            learn = settled = False
+            learn = settled = indexed = False
             try:
                 write_notmuch_config(account, accounts)
                 mail_dir = self.svc.nm.mail_dir
@@ -310,6 +317,7 @@ class AccountWorker:
                 ensure_database(self.svc.nm)
                 if account.local:
                     self._sync_local()
+                    indexed = True
                     st.state, st.last_success = "idle", time.time()
                     return
                 # Server changes first (moves, deletions, Sent copies), then
@@ -340,6 +348,7 @@ class AccountWorker:
                 self.svc.nm.new()
                 if gmail and retire_inbox_mirror(account, self.svc.nm, settled):
                     self.svc.nm.new()
+                indexed = True
                 # Imported messages still to upload are not here yet: no reason
                 # to put off bringing tags in line with the folders.
                 pending_left = self.svc.store.count_pending_ops(account.id, imports=False)
@@ -371,6 +380,7 @@ class AccountWorker:
                 st.state, st.error, st.error_kind = "error", f"Unexpected error: {exc}", "bug"
                 log.exception("Sync of %s crashed", account.id)
             finally:
+                self.synced(self.svc, indexed)
                 st.phase, st.folder = "", ""
                 if pace := st.progress.finish(learn, whole=settled):
                     self.svc.store.set_json(f"pace:{account.id}", pace)
@@ -1003,8 +1013,13 @@ class AccountWorker:
 class SyncEngine:
     """Owns one worker per account."""
 
-    def __init__(self, interval: int):
+    def __init__(
+        self,
+        interval: int,
+        synced: Callable[[AccountService, bool], None] = lambda svc, whole: None,
+    ):
         self.interval = interval
+        self.synced = synced
         self.workers: dict[str, AccountWorker] = {}
         self._ending = False
         self._lock = threading.Lock()
@@ -1013,7 +1028,7 @@ class SyncEngine:
         with self._lock:
             worker = self.workers.get(svc.account.id)
             if worker is None:
-                worker = AccountWorker(svc, self.interval)
+                worker = AccountWorker(svc, self.interval, self.synced)
                 self.workers[svc.account.id] = worker
             else:
                 worker.svc = svc

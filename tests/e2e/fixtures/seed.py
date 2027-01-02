@@ -17,10 +17,13 @@ each mailbox, which the suite checks after the first sync.
 from __future__ import annotations
 
 import argparse
+import email.message
 import email.utils
 import imaplib
+import io
 import json
 import sys
+import zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -82,6 +85,29 @@ FLOWS = [
 ]
 
 
+def with_document(user: str) -> bytes:
+    """A message whose attached Word file has a word that it has not."""
+    packed = io.BytesIO()
+    with zipfile.ZipFile(packed, "w") as out:
+        text = "<w:p><w:r><w:t>The word narwhalfig is only in here.</w:t></w:r></w:p>"
+        ns = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+        out.writestr("word/document.xml", f"<w:document {ns}><w:body>{text}</w:body></w:document>")
+    mail = email.message.EmailMessage()
+    mail["From"] = "Flow Sender <flows@example.org>"
+    mail["To"] = user
+    mail["Subject"] = "Flow: with a document"
+    mail["Date"] = email.utils.formatdate(BASE - len(FLOWS) * 3600)
+    mail["Message-ID"] = f"<flow-document@e2e.{DOMAIN}>"
+    mail.set_content("See the file.")
+    mail.add_attachment(
+        packed.getvalue(),
+        maintype="application",
+        subtype="vnd.openxmlformats-officedocument.wordprocessingml.document",
+        filename="Quarterly plan with a name that goes on and on.docx",
+    )
+    return mail.as_bytes()
+
+
 def seed_corpus(conn: imaplib.IMAP4, user: str) -> int:
     files = sorted((HERE / "corpus").glob("*.eml"))
     for path in files:
@@ -100,7 +126,8 @@ def seed_flows(conn: imaplib.IMAP4, user: str) -> int:
             BASE - i * 3600,
         )
         append(conn, "INBOX", raw)
-    return len(FLOWS)
+    append(conn, "INBOX", with_document(user))
+    return len(FLOWS) + 1
 
 
 def seed_bulk(conn: imaplib.IMAP4, user: str) -> int:

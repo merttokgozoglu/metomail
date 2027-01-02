@@ -33,6 +33,9 @@ controls, behind TLS when reachable from other devices.
   markup, and file names are sanitised before they reach a download header;
   Message-IDs, tags and folder names are quoted or validated before they
   reach a notmuch query, and tag changes travel on stdin, never argv.
+  Attached documents are parsed, for searching, in a process that can open no
+  file, no connection and no program (seccomp), with limits on memory and time;
+  where that is not possible, they are not read.
 - *Other websites in your browser.* Every state-changing request needs a
   CSRF token bound to the session and a same-origin `Origin`; the session
   cookie is `HttpOnly` and `SameSite=Strict`, and `Secure` behind HTTPS.

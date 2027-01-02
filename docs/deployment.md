@@ -103,7 +103,8 @@ docker compose start metomail
 
 The search index (`mail/*/.notmuch`) can always be rebuilt from the message
 files, but labels and read/unread state that exist only locally live in it,
-so include it.
+so include it. `accounts/*/attachments.db`, the text of attached documents, is
+made again when it is missing; you can leave it out.
 
 ## A folder that was made again on the server
 

@@ -6,6 +6,7 @@ import type {
 import { ServerFields, useRevealed } from './AccountForm'
 import { GoogleClientSetup, GoogleSignInButton } from './GoogleSignIn'
 import { notSyncing } from './SyncProgress'
+import { Unsearched } from './Unsearched'
 import { LANGUAGE_CODES, formatListDate, languageName } from './util'
 
 export type SettingsTab = 'general' | 'accounts' | 'images' | 'security' | 'agents'
@@ -195,6 +196,41 @@ function Accounts({ accounts, onAccountsChanged, onAddAccount }: Props) {
   )
 }
 
+/** What searching finds inside attached documents, and what it cannot. */
+function DocumentSearch({ account }: { account: string }) {
+  const [found, setFound] = useState<api.Documents | null>(null)
+  useEffect(() => {
+    let current = true
+    api.documents(account).then(d => { if (current) setFound(d) }).catch(() => {})
+    return () => { current = false }
+  }, [account])
+  if (!found) return null
+  const { text = 0, scanned = 0, locked = 0, old = 0, toolong = 0, failed = 0 } = found
+  const without = [
+    scanned && `${scanned.toLocaleString()} without text (scans and other pictures)`,
+    locked && `${locked.toLocaleString()} with a password`,
+    old && `${old.toLocaleString()} in a format from before 2007 (.doc, .xls, .ppt)`,
+    toolong && `${toolong.toLocaleString()} too large or too slow to read`,
+    failed && `${failed.toLocaleString()} damaged or not what their name says`,
+  ].filter(Boolean)
+  return (
+    <div className="settings-pref-row">
+      <div className="settings-pref-info">
+        <div className="settings-pref-label">Search in attached documents</div>
+        <div className="settings-pref-hint">
+          {found.unreadable ? `Not possible on this server: ${found.unreadable}.`
+            : !found.searched ? 'Switched off on this server (METOMAIL_ATTACHMENT_SEARCH).'
+            : <>
+                {text.toLocaleString()} PDF, Word, Excel, PowerPoint and OpenDocument files can be searched.
+                {without.length > 0 && ` Not searched: ${without.join(', ')}.`}
+                {found.unsearched && <> Not finished: <Unsearched {...found.unsearched} /></>}
+              </>}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function AccountEditor({ account, google, onChanged }: {
   account: Account; google: OAuthClientConfig | null; onChanged: () => Promise<unknown>
 }) {
@@ -252,6 +288,7 @@ function AccountEditor({ account, google, onChanged }: {
           </Row>
         </>
       )}
+      <DocumentSearch account={account.id} />
       <div className="form-actions">
         <button className="btn-primary" type="submit" disabled={busy}>Save</button>
       </div>

@@ -9,6 +9,7 @@ import threading
 from metomail import outbox
 from metomail.accounts import Account, Accounts
 from metomail.agents import AgentTokens
+from metomail.attachments import AttachmentReader
 from metomail.auth import Auth
 from metomail.importer import ImportJobs
 from metomail.maildir import write_notmuch_config
@@ -30,7 +31,8 @@ class AppContext:
         self.auth = Auth(self.store, enabled=settings.auth_enabled)
         self.agents = AgentTokens(self.store, settings.agent_recipients_per_hour)
         self.accounts = Accounts(self.store, settings)
-        self.engine = SyncEngine(settings.sync_interval)
+        self.documents = AttachmentReader()
+        self.engine = SyncEngine(settings.sync_interval, synced=self.documents.look)
         self.translator = Translator.from_env()
         self.start_sync = start_sync
         self.stopping = False  # the server is about to stop: streams end
@@ -71,11 +73,13 @@ class AppContext:
         is, stop() is never reached."""
         self.stopping = True
         self.engine.end()
+        self.documents.end()
 
     def stop(self) -> None:
         self.begin_stop()
         self.imports.stop()
         self.engine.stop()
+        self.documents.stop()
         self.store.close()
 
     def attach(self, account: Account) -> AccountService:
@@ -89,9 +93,14 @@ class AppContext:
             svc = AccountService(
                 account, self.accounts, self.store, kick=worker.kick if worker else None
             )
+            before = self._services.get(account.id)
+            if before:  # it knows how far the reading of attachments is
+                svc.documents = before.documents
             self._services[account.id] = svc
         worker = self.engine.ensure(svc, start=self.start_sync)
         svc._kick = worker.kick
+        if self.start_sync and not account.sync_enabled:
+            self.documents.look(svc)  # the others are, after every sync
         return svc
 
     def detach(self, account_id: str) -> threading.Lock | None:
@@ -101,6 +110,7 @@ class AppContext:
             log.error("The import into %s did not stop in time", account_id)
         self.imports.forget(account_id)
         worker = self.engine.remove(account_id)
+        self.documents.drop(account_id)
         with self._lock:
             self._services.pop(account_id, None)
         return worker.lock if worker else None

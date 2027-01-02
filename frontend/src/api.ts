@@ -79,6 +79,9 @@ export interface Thread {
   matched: number
   total: number
   tags: string[]
+  /** The attached documents that the search found it by: some names, how many
+   *  there are, and the messages they came with. */
+  found_in?: { names: string[]; total: number; messages: string[] } | null
 }
 
 export interface ThreadPage {
@@ -89,6 +92,28 @@ export interface ThreadPage {
   page_size: number
   truncated?: boolean
   ignored: string[]
+  /** There while the search can miss something, as not all attached documents
+   *  have been read: messages to go (0: not known yet), of how many, and why
+   *  the reading has stopped, or ''. */
+  unsearched?: { left: number; total: number; stopped: string }
+  /** The search has words that are in too many attached documents: it was not looked for in them. */
+  too_common?: boolean
+  /** New mail is just being looked through for documents. */
+  looking?: boolean
+}
+
+/** How far the reading of an account's attached documents is, and how many had text. */
+export interface Documents {
+  searched: boolean
+  /** Why none can be read on this server, or ''. */
+  unreadable: string
+  unsearched: ThreadPage['unsearched'] | null
+  text?: number
+  scanned?: number
+  locked?: number
+  old?: number
+  toolong?: number
+  failed?: number
 }
 
 export interface CalendarEvent {
@@ -531,6 +556,8 @@ export const getMessage = (account: string, messageId: string) =>
   get<ThreadDetail>(`${acct(account)}/message?id=${encodeURIComponent(messageId)}`)
 
 export const sidebar = (account: string) => get<Sidebar>(`${acct(account)}/sidebar`)
+
+export const documents = (account: string) => get<Documents>(`${acct(account)}/documents`)
 
 export const addresses = (account: string, q: string) =>
   get<{ addresses: { name: string; address: string }[] }>(

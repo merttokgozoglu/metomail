@@ -26,6 +26,7 @@ from metomail.api import oauth as oauth_api
 from metomail.api import settings as settings_api
 from metomail.auth import SESSION_COOKIE
 from metomail.context import AppContext
+from metomail.notmuch import NotmuchError
 from metomail.settings import Settings
 
 log = logging.getLogger("metomail")
@@ -282,6 +283,11 @@ def create_app(settings: Settings | None = None, start_sync: bool = True) -> Fas
     @app.exception_handler(ValueError)
     async def value_error(request: Request, exc: ValueError) -> JSONResponse:
         return JSONResponse({"detail": str(exc) or "Invalid request"}, status_code=400)
+
+    @app.exception_handler(NotmuchError)
+    async def notmuch_error(request: Request, exc: NotmuchError) -> JSONResponse:
+        log.warning("%s: %s", request.url.path, exc)
+        return JSONResponse({"detail": f"The mail index gave no answer: {exc}"}, status_code=503)
 
     @app.get("/api/health")
     def health() -> dict[str, object]:

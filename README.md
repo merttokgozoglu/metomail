@@ -145,6 +145,8 @@ The details, including how Gmail's labels map to tags:
 newer_than:7d -label:work
 subject:"launch review" OR invoice
 larger:5M is:unread</pre>
+      <sub><b>Words inside attached PDF, Word and Excel files</b> are found as well, and the
+      row names the file. Everything is read on your own server.</sub><br><br>
       <sub><b>Gmail's shortcuts</b>: <kbd>j</kbd> <kbd>k</kbd> <kbd>o</kbd> <kbd>e</kbd>
       <kbd>#</kbd> <kbd>r</kbd> <kbd>a</kbd> <kbd>f</kbd> <kbd>/</kbd>, and <kbd>?</kbd>
       lists them. <a href="docs/search.md">All operators</a>.</sub>
@@ -244,6 +246,7 @@ web UI. The ones most installs touch:
 | Variable | Default | |
 |---|---|---|
 | `METOMAIL_SYNC_INTERVAL` | `300` | seconds between background syncs; `0` syncs only after your actions |
+| `METOMAIL_ATTACHMENT_SEARCH` | `true` | search inside attached PDF, Word, Excel, PowerPoint and OpenDocument files |
 | `METOMAIL_TRUSTED_PROXIES` | loopback and the Docker host | proxies whose `X-Forwarded-*` headers are believed |
 | `METOMAIL_TRANSLATE_URL` | unset | a LibreTranslate server; enables translation |
 | `METOMAIL_LOG_LEVEL` | `info` | `debug`, `info`, `warning`, `error` |

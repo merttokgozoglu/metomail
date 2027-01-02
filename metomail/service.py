@@ -7,6 +7,7 @@ in the sidebar, which attachments a message has.
 
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import logging
@@ -25,6 +26,7 @@ from urllib.parse import quote
 
 from metomail import mime
 from metomail.accounts import Account, Accounts
+from metomail.attachments import AttachmentText
 from metomail.credentials import Credential
 from metomail.localstore import Beside
 from metomail.maildir import ROLE_TAGS, notmuch_for, role_folder
@@ -81,6 +83,9 @@ VIEWS: tuple[tuple[str, str, str, str, str | None, bool], ...] = (
 
 SIZE_SCAN_FILES = 50_000
 BACKGROUND_COUNTS = 2  # slow thread counts running at once, per account
+# Characters of a query that names about a thousand messages by their documents:
+# from there on notmuch counts messages slower than conversations.
+NAMES_MANY = 20_000
 
 
 class AccountService:
@@ -95,6 +100,10 @@ class AccountService:
         self.accounts = accounts
         self.store = store
         self.nm: Notmuch = notmuch_for(account, accounts)
+        # What is in attached documents, for searching; None when switched off.
+        self.documents: AttachmentText | None = None
+        if accounts.settings.attachment_search:
+            self.documents = AttachmentText(accounts.attachments(account.id))
         self._kick = kick
         self._counts: dict[str, tuple[float, int]] = {}
         self._counts_lock = threading.Lock()
@@ -181,7 +190,8 @@ class AccountService:
         return [{"name": name, "address": address} for address, (_, name) in ranked]
 
     def translate(self, query: str) -> Translation:
-        return translate_query(query, me=self.account.addresses)
+        find = self.documents.find if self.documents else None
+        return translate_query(query, me=self.account.addresses, find=find)
 
     def folder_names(self) -> list[str]:
         """Local Maildir folders, relative to the account's mail dir."""
@@ -255,6 +265,30 @@ class AccountService:
             return cached[1], True
         return estimate, False
 
+    def _count_named(self, tr: Translation, threads: bool = True) -> tuple[int, bool]:
+        """For a search that names many messages by what is attached to them.
+        Then it is notmuch's message count that takes long (measured: 8 s for
+        six words that are each in 6,500 documents; the thread count 0.7 s, and
+        the ids of all the messages not much more)."""
+        whole = f"{threads:d}{int(tr.include_excluded)}:{tr.query}".encode("utf-8", "replace")
+        key = hashlib.sha256(whole).hexdigest()
+        with self._counts_lock:
+            counted, total = self._counts.get(key, (0.0, 0))
+        if counted and time.monotonic() - counted < 300:
+            return total, True
+        try:
+            if threads:
+                total = self.nm.count(tr.query, threads=True, include_excluded=tr.include_excluded)
+            else:
+                every = 1 << 30
+                total = len(self.nm.search_messages(tr.query, 0, every, tr.include_excluded))
+        except NotmuchError as exc:  # the list itself is there
+            log.warning("%s: a search is not counted: %s", self.account.id, exc)
+            return 0, False
+        with self._counts_lock:
+            self._counts[key] = (time.monotonic(), total)
+        return total, True
+
     def invalidate_counts(self) -> None:
         """Forget cached counts and the folder list; called after every sync."""
         with self._counts_lock:
@@ -273,20 +307,31 @@ class AccountService:
             rows = self.nm.search_threads(
                 tr.query, page * page_size, page_size, tr.include_excluded
             )
-            total, exact = self._count_threads(tr.query, tr.include_excluded)
+            if len(tr.query) > NAMES_MANY:
+                total, exact = self._count_named(tr)
+            else:
+                total, exact = self._count_threads(tr.query, tr.include_excluded)
             result = {
-                "threads": [self._thread_row(t) for t in rows],
+                "threads": [self._thread_row(t, tr) for t in rows],
                 "total": max(total, page * page_size + len(rows)),
                 "total_is_exact": exact,
             }
         else:
             result = self._list_messages(tr, page, page_size)
         result.update({"page": page, "page_size": page_size, "ignored": tr.ignored})
+        if self.documents and tr.in_documents:
+            if unsearched := self.documents.unsearched():
+                result["unsearched"] = unsearched
+            if self.documents.looking:
+                result["looking"] = True
+        if tr.too_common:
+            result["too_common"] = True
         return result
 
     @staticmethod
-    def _thread_row(t: dict[str, Any]) -> dict[str, Any]:
+    def _thread_row(t: dict[str, Any], tr: Translation) -> dict[str, Any]:
         return {
+            "found_in": _found_in(tr, _matched_ids(t)),
             "thread_id": t.get("thread", ""),
             "subject": t.get("subject") or "(no subject)",
             "authors": _participants(t),
@@ -319,6 +364,7 @@ class AccountService:
                     {
                         "thread_id": mid,
                         "message_id": mid,
+                        "found_in": _found_in(tr, [mid]),
                         "subject": headers.get("Subject") or "(no subject)",
                         "authors": headers.get("From", ""),
                         "date_relative": m.get("date_relative", ""),
@@ -328,8 +374,12 @@ class AccountService:
                         "tags": sorted(m.get("tags", [])),
                     }
                 )
-        total = self.nm.count(tr.query, include_excluded=tr.include_excluded)
-        return {"threads": rows, "total": total, "total_is_exact": True}
+        if len(tr.query) > NAMES_MANY:
+            total, exact = self._count_named(tr, threads=False)
+        else:
+            total, exact = self.nm.count(tr.query, include_excluded=tr.include_excluded), True
+        total = max(total, page * page_size + len(rows))
+        return {"threads": rows, "total": total, "total_is_exact": exact}
 
     def _list_by_size(self, tr: Translation, page: int, page_size: int) -> dict[str, Any]:
         """notmuch has no size index, so size searches stat message files.
@@ -359,7 +409,7 @@ class AccountService:
         if page_ids:
             query = ids_query(page_ids)
             rows = [
-                self._thread_row(t)
+                self._thread_row(t, tr)
                 for t in self.nm.search_threads(query, 0, page_size, include_excluded=True)
             ]
         return {
@@ -887,19 +937,24 @@ class AccountService:
             parts.append(" or ".join(f"thread:{validate_thread_id(t)}" for t in thread_ids))
         if message_ids:
             parts.append(ids_query(message_ids))
+        found: list[str] = []
         if query is not None:
-            translated = self.translate(query).query
-            if translated == "*":
-                # "larger:10M" or an all-unsupported query translates to "every
-                # message"; an action must never be aimed at that by accident.
+            tr = self.translate(query)
+            if tr.query == "*":
+                # An all-unsupported query translates to "every message"; an
+                # action must never be aimed at that by accident.
                 raise ValueError("Refusing to act on every message; narrow the search")
-            parts.append(translated)
-        if not parts:
-            return []
-        full = " or ".join(f"({p})" for p in parts)
-        if within:
-            full = f"({full}) and ({within})"
-        return self.nm.search_messages(full, 0, limit, include_excluded=True)
+            if tr.size_filtered:  # which notmuch knows nothing of
+                raise ValueError("A search by size cannot be acted on as a whole")
+            # Only what the list shows for it: without Spam and Trash, as a rule.
+            full = f"({tr.query}) and ({within})" if within else tr.query
+            found = self.nm.search_messages(full, 0, limit, tr.include_excluded)
+        if parts:
+            full = " or ".join(f"({p})" for p in parts)
+            if within:
+                full = f"({full}) and ({within})"
+            found += self.nm.search_messages(full, 0, limit, include_excluded=True)
+        return list(dict.fromkeys(found))[:limit]
 
 
 # --- helpers -------------------------------------------------------------------------
@@ -911,6 +966,35 @@ def _addresses(header: str) -> list[dict[str, str]]:
         if "@" in addr:
             out.append({"name": name.strip(), "email": addr.strip().lower()})
     return out
+
+
+_ID_TERM = re.compile(r'id:(?:"((?:[^"]|"")*)"|(\S+))')
+
+
+def _matched_ids(thread: dict[str, Any]) -> list[str]:
+    """The messages of a listed thread that match: notmuch gives a query for them."""
+    queries = thread.get("query") or [None]
+    found = _ID_TERM.findall(queries[0] or "")
+    return [quoted.replace('""', '"') or plain for quoted, plain in found]
+
+
+def _found_in(tr: Translation, message_ids: Iterable[str]) -> dict[str, Any] | None:
+    """The attached documents that listed messages were found by: of their
+    documents, those with the most words of the search."""
+    found = [
+        (words, name or "a document without a name", mid)
+        for mid in message_ids
+        for name, words in tr.attached.get(mid, {}).items()
+    ]
+    if not found:
+        return None
+    most = max(words for words, _, _ in found)
+    best = [(name, mid) for words, name, mid in found if words == most]
+    return {
+        "names": list(dict.fromkeys(name for name, _ in best))[:10],
+        "total": len(best),
+        "messages": list(dict.fromkeys(mid for _, mid in best)),
+    }
 
 
 def _participants(thread: dict[str, Any]) -> str:

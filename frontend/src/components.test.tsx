@@ -297,6 +297,46 @@ describe('LabelPicker note', () => {
   })
 })
 
+describe('ThreadView of a conversation found by an attached document', () => {
+  const message = (id: string) => ({
+    id, sender: { name: id, email: `${id}@x.test` }, to_list: [], cc_list: [], reply_to_list: [],
+    from: id, to: '', cc: '', reply_to: '', date: '', timestamp: 0,
+    subject: 'Plan', tags: [], body_html: '', body_text: `Text of ${id}`, has_attachment: false,
+  })
+  const opened = (foundIn?: string[]) => {
+    const scroll = Element.prototype.scrollIntoView as ReturnType<typeof vi.fn>
+    scroll.mockClear()
+    render(
+      <ThreadView account={{ id: 'a', topology: 'folders', roles: {} } as unknown as Account}
+                  thread={{ thread_id: 't', subject: 'Plan', tags: [], messages: ['one', 'two', 'three'].map(message) }}
+                  foundIn={foundIn} allowed={null} translation={null} position={1} total={1} folders={[]}
+                  hiddenLabels={new Set()} onBack={() => {}} onPrev={() => {}} onNext={() => {}}
+                  onAction={() => {}} onStar={() => {}} onLabels={() => {}} onAllowedChanged={() => {}} />)
+    const open = [...document.querySelectorAll('.msg-expanded .msg-from')].map(e => e.textContent)
+    const to = scroll.mock.contexts.map(e => (e as Element).querySelector('.msg-from')?.textContent)
+    cleanup()
+    return { open, to }
+  }
+  it('opens the message that has it, and goes there', () => {
+    expect(opened()).toEqual({ open: ['three'], to: [] })
+    expect(opened(['two'])).toEqual({ open: ['two', 'three'], to: ['two'] })
+    expect(opened(['one'])).toEqual({ open: ['one', 'three'], to: [] })  // it is at the top already
+  })
+  it('stays there while the messages above grow, until the reader scrolls', () => {
+    let grow = () => {}
+    const ended = vi.fn()
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(then: () => void) { grow = then }
+      observe() { grow() }
+      disconnect() { ended() }
+    })
+    try {
+      expect(opened(['two']).to).toEqual(['two', 'two'])
+      expect(ended).toHaveBeenCalled()
+    } finally { vi.unstubAllGlobals() }
+  })
+})
+
 describe('ThreadView Move to Inbox', () => {
   const sent: ThreadDetail = {
     thread_id: 't', subject: 'Plan', tags: ['sent'],

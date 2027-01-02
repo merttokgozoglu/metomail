@@ -15,22 +15,32 @@ Supported syntax, mirroring Gmail:
 * ``larger: smaller: size:`` (``5M``, ``100K``) — applied outside notmuch,
   which has no size index
 * ``"exact phrase"``, ``-negation``, ``OR``, ``AND``, ``( … )``,
-  ``{a b c}`` (any of), ``+word``
+  ``{a b c}`` (any of), ``+word``; ``from:(a OR b)``, the field for each of them
 * ``from:me`` / ``to:me`` resolve to the account's own address
 
 As in Gmail, spam and trash are left out unless the query asks for them
 (``in:spam``, ``in:trash``, ``in:anywhere``); notmuch implements that with its
 ``exclude_tags`` setting, and ``include_excluded`` turns it off.
+
+A word or phrase also matches a message with an attached document that has it.
+What is in documents notmuch does not know (metomail.attachments does), so the
+messages are named: ``invoice`` becomes ``(invoice OR id:a@x OR id:b@x)``.
 """
 
 from __future__ import annotations
 
 import calendar
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
+from metomail.notmuch import can_name, id_query
+
 MAX_QUERY_LENGTH = 2048
+# Messages named in one query, for all its words together. 130,000 took notmuch
+# 2.5 s for the list, as much for the count, and 170 MB (measured).
+MAX_NAMED = 100_000
 
 
 @dataclass
@@ -41,16 +51,27 @@ class Translation:
     include_excluded: bool = False
     # Operators the user typed that have no local meaning (has:drive …).
     ignored: list[str] = field(default_factory=list)
+    # Messages found by what is attached to them: for each document, how many
+    # of the search's words it has.
+    attached: dict[str, dict[str, int]] = field(default_factory=dict)
+    in_documents: bool = False  # the search has words to look for in documents
+    # Its words are in so many documents that it was not looked for in them.
+    too_common: bool = False
 
     @property
     def size_filtered(self) -> bool:
         return self.min_size is not None or self.max_size is not None
 
 
+# (Message-ID, file name) of the documents that have these words; whether only
+# as they are written.
+FindAttached = Callable[[str, bool], list[tuple[str, str]]]
+
+
 # --- tag vocabulary -----------------------------------------------------------
 
 _IS = {
-    "read": "NOT tag:unread",
+    "read": "(NOT tag:unread)",
     "unread": "tag:unread",
     "starred": "tag:flagged",
     "flagged": "tag:flagged",
@@ -140,6 +161,13 @@ _FIELDS = {
     "mimetype": "mimetype",
 }
 
+# Those whose value is words; the others take it as it is.
+_WORD_FIELDS = frozenset(_FIELDS) - {"rfc822msgid", "tag", "folder", "path", "thread", "id"}
+_TAG_LIKE = ("is", "in", "label", "has")
+_SIZES = ("larger", "smaller", "size")
+_DATES = ("older_than", "newer_than", "after", "newer", "before", "older", "date")
+_KNOWN = {*_FIELDS, *_TAG_LIKE, *_SIZES, *_DATES, *_UNSUPPORTED_FIELDS}
+
 _SAFE_VALUE = re.compile(r"^[\w@.+\-/*:]+$", re.UNICODE)
 _SIZE_RE = re.compile(r"^(\d+)\s*([KMG])?B?$", re.IGNORECASE)
 _RELATIVE_RE = re.compile(r"^(\d+)([dmy])$", re.IGNORECASE)
@@ -155,6 +183,12 @@ class _Tok:
     text: str
     negate: bool = False
     value: str | None = None  # set for field:"quoted value"
+    of_group: bool = False  # the field: of a field:(group)
+
+
+# What begins and ends a phrase: notmuch takes those that phones type as well.
+_QUOTES = '"\u201c\u201d\u201e'
+_CLOSING = '"\u201c\u201d'
 
 
 def _scan_quoted(query: str, start: int) -> tuple[str, int]:
@@ -165,10 +199,11 @@ def _scan_quoted(query: str, start: int) -> tuple[str, int]:
     an unterminated string runs to the end of the query.
     """
     out: list[str] = []
+    ends = '"' if query[start] == '"' else _CLOSING
     i, n = start + 1, len(query)
     while i < n:
         c = query[i]
-        if c == '"':
+        if c in ends:
             if i + 1 < n and query[i + 1] == '"':
                 out.append('"')
                 i += 2
@@ -189,8 +224,13 @@ def _tokenize(query: str) -> list[_Tok]:
             continue
         negate = False
         if c == "-" and i + 1 < n and not query[i + 1].isspace():
-            negate = True
-            i += 1
+            dashes = i
+            while i < n and query[i] == "-":
+                i += 1
+            if i == n or query[i].isspace():
+                toks.append(_Tok("word", query[dashes:i]))
+                continue
+            negate = i - dashes == 1  # "--rm" is a word, of a pasted command
             c = query[i]
         if c == "(":
             toks.append(_Tok("lparen", "(", negate))
@@ -204,20 +244,24 @@ def _tokenize(query: str) -> list[_Tok]:
         elif c == "}":
             toks.append(_Tok("rbrace", "}"))
             i += 1
-        elif c == '"':
+        elif c in _QUOTES:
             text, i = _scan_quoted(query, i)
             toks.append(_Tok("phrase", text, negate))
         else:
             j = i
-            while j < n and not query[j].isspace() and query[j] not in '(){}"':
+            while j < n and not query[j].isspace() and query[j] not in "(){}" + _QUOTES:
                 j += 1
             word = query[i:j]
             # field:"quoted value" and field:(group) stay attached to the field
-            if word.endswith(":") and j < n and query[j] == '"':
+            if word.endswith(":") and j < n and query[j] in _QUOTES:
                 text, j = _scan_quoted(query, j)
                 toks.append(_Tok("word", word, negate, value=text))
             elif word:
-                toks.append(_Tok("word", word, negate))
+                begins = word.endswith(":") and j < n and query[j] in "({"
+                of_group = begins and word[:-1].lower() in _KNOWN
+                toks.append(_Tok("word", word, negate, of_group=of_group))
+                if j < n and query[j] in _QUOTES[1:]:
+                    j += 1  # 12\u201d: no phrase begins there
             i = j
     return toks
 
@@ -275,29 +319,67 @@ def parse_size(spec: str) -> int | None:
     return int(m.group(1)) * mult
 
 
+# Between two words these are notmuch's operators, in capitals as OR is. Written
+# otherwise, or with something at either end, they are words; but notmuch would
+# still take them for operators, and has to be given them in quotes.
+_BETWEEN_WORDS = re.compile(r"(NEAR|ADJ)(/\d+)?|XOR")
+_OPERATOR = re.compile(r"(?<!\w)(and|or|not|xor|near|adj)(?!\w)", re.IGNORECASE)
+# "not*" is no word to notmuch either, and in quotes it is not the beginning of
+# one. In this field it is.
+_BEGINS_AS_OPERATOR = re.compile(r"(and|or|not|xor|near|adj)\*", re.IGNORECASE)
+# What has no letter and no digit ("->", "€") is nothing to search for. Beside a
+# group or after a NOT it would be an error to notmuch, or nothing be found.
+_HAS_WORDS = re.compile(r"[^\W_]")
+_NO_QUOTES = str.maketrans(dict.fromkeys(_QUOTES[1:], " "))
+# Two dots are a range to notmuch, and "ready..." an error.
+_DOTS = re.compile(r"\.{2,}")
+# "c++" and "c#" are words to notmuch. In the documents' index they are a "c".
+_SIGNED = re.compile(r"\W*\w+[+#]+")
+
+
 # --- translation ---------------------------------------------------------------
 
 
+class _TooManyNamed(Exception):
+    """More than MAX_NAMED."""
+
+
 class _Translator:
-    def __init__(self, me: list[str]):
+    def __init__(self, me: list[str], find: FindAttached | None = None):
         self.me = [m for m in me if m]
+        self.find = find
+        # Messages for a word that can be there twice, as a query, and how many.
+        self.known: dict[tuple[str, bool], tuple[str, int]] = {}
+        self.named = 0
+        self.signs: list[str] = []  # what has no words in it
         self.out = Translation(query="")
 
     def term(self, tok: _Tok) -> str | None:
         """Translate one word or phrase token. None means "drop this token"."""
         if tok.kind == "phrase":
-            return _phrase(tok.text) if tok.text else None
+            return self._phrase(tok.text) if tok.text else None
 
         word = tok.text
         upper = word.upper()
-        if upper in ("OR", "AND", "NOT") and not tok.negate:
-            return upper
+        if upper in ("OR", "AND", "NOT"):  # a word like others after a minus
+            return _phrase(word) if tok.negate else upper
         if word.startswith("+") and len(word) > 1:
-            return _phrase(word[1:])
+            return self._phrase(word[1:])
 
         field_name, sep, value = word.partition(":")
         if not sep or not field_name:
-            return word if word not in ("-", "+") else None
+            if not _HAS_WORDS.search(word):
+                self.signs.append(word)
+                return None
+            if ".." in word:
+                word = _DOTS.sub(" ", word).strip()
+                if " " in word or _OPERATOR.search(word):
+                    return self._phrase(word)
+            if _BEGINS_AS_OPERATOR.fullmatch(word):
+                return self._or_attached(f"body:{word}", word, False)
+            if _OPERATOR.search(word) and (tok.negate or not _BETWEEN_WORDS.fullmatch(word)):
+                return self._phrase(word)  # "near-term", "dates,and"
+            return self._or_attached(word, word, False)
         key = field_name.lower()
 
         quoted = tok.value is not None
@@ -305,9 +387,9 @@ class _Translator:
             value = tok.value
             word = f"{field_name}:{_phrase(value)}"
 
-        if key in ("is", "in", "label", "has"):
+        if key in _TAG_LIKE:
             return self._tag_like(key, value, word)
-        if key in ("larger", "smaller", "size"):
+        if key in _SIZES:
             size = parse_size(value)
             if size is None:
                 self.out.ignored.append(word)
@@ -342,12 +424,49 @@ class _Translator:
                 return None
             if key == "rfc822msgid":
                 value = value.strip("<>")
+            if key in _WORD_FIELDS:
+                if not _HAS_WORDS.search(value):
+                    self.signs.append(word)
+                    return None
+                value = _DOTS.sub(" ", value).strip() if ".." in value else value
+                # from: and subject: cannot look for a beginning like that.
+                begins = key not in ("from", "subject") and _BEGINS_AS_OPERATOR.fullmatch(value)
+                quoted = quoted or bool(_OPERATOR.search(value) and not begins)
             return f"{_FIELDS[key]}:{_phrase(value) if quoted else _quote(value)}"
         if key in _UNSUPPORTED_FIELDS:
             self.out.ignored.append(word)
             return None
         # Not an operator we know: search for it as text.
-        return _phrase(word)
+        return self._phrase(word)
+
+    def _phrase(self, text: str) -> str | None:
+        if not _HAS_WORDS.search(text):
+            self.signs.append(text)
+            return None
+        text = text.translate(_NO_QUOTES)
+        if ".." in text:
+            text = _DOTS.sub(" ", text).strip()
+        return self._or_attached(_phrase(text), text.replace("*", " "), True)
+
+    def _or_attached(self, term: str, words: str, exact: bool) -> str:
+        """``term``, or any message with a document that has ``words``."""
+        if self.find is None or _SIGNED.fullmatch(words):
+            return term
+        self.out.in_documents = True
+        if (words, exact) not in self.known:
+            found: dict[str, None] = {}
+            for message_id, name in dict.fromkeys(self.find(words, exact)):
+                if can_name(message_id):
+                    found[message_id] = None
+                    names = self.out.attached.setdefault(message_id, {})
+                    names[name] = names.get(name, 0) + 1
+            either = " OR ".join([f"({term}", *map(id_query, found)]) + ")" if found else term
+            self.known[words, exact] = either, len(found)
+        either, named = self.known[words, exact]
+        self.named += named
+        if self.named > MAX_NAMED:
+            raise _TooManyNamed
+        return either
 
     def _tag_like(self, key: str, value: str, word: str) -> str | None:
         low = value.lower()
@@ -378,51 +497,102 @@ class _Translator:
             return None
         return f"tag:{_quote(value)}"
 
+    @staticmethod
+    def _in_field(field_name: str, tok: _Tok) -> _Tok:
+        """A word or phrase of a ``field:(group)``."""
+        if tok.kind == "phrase":
+            return _Tok("word", f"{field_name}:", tok.negate, tok.text)
+        text = tok.text
+        key, sep, _ = text.partition(":")
+        if _is_operator(tok) or (sep and key.lower() in _KNOWN) or not _HAS_WORDS.search(text):
+            return tok
+        if text.startswith("+"):
+            return _Tok("word", f"{field_name}:", tok.negate, text[1:])
+        return _Tok("word", f"{field_name}:{text}", tok.negate)
+
     def run(self, toks: list[_Tok]) -> str:
         parts: list[str] = []
-        stack: list[tuple[list[str], bool, str]] = []
+        stack: list[tuple[list[str], bool, str, str]] = []
+        negated = False  # by a NOT before the token
+        of_group = inside = ""  # the field of the group that begins, and of the one it is in
         for tok in toks:
-            if tok.kind in ("lparen", "lbrace"):
-                stack.append((parts, tok.negate, tok.kind))
-                parts = []
+            if tok.kind == "word" and not tok.negate and tok.text.upper() == "NOT":
+                negated = not negated
                 continue
-            if tok.kind in ("rparen", "rbrace"):
+            closes = tok.kind in ("rparen", "rbrace")
+            if negated and not closes and not _is_operator(tok):
+                tok.negate = not tok.negate
+            negated = False
+            if tok.kind == "word" and tok.text.endswith(":") and tok.value is None:
+                key = tok.text[:-1].lower()
+                if tok.of_group or key in _FIELDS or key in _TAG_LIKE:
+                    # A field alone is nothing; what stands before it is for what follows.
+                    of_group, negated = key if tok.of_group else "", tok.negate
+                    continue
+            if tok.kind in ("lparen", "lbrace"):
+                stack.append((parts, tok.negate, tok.kind, inside))
+                parts, inside, of_group = [], of_group or inside, ""
+                continue
+            if closes:
                 if not stack:
                     continue  # stray closer: ignore
-                outer, negate, kind = stack.pop()
+                outer, negate, kind, inside = stack.pop()
                 inner = _strip_dangling(parts)
                 if kind == "lbrace":
                     inner = _join_or(inner)
-                group = "(" + " ".join(inner) + ")" if inner else ""
+                group = f"({_joined(inner)})" if inner else ""
                 parts = outer
                 if group:
-                    parts.append(("NOT " if negate else "") + group)
+                    parts.append(_negated(group) if negate else group)
                 continue
-            translated = self.term(tok)
+            translated = self.term(self._in_field(inside, tok) if inside else tok)
             if translated is None:
                 continue
-            if tok.negate:
-                needs_group = " " in translated and not translated.startswith(("(", '"'))
-                translated = "NOT " + (f"({translated})" if needs_group else translated)
-            parts.append(translated)
+            parts.append(_negated(translated) if tok.negate else translated)
         # Unclosed groups: close them implicitly.
         while stack:
-            outer, negate, kind = stack.pop()
+            outer, negate, kind, _ = stack.pop()
             inner = _strip_dangling(parts)
             if kind == "lbrace":
                 inner = _join_or(inner)
             parts = outer
             if inner:
-                parts.append(("NOT " if negate else "") + "(" + " ".join(inner) + ")")
-        return " ".join(_strip_dangling(parts))
+                group = f"({_joined(inner)})"
+                parts.append(_negated(group) if negate else group)
+        return _joined(_strip_dangling(parts))
+
+
+def _is_operator(tok: _Tok) -> bool:
+    return tok.kind == "word" and not tok.negate and tok.text.upper() in ("OR", "AND")
+
+
+def _joined(parts: list[str]) -> str:
+    """All of them. Without the AND, notmuch takes two terms of one field for
+    either: ``tag:inbox tag:unread`` is the whole inbox, and all unread mail."""
+    out: list[str] = []
+    for part in parts:
+        if out and not _is_between(out[-1]) and not _is_between(part):
+            out.append("AND")
+        out.append(part)
+    return " ".join(out)
+
+
+def _is_between(part: str) -> bool:
+    return part in ("OR", "AND") or bool(_BETWEEN_WORDS.fullmatch(part))
+
+
+def _negated(term: str) -> str:
+    """Everything but ``term``, and no more: to notmuch ``NOT a b`` is all
+    that does not have both, which is nearly all mail."""
+    return f"(NOT {term})"
 
 
 def _strip_dangling(parts: list[str]) -> list[str]:
     """Drop boolean operators left without an operand (``a OR``, ``AND b``)."""
-    ops = {"OR", "AND", "NOT"}
+    ops = {"OR", "AND"}
     out: list[str] = []
     for p in parts:
-        if p in ("OR", "AND") and (not out or out[-1] in ops):
+        if p in ops and (not out or out[-1] in ops):
             continue
         out.append(p)
     while out and out[-1] in ops:
@@ -440,14 +610,27 @@ def _join_or(parts: list[str]) -> list[str]:
     return joined
 
 
-def translate_query(query: str, me: list[str] | None = None) -> Translation:
-    """Translate a Gmail-style query. ``me`` is the account's own addresses."""
+def translate_query(
+    query: str, me: list[str] | None = None, find: FindAttached | None = None
+) -> Translation:
+    """Translate a Gmail-style query. ``me`` is the account's own addresses,
+    ``find`` searches in attached documents."""
     if len(query) > MAX_QUERY_LENGTH:
         raise ValueError("Query too long")
-    text = query.strip()
+    text = re.sub(r"[\r\n]+", " ", query).strip()
     if not text or text == "*":
         return Translation(query="*")
-    tr = _Translator(me or [])
-    result = tr.run(_tokenize(text))
+    toks = _tokenize(text)
+    if any(t.kind == "word" and _BETWEEN_WORDS.fullmatch(t.text) for t in toks):
+        find = None
+    tr = _Translator(me or [], find)
+    try:
+        result = tr.run(toks)
+    except _TooManyNamed:
+        tr = _Translator(me or [])
+        tr.out.too_common = True
+        result = tr.run(_tokenize(text))
+    if not result:
+        tr.out.ignored += tr.signs
     tr.out.query = result or "*"
     return tr.out

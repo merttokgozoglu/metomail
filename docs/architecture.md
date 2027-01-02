@@ -45,6 +45,8 @@ synchronisation and `notmuch` for indexing and search.
    account's own database. Gmail syntax is translated by
    `metomail/query.py`, a tokenizer rather than a pile of regexes, so
    operators are only recognised where they stand as operators.
+   Words are also looked for in attached documents, see
+   [below](#searching-inside-attached-documents).
 3. **Write.** An action (archive, trash, spam, move, star…) changes tags at
    once, so the UI is right immediately. Read/starred/replied state travels
    as Maildir flags that mbsync pushes. Moves, deletions and the Sent copy of
@@ -152,6 +154,37 @@ import and the sync of an archive take turns with its files (`files.lock`, and
 `files.next` for whose turn it is): notmuch drops the labels of mail that is
 moved while it indexes.
 
+## Searching inside attached documents
+
+notmuch indexes the text of a message and the names of its attachments, and
+offers no way to add text to a message from outside. So the text of attached
+documents is in an index of its own, `accounts/<id>/attachments.db` (SQLite
+FTS5), which `attachments.py` keeps. It can always be made again from the mail.
+
+- **Reading.** After each sync, a thread that all accounts share asks notmuch
+  (`lastmod:`) which messages are new or changed, and has `extract.py` read those
+  whose attachments look like documents, the newest first. That is a program of
+  its own, and it reads every message in a process of its own that has given up
+  everything else before ([security boundaries](#security-boundaries)). It stops
+  while less than 1 GB is free on the disk.
+- **Searching.** `query.py` asks the index for the messages that have a word, and
+  puts them beside it: `invoice from:ana` becomes
+  `(invoice OR id:"…" OR id:"…") from:ana`. Everything else is still notmuch's:
+  dates, labels, `-`, `OR`, order, counts, and which messages an action on a whole
+  search takes. A search that gets too long for the argument of a program, as it
+  does with a word that is in thousands of documents, goes as a named query into a
+  copy of notmuch's config file, in memory. One that would name more than 100,000
+  messages is not looked for in documents, and the answer says so.
+- **What was read** is noted for each message with the sizes of its files. A
+  message that changes is read again only if these do: moving or marking it
+  costs nothing, and a draft's file gives way to the one that was sent. Reading
+  that ended for want of memory or time is tried again after ten minutes, three
+  times in all, and what was known before stays meanwhile. What
+  has left the mailbox is removed only after a complete `notmuch new`.
+- **Languages.** One index has the words as they are, for phrases, `word*` and
+  `+word`, without accents and with ı as i; another one has their English stems,
+  as notmuch does.
+
 ## Accounts and isolation
 
 Each account has its own Maildir and its own notmuch database. A malformed or
@@ -186,7 +219,12 @@ signs everyone out and revokes agent tokens); CSRF tokens on every write plus an
 message HTML rendered in a sandboxed frame without scripts and with a
 Content-Security-Policy that blocks remote content until allowed; MIME types
 declared by senders never echoed back; every subprocess call list-argv with
-`--` before queries and tag changes passed on stdin. Agents use their own
+`--` before queries and tag changes passed on stdin. What parses attached documents
+(PDFium, zip, XML) runs in a process per message without rights: a seccomp filter
+that knows a short list of system calls, so no files, network, other processes or
+signals, and limits on memory and time. Where that cannot be had, which is checked
+at every start, no document is read. Its answer is taken as data from a stranger.
+Agents use their own
 tokens (stored hashed), which reach a fixed list of endpoints by scope and
 never the session, settings or "delete forever".
 
@@ -198,6 +236,7 @@ never the session, settings or "delete forever".
 | `agents.py`, `mcp.py` | agent tokens and what they reach; the MCP endpoint and its tools ([agents.md](agents.md)) |
 | `api/` | HTTP routes |
 | `context.py` | shared objects of a running server |
+| `attachments.py`, `extract.py` | searching inside attached documents: the index and its upkeep; the program that reads them |
 | `accounts.py` | account records, paths, secrets |
 | `credentials.py`, `oauth.py` | passwords and tokens; Google sign-in, token refresh |
 | `imap.py` | connecting, probing folder roles, server-side moves and deletes |

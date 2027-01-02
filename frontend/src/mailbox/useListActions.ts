@@ -64,7 +64,6 @@ const DONE: Partial<Record<Action, string>> = {
 interface Options {
   account: Account
   view: string | null
-  query: string
   rows: ThreadRows
   thread: OpenThreadState
   refresh: () => void
@@ -77,11 +76,11 @@ interface Options {
  *  archive, delete, spam, read, star, move and labels, applied to the open
  *  conversation, else the checked rows, else the cursor row; what the list
  *  shows next; and the toast that offers Undo. */
-export function useListActions({ account, view, query, rows, thread, refresh, refreshSidebar, notify,
+export function useListActions({ account, view, rows, thread, refresh, refreshSidebar, notify,
                                  fail }: Options) {
   const aid = account.id
-  const { threads, checked, cursor, page, setList, setChecked, load } = rows
-  const { open, setOpen, openAt, detailOf, openThread, clearOpen } = thread
+  const { threads, rowsNow, checked, cursor, setList, setChecked, reload } = rows
+  const { open, setOpen, openAt, wanted, detailOf, openThread, clearOpen } = thread
 
   const targets = useCallback((): Thread[] => {
     if (open) return [threads.find(t => t.thread_id === open.row.thread_id) ?? open.row]
@@ -116,23 +115,30 @@ export function useListActions({ account, view, query, rows, thread, refresh, re
     if (left) {
       notify({ text: left })
       if (!outcome.messages) {
-        if (action === 'delete_forever') load(query, page, true)
+        if (action === 'delete_forever') reload()
         return
       }
     }
     const leaves = ['archive', 'trash', 'spam', 'inbox', 'not_spam', 'delete_forever', 'move']
                      .includes(action)
     const gone = new Set(items.map(t => t.thread_id))
-    const remaining = threads.filter(t => !gone.has(t.thread_id))
-    if (leaves && open) {
-      // Gmail behaviour: after acting on an open conversation, show the next one.
-      setList(l => l ? { ...l, threads: remaining, total: Math.max(0, l.total - items.length) } : l)
-      if (remaining[openAt]) openThread(openAt, remaining)
-      else clearOpen()
-    } else if (leaves) {
-      setList(l => l ? { ...l, threads: l.threads.filter(t => !gone.has(t.thread_id)),
-                         total: Math.max(0, l.total - items.length) } : l)
-      setChecked(new Set())
+    // The answer can take seconds, while a sync is writing: the list may be
+    // another one by now, and the user somewhere else.
+    if (leaves) {
+      const now = rowsNow.current
+      setList(l => {
+        const kept = l?.threads.filter(t => !gone.has(t.thread_id))
+        return l && kept ? { ...l, threads: kept, total: Math.max(0, l.total - l.threads.length + kept.length) } : l
+      })
+      setChecked(prev => new Set([...prev].filter(id => !gone.has(id))))
+      if (open && wanted.current === open.row.thread_id) {
+        // Gmail behaviour: after acting on an open conversation, show the next one.
+        const at = now.findIndex(t => t.thread_id === open.row.thread_id)
+        const remaining = now.filter(t => !gone.has(t.thread_id))
+        const next = at >= 0 ? at : openAt
+        if (remaining[next]) openThread(next, remaining)
+        else clearOpen()
+      }
     } else if (open) {
       const row = open.row
       detailOf(row).then(d => setOpen(o => o && o.row.thread_id === row.thread_id ? { ...o, detail: d } : o))
@@ -141,7 +147,7 @@ export function useListActions({ account, view, query, rows, thread, refresh, re
     // Refill the page from the server. Only taking the rows out left the page
     // short, and the next page then started past the conversations that had
     // moved up into this one: they were never shown.
-    load(query, page, true)
+    reload()
     refreshSidebar()
     const steps = account.topology === 'folders' && outcome.origins?.length
       ? undoFromOrigins(action, folder, outcome.origins) : null
@@ -158,7 +164,7 @@ export function useListActions({ account, view, query, rows, thread, refresh, re
                        .filter(Boolean).join('. '),
                undo: undoAct ? async () => { await undoAct(); refresh() } : undefined })
     }
-  }, [aid, account, view, targets, open, openAt, threads, openThread, detailOf, load, query, page,
+  }, [aid, account, view, targets, open, openAt, wanted, rowsNow, openThread, detailOf, reload,
       refreshSidebar, notify, fail, refresh, setList, setChecked, setOpen, clearOpen])
 
   const toggleStar = (items: Thread[] = targets()) => {
@@ -171,7 +177,11 @@ export function useListActions({ account, view, query, rows, thread, refresh, re
     try {
       await api.applyLabels(aid, selectionOf(items), add, remove)
       refresh()
-      if (open) detailOf(open.row).then(d => setOpen(o => o && { ...o, detail: d })).catch(() => {})
+      if (open) {
+        const row = open.row
+        detailOf(row).then(d => setOpen(o => o && o.row.thread_id === row.thread_id ? { ...o, detail: d } : o))
+          .catch(() => {})
+      }
     } catch (e) { fail(e) }
   }
 
